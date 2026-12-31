@@ -1,0 +1,657 @@
+// Stamp-stack terrain: authored region stamps (non-destructive,
+// engine-agnostic text document) + masked procedural detail,
+// baked deterministically to height/splat/nav tiles. The same
+// document feeds Cannibal tiles here and zlf Terrain3D regions
+// there; authoring is shared, runtimes differ. See docs/TERRAIN.md.
+namespace atrium
+
+pub struct Stamp {
+    kind: u64      // 0 mountain, 1 valley, 2 pad, 3 biome-only
+    height: f64
+    falloff: f64
+    detail: f64    // procedural detail mask 0..1
+    biome: u64     // 0 grass 1 rock 2 sand 3 snow 4 forest
+    pts: Vec<f64>  // x,z pairs, world metres, origin at centre
+}
+
+pub struct Road {
+    width: f64
+    grade: f64     // max rise/run along the spline
+    pts: Vec<f64>
+}
+
+pub struct StampDoc {
+    seed: u64
+    size: f64      // world square edge, metres
+    water: f64
+    detail_amp: f64
+    detail_scale: f64
+    stamps: Vec<Stamp>
+    roads: Vec<Road>
+}
+
+pub struct TerrainTile {
+    n: u64             // samples per edge
+    size: f64
+    water: f64
+    height: Vec<f64>   // collision heightfield, metres
+    biome: Vec<u64>    // splat dominant biome per sample
+    road_mask: Vec<f64>
+    walkable: Vec<u64> // nav mask: slope + water + road
+    detail_mask: Vec<f64>
+}
+
+// ---- document parser: words dispatch, numbers follow, # comments --
+struct Cursor { data: Vec<u8>, pos: u64 }
+
+fn cur_skip(mut c: Cursor) {
+    loop {
+        if c.pos >= c.data.len() { break }
+        let b = c.data[c.pos]
+        if b == 35u8 { // '#'
+            while c.pos < c.data.len() && c.data[c.pos] != 10u8 {
+                c.pos = c.pos + 1u64
+            }
+        } else if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+            c.pos = c.pos + 1u64
+        } else { break }
+    }
+}
+
+fn cur_word(mut c: Cursor) -> Vec<u8> {
+    cur_skip(mut c)
+    let w = Vec.new<u8>()
+    while c.pos < c.data.len() {
+        let b = c.data[c.pos]
+        if (b >= 97u8 && b <= 122u8) || b == 45u8 {
+            w.push(b)
+            c.pos = c.pos + 1u64
+        } else { break }
+    }
+    w
+}
+
+fn word_is(w: Vec<u8>, s: str) -> bool {
+    if w.len() != s.len() { return false }
+    for i in 0..w.len() {
+        if w[i] != s.byte(i) { return false }
+    }
+    true
+}
+
+fn cur_num(mut c: Cursor) -> f64 {
+    cur_skip(mut c)
+    let neg = false
+    if c.pos < c.data.len() && c.data[c.pos] == 45u8 {
+        neg = true
+        c.pos = c.pos + 1u64
+    }
+    let value: f64 = 0.0
+    let frac: f64 = 0.0
+    let scale: f64 = 1.0
+    let dot = false
+    while c.pos < c.data.len() {
+        let b = c.data[c.pos]
+        if b >= 48u8 && b <= 57u8 {
+            let d = (b - 48u8).to_f64()
+            if dot { scale = scale * 0.1; frac = frac + d * scale }
+            else { value = value * 10.0 + d }
+            c.pos = c.pos + 1u64
+        } else if b == 46u8 {
+            dot = true
+            c.pos = c.pos + 1u64
+        } else { break }
+    }
+    if neg { -(value + frac) } else { value + frac }
+}
+
+pub fn stamp_doc_parse(move data: Vec<u8>) -> StampDoc {
+    let doc = StampDoc {
+        seed: 1u64, size: 1000.0, water: -1000.0,
+        detail_amp: 6.0, detail_scale: 90.0,
+        stamps: Vec.new<Stamp>(), roads: Vec.new<Road>(),
+    }
+    let c = Cursor { data: data, pos: 0u64 }
+    loop {
+        cur_skip(mut c)
+        if c.pos >= c.data.len() { break }
+        let w = cur_word(mut c)
+        if w.len() == 0u64 { c.pos = c.pos + 1u64; continue }
+        if word_is(w, "seed") {
+            doc.seed = cur_num(mut c).to_u64()
+        } else if word_is(w, "size") {
+            doc.size = cur_num(mut c)
+        } else if word_is(w, "water") {
+            doc.water = cur_num(mut c)
+        } else if word_is(w, "detail") {
+            doc.detail_amp = cur_num(mut c)
+            doc.detail_scale = cur_num(mut c)
+        } else if word_is(w, "stamp") || word_is(w, "pad") {
+            let kind = if word_is(w, "pad") { 2u64 }
+                else { cur_num(mut c).to_u64() }
+            let height = cur_num(mut c)
+            let falloff = cur_num(mut c)
+            let detail = cur_num(mut c)
+            let biome = cur_num(mut c).to_u64()
+            let count = cur_num(mut c).to_u64()
+            let pts = Vec.new<f64>()
+            for _i in 0..count {
+                pts.push(cur_num(mut c))
+                pts.push(cur_num(mut c))
+            }
+            doc.stamps.push(Stamp { kind: kind, height: height,
+                falloff: falloff, detail: detail, biome: biome,
+                pts: pts })
+        } else if word_is(w, "road") {
+            let width = cur_num(mut c)
+            let grade = cur_num(mut c)
+            let count = cur_num(mut c).to_u64()
+            let pts = Vec.new<f64>()
+            for _i in 0..count {
+                pts.push(cur_num(mut c))
+                pts.push(cur_num(mut c))
+            }
+            doc.roads.push(Road { width: width, grade: grade,
+                pts: pts })
+        }
+    }
+    doc
+}
+
+// ---- deterministic value noise ------------------------------------
+@overflow(wrap)
+fn hash2(seed: u64, x: i64, z: i64) -> f64 {
+    let h: u64 = seed ^ (x.to_u64() * 0x9E3779B97F4A7C15)
+        ^ (z.to_u64() * 0xC2B2AE3D27D4EB4F)
+    h = (h ^ (h >> 29u64)) * 0xBF58476D1CE4E5B9
+    h = h ^ (h >> 32u64)
+    (h % 100000u64).to_f64() / 100000.0
+}
+
+fn smooth(t: f64) -> f64 { t * t * (3.0 - 2.0 * t) }
+
+fn noise2(seed: u64, x: f64, z: f64) -> f64 {
+    let xi = x.floor()
+    let zi = z.floor()
+    let xf = smooth(x - xi)
+    let zf = smooth(z - zi)
+    let a = hash2(seed, xi.to_i64(), zi.to_i64())
+    let b = hash2(seed, xi.to_i64() + 1i64, zi.to_i64())
+    let c = hash2(seed, xi.to_i64(), zi.to_i64() + 1i64)
+    let d = hash2(seed, xi.to_i64() + 1i64, zi.to_i64() + 1i64)
+    lerpf(lerpf(a, b, xf), lerpf(c, d, xf), zf) * 2.0 - 1.0
+}
+
+fn fbm(seed: u64, x: f64, z: f64) -> f64 {
+    let v: f64 = 0.0
+    let amp: f64 = 0.55
+    let fx = x
+    let fz = z
+    for oct in 0..5u64 {
+        v = v + amp * noise2(seed + oct * 101u64, fx, fz)
+        fx = fx * 2.03 + 17.3
+        fz = fz * 2.03 + 9.1
+        amp = amp * 0.52
+    }
+    v
+}
+
+// Ridged noise: crevices/crags for the detail layer.
+fn ridged(seed: u64, x: f64, z: f64) -> f64 {
+    let v: f64 = 0.0
+    let amp: f64 = 0.6
+    let fx = x
+    let fz = z
+    for oct in 0..4u64 {
+        let n = noise2(seed + oct * 57u64, fx, fz)
+        let r = 1.0 - if n < 0.0 { -n } else { n }
+        v = v + amp * r * r
+        fx = fx * 2.11 + 31.7
+        fz = fz * 2.11 + 13.9
+        amp = amp * 0.5
+    }
+    v - 0.75
+}
+
+// ---- polygon influence ---------------------------------------------
+fn seg_dist(px: f64, pz: f64, ax: f64, az: f64,
+    bx: f64, bz: f64) -> f64 {
+    let dx = bx - ax
+    let dz = bz - az
+    let len2 = dx * dx + dz * dz
+    let t = if len2 < 0.0001 { 0.0 } else {
+        clampf(((px - ax) * dx + (pz - az) * dz) / len2, 0.0, 1.0)
+    }
+    let ex = px - (ax + dx * t)
+    let ez = pz - (az + dz * t)
+    (ex * ex + ez * ez).sqrt()
+}
+
+// Signed distance: negative inside.
+fn poly_sdf(pts: Vec<f64>, px: f64, pz: f64) -> f64 {
+    let count = pts.len() / 2u64
+    let dist: f64 = 1000000.0
+    let inside = false
+    for i in 0..count {
+        let j = (i + 1u64) % count
+        let ax = pts[i * 2u64]
+        let az = pts[i * 2u64 + 1u64]
+        let bx = pts[j * 2u64]
+        let bz = pts[j * 2u64 + 1u64]
+        let d = seg_dist(px, pz, ax, az, bx, bz)
+        if d < dist { dist = d }
+        if (az > pz) != (bz > pz) {
+            let xint = ax + (pz - az) / (bz - az) * (bx - ax)
+            if px < xint { inside = !inside }
+        }
+    }
+    if inside { -dist } else { dist }
+}
+
+fn influence(sdf: f64, falloff: f64) -> f64 {
+    if falloff < 0.001 {
+        if sdf <= 0.0 { 1.0 } else { 0.0 }
+    } else {
+        smooth(clampf(0.5 - sdf / (2.0 * falloff), 0.0, 1.0))
+    }
+}
+
+// ---- baker ----------------------------------------------------------
+pub fn terrain_bake(doc: StampDoc, n: u64) -> TerrainTile {
+    let tile = TerrainTile {
+        n: n, size: doc.size, water: doc.water,
+        height: Vec.filled<f64>(n * n, 0.0),
+        biome: Vec.filled<u64>(n * n, 0u64),
+        road_mask: Vec.filled<f64>(n * n, 0.0),
+        walkable: Vec.filled<u64>(n * n, 0u64),
+        detail_mask: Vec.filled<f64>(n * n, 0.0),
+    }
+    let half = doc.size * 0.5
+    let step = doc.size / (n - 1u64).to_f64()
+    // Phase 1+2: base rolling land, region stamps in stack order.
+    for iz in 0..n {
+        for ix in 0..n {
+            let x = -half + ix.to_f64() * step
+            let z = -half + iz.to_f64() * step
+            let h = 6.0 + 7.0 * fbm(doc.seed, x / 260.0, z / 260.0)
+            let detail: f64 = 0.35
+            let biome: u64 = 0
+            let biome_w: f64 = 0.0
+            for s in doc.stamps {
+                if s.kind == 2u64 { continue } // pads after detail
+                let inf = influence(poly_sdf(s.pts, x, z), s.falloff)
+                if inf <= 0.001 { continue }
+                if s.kind == 0u64 { // mountain: raise toward profile
+                    let ridge = 0.72 + 0.45 * ridged(doc.seed + 7u64,
+                        x / 150.0, z / 150.0)
+                    let target = s.height * ridge
+                    if target > h { h = lerpf(h, target, inf) }
+                } else if s.kind == 1u64 { // valley: carve down
+                    h = lerpf(h, s.height, inf)
+                }
+                detail = lerpf(detail, s.detail, inf)
+                if inf > biome_w {
+                    biome_w = inf
+                    if inf > 0.45 { biome = s.biome }
+                }
+            }
+            let i = iz * n + ix
+            tile.height[i] = h
+            tile.detail_mask[i] = detail
+            tile.biome[i] = biome
+        }
+    }
+    // Phase 3: procedural detail, masked by stamp influence.
+    for iz in 0..n {
+        for ix in 0..n {
+            let x = -half + ix.to_f64() * step
+            let z = -half + iz.to_f64() * step
+            let i = iz * n + ix
+            let m = tile.detail_mask[i]
+            let crevice = ridged(doc.seed + 31u64,
+                x / doc.detail_scale, z / doc.detail_scale)
+            let grain = fbm(doc.seed + 47u64,
+                x / (doc.detail_scale * 0.35),
+                z / (doc.detail_scale * 0.35))
+            tile.height[i] = tile.height[i]
+                + doc.detail_amp * m * (crevice * 0.8 + grain * 0.45)
+        }
+    }
+    // Phase 4: flatten pads (town sites) over the detail.
+    for s in doc.stamps {
+        if s.kind != 2u64 { continue }
+        for iz in 0..n {
+            for ix in 0..n {
+                let x = -half + ix.to_f64() * step
+                let z = -half + iz.to_f64() * step
+                let inf = influence(poly_sdf(s.pts, x, z), s.falloff)
+                if inf <= 0.001 { continue }
+                let i = iz * n + ix
+                tile.height[i] = lerpf(tile.height[i], s.height,
+                    smooth(inf))
+                if inf > 0.5 { tile.biome[i] = s.biome }
+            }
+        }
+    }
+    // Phase 5: roads. Node heights sampled from the baked field,
+    // grade-limited along the spline, then carved with a shoulder.
+    for road in doc.roads {
+        let count = road.pts.len() / 2u64
+        let node_h = Vec.filled<f64>(count, 0.0)
+        for k in 0..count {
+            node_h[k] = tile_sample(tile, road.pts[k * 2u64],
+                road.pts[k * 2u64 + 1u64])
+        }
+        for _pass in 0..24u64 {
+            for k in 1..count {
+                let dx = road.pts[k * 2u64] - road.pts[(k - 1u64) * 2u64]
+                let dz = road.pts[k * 2u64 + 1u64]
+                    - road.pts[(k - 1u64) * 2u64 + 1u64]
+                let run = (dx * dx + dz * dz).sqrt()
+                let max_d = road.grade * run
+                let d = node_h[k] - node_h[k - 1u64]
+                if d > max_d {
+                    let fix = (d - max_d) * 0.5
+                    node_h[k] = node_h[k] - fix
+                    node_h[k - 1u64] = node_h[k - 1u64] + fix
+                } else if d < -max_d {
+                    let fix = (-d - max_d) * 0.5
+                    node_h[k] = node_h[k] + fix
+                    node_h[k - 1u64] = node_h[k - 1u64] - fix
+                }
+            }
+        }
+        for iz in 0..n {
+            for ix in 0..n {
+                let x = -half + ix.to_f64() * step
+                let z = -half + iz.to_f64() * step
+                let best: f64 = 1000000.0
+                let best_h: f64 = 0.0
+                for k in 1..count {
+                    let ax = road.pts[(k - 1u64) * 2u64]
+                    let az = road.pts[(k - 1u64) * 2u64 + 1u64]
+                    let bx = road.pts[k * 2u64]
+                    let bz = road.pts[k * 2u64 + 1u64]
+                    let dx = bx - ax
+                    let dz = bz - az
+                    let len2 = dx * dx + dz * dz
+                    let t = if len2 < 0.0001 { 0.0 } else {
+                        clampf(((x - ax) * dx + (z - az) * dz) / len2,
+                            0.0, 1.0)
+                    }
+                    let ex = x - (ax + dx * t)
+                    let ez = z - (az + dz * t)
+                    let d = (ex * ex + ez * ez).sqrt()
+                    if d < best {
+                        best = d
+                        best_h = lerpf(node_h[k - 1u64], node_h[k], t)
+                    }
+                }
+                let shoulder = road.width * 1.9
+                if best < shoulder {
+                    let i = iz * n + ix
+                    let w = smooth(clampf(1.0 - best / shoulder,
+                        0.0, 1.0))
+                    tile.height[i] = lerpf(tile.height[i], best_h, w)
+                    let core = clampf(1.0 - best / road.width, 0.0, 1.0)
+                    if core > tile.road_mask[i] {
+                        tile.road_mask[i] = core
+                    }
+                }
+            }
+        }
+    }
+    // Phase 6: splat rules + nav mask from the same bake.
+    for iz in 0..n {
+        for ix in 0..n {
+            let i = iz * n + ix
+            let h = tile.height[i]
+            let slope = tile_slope(tile, ix, iz)
+            if tile.road_mask[i] < 0.4 {
+                if h < doc.water + 1.2 { tile.biome[i] = 2u64 }
+                else if slope > 0.85 { tile.biome[i] = 1u64 }
+                else if h > 66.0 && slope < 0.9 { tile.biome[i] = 3u64 }
+            }
+            tile.walkable[i] = if tile.road_mask[i] > 0.3 { 1u64 }
+                else if h > doc.water + 0.3 && slope < 0.62 { 1u64 }
+                else { 0u64 }
+        }
+    }
+    tile
+}
+
+pub fn tile_sample(tile: TerrainTile, x: f64, z: f64) -> f64 {
+    let half = tile.size * 0.5
+    let fx = clampf((x + half) / tile.size, 0.0, 1.0)
+        * (tile.n - 1u64).to_f64()
+    let fz = clampf((z + half) / tile.size, 0.0, 1.0)
+        * (tile.n - 1u64).to_f64()
+    let ix = fx.floor().to_u64()
+    let iz = fz.floor().to_u64()
+    let jx = std.num.min(ix + 1u64, tile.n - 1u64)
+    let jz = std.num.min(iz + 1u64, tile.n - 1u64)
+    let tx = fx - ix.to_f64()
+    let tz = fz - iz.to_f64()
+    let n = tile.n
+    lerpf(
+        lerpf(tile.height[iz * n + ix], tile.height[iz * n + jx], tx),
+        lerpf(tile.height[jz * n + ix], tile.height[jz * n + jx], tx),
+        tz)
+}
+
+fn tile_slope(tile: TerrainTile, ix: u64, iz: u64) -> f64 {
+    let n = tile.n
+    let step = tile.size / (n - 1u64).to_f64()
+    let xm = if ix == 0u64 { ix } else { ix - 1u64 }
+    let xp = std.num.min(ix + 1u64, n - 1u64)
+    let zm = if iz == 0u64 { iz } else { iz - 1u64 }
+    let zp = std.num.min(iz + 1u64, n - 1u64)
+    let dx = (tile.height[iz * n + xp] - tile.height[iz * n + xm])
+        / (step * 2.0)
+    let dz = (tile.height[zp * n + ix] - tile.height[zm * n + ix])
+        / (step * 2.0)
+    (dx * dx + dz * dz).sqrt()
+}
+
+// ---- render ---------------------------------------------------------
+fn biome_col(b: u64) -> Col {
+    if b == 1u64 { col(0.32, 0.30, 0.29) }       // rock
+    else if b == 2u64 { col(0.76, 0.66, 0.42) }  // sand
+    else if b == 3u64 { col(0.92, 0.94, 0.97) }  // snow
+    else if b == 4u64 { col(0.10, 0.30, 0.12) }  // forest floor
+    else { col(0.22, 0.48, 0.16) }               // grass
+}
+
+fn terrain_vertex(tile: TerrainTile, ix: u64, iz: u64,
+    eye: V3) -> (V3, Col) {
+    let n = tile.n
+    let step = tile.size / (n - 1u64).to_f64()
+    let half = tile.size * 0.5
+    let x = -half + ix.to_f64() * step
+    let z = -half + iz.to_f64() * step
+    let i = iz * n + ix
+    let h = tile.height[i]
+    let xm = if ix == 0u64 { ix } else { ix - 1u64 }
+    let xp = std.num.min(ix + 1u64, n - 1u64)
+    let zm = if iz == 0u64 { iz } else { iz - 1u64 }
+    let zp = std.num.min(iz + 1u64, n - 1u64)
+    let dhx = (tile.height[iz * n + xp] - tile.height[iz * n + xm])
+        / (step * 2.0)
+    let dhz = (tile.height[zp * n + ix] - tile.height[zm * n + ix])
+        / (step * 2.0)
+    let normal = vnorm(v3(-dhx, 1.0, -dhz))
+    let albedo = biome_col(tile.biome[i])
+    // Dry grass variation + road blend.
+    let vary = 0.88 + 0.24 * hash2(99u64, ix.to_i64() / 3i64,
+        iz.to_i64() / 3i64)
+    let c = cscale(albedo, vary)
+    let road_c = col(0.45, 0.38, 0.30)
+    let c2 = clerp(c, road_c, clampf(tile.road_mask[i] * 1.4,
+        0.0, 1.0))
+    let lit = shade(normal, c2)
+    // Distance fog toward horizon colour, baked per vertex.
+    let dx = x - eye.x
+    let dz = z - eye.z
+    let dist = (dx * dx + dz * dz).sqrt()
+    let fog = clampf((dist - 350.0) / 900.0, 0.0, 0.75)
+    (v3(x, h, z), clerp(lit, col(0.62, 0.68, 0.78), fog))
+}
+
+fn push_box(mut tris: Vec<Tri>, cx: f64, cy: f64, cz: f64,
+    sx: f64, sy: f64, sz: f64, albedo: Col) {
+    let x0 = cx - sx * 0.5
+    let x1 = cx + sx * 0.5
+    let y0 = cy
+    let y1 = cy + sy
+    let z0 = cz - sz * 0.5
+    let z1 = cz + sz * 0.5
+    let faces = [
+        (v3(x0, y0, z1), v3(x1, y0, z1), v3(x1, y1, z1), v3(x0, y1, z1), v3(0.0, 0.0, 1.0)),
+        (v3(x1, y0, z0), v3(x0, y0, z0), v3(x0, y1, z0), v3(x1, y1, z0), v3(0.0, 0.0, -1.0)),
+        (v3(x1, y0, z1), v3(x1, y0, z0), v3(x1, y1, z0), v3(x1, y1, z1), v3(1.0, 0.0, 0.0)),
+        (v3(x0, y0, z0), v3(x0, y0, z1), v3(x0, y1, z1), v3(x0, y1, z0), v3(-1.0, 0.0, 0.0)),
+        (v3(x0, y1, z1), v3(x1, y1, z1), v3(x1, y1, z0), v3(x0, y1, z0), v3(0.0, 1.0, 0.0)),
+    ]
+    for f in faces {
+        let c = shade(f.4, albedo)
+        tris.push(Tri { a: f.0, b: f.1, c: f.2, ca: c, cb: c, cc: c })
+        tris.push(Tri { a: f.0, b: f.2, c: f.3, ca: c, cb: c, cc: c })
+    }
+}
+
+fn push_cone(mut tris: Vec<Tri>, cx: f64, cy: f64, cz: f64,
+    r: f64, h: f64, albedo: Col) {
+    let seg: u64 = 7
+    for i in 0..seg {
+        let a0 = i.to_f64() / seg.to_f64() * 6.283185307
+        let a1 = (i + 1u64).to_f64() / seg.to_f64() * 6.283185307
+        let p0 = v3(cx + a0.cos() * r, cy, cz + a0.sin() * r)
+        let p1 = v3(cx + a1.cos() * r, cy, cz + a1.sin() * r)
+        let top = v3(cx, cy + h, cz)
+        let nrm = vnorm(vcross(vsub(p1, p0), vsub(top, p0)))
+        let c = shade(nrm, albedo)
+        tris.push(Tri { a: p0, b: p1, c: top, ca: c, cb: c,
+            cc: cscale(c, 1.15) })
+    }
+}
+
+// Render baked tile at 1080p. Returns (tris_drawn, render_ms).
+pub fn render_terrain_into(mut f: Frame, doc: StampDoc,
+    tile: TerrainTile) -> (u64, f64) {
+    let t0 = std.perf.now_ns()
+    frame_reset(mut f, col(0.10, 0.32, 0.85), col(0.78, 0.80, 0.82))
+    let eye = v3(-340.0, 165.0, 440.0)
+    let cam = camera_look(eye, v3(30.0, 4.0, -30.0), 44.0, f.h)
+    let tris = Vec.new<Tri>()
+    let stride: u64 = 4
+    let n = tile.n
+    let gz: u64 = 0
+    while gz + stride < n {
+        let gx: u64 = 0
+        while gx + stride < n {
+            let (a, ca) = terrain_vertex(tile, gx, gz, eye)
+            let (b, cb) = terrain_vertex(tile, gx + stride, gz, eye)
+            let (c, cc) = terrain_vertex(tile, gx + stride,
+                gz + stride, eye)
+            let (d, cd) = terrain_vertex(tile, gx, gz + stride, eye)
+            tris.push(Tri { a: a, b: c, c: b, ca: ca, cb: cc, cc: cb })
+            tris.push(Tri { a: a, b: d, c: c, ca: ca, cb: cd, cc: cc })
+            gx = gx + stride
+        }
+        gz = gz + stride
+    }
+    // Water plane.
+    if doc.water > -900.0 {
+        let half = doc.size * 0.5
+        let wc = col(0.08, 0.30, 0.55)
+        tris.push(Tri { a: v3(-half, doc.water, -half),
+            b: v3(half, doc.water, half), c: v3(half, doc.water, -half),
+            ca: wc, cb: wc, cc: wc })
+        tris.push(Tri { a: v3(-half, doc.water, -half),
+            b: v3(-half, doc.water, half), c: v3(half, doc.water, half),
+            ca: wc, cb: wc, cc: wc })
+    }
+    // Scatter: deterministic pines on forest/grass, off road/water.
+    let trees: u64 = 0
+    for iz in 0..64u64 {
+        for ix in 0..64u64 {
+            let x = -480.0 + ix.to_f64() * 15.0
+                + hash2(7u64, ix.to_i64(), iz.to_i64()) * 9.0
+            let z = -480.0 + iz.to_f64() * 15.0
+                + hash2(13u64, ix.to_i64(), iz.to_i64()) * 9.0
+            let h = tile_sample(tile, x, z)
+            if h < doc.water + 1.5 || h > 52.0 { continue }
+            let fx = clampf((x + tile.size * 0.5) / tile.size,
+                0.0, 1.0) * (n - 1u64).to_f64()
+            let fz = clampf((z + tile.size * 0.5) / tile.size,
+                0.0, 1.0) * (n - 1u64).to_f64()
+            let idx = fz.to_u64() * n + fx.to_u64()
+            if tile.road_mask[idx] > 0.15 { continue }
+            let density = if tile.biome[idx] == 4u64 { 0.75 }
+                else if tile.biome[idx] == 0u64 { 0.16 } else { 0.0 }
+            if hash2(21u64, ix.to_i64(), iz.to_i64()) > density {
+                continue
+            }
+            let s = 0.8 + hash2(33u64, ix.to_i64(), iz.to_i64()) * 0.7
+            push_box(mut tris, x, h, z, 0.5, 2.2 * s, 0.5,
+                col(0.30, 0.20, 0.12))
+            push_cone(mut tris, x, h + 1.6 * s, z, 2.4 * s, 7.0 * s,
+                col(0.09, 0.32, 0.14))
+            trees = trees + 1u64
+        }
+    }
+    // Town pad houses: scale reference on the first pad stamp.
+    for s in doc.stamps {
+        if s.kind != 2u64 { continue }
+        let cx: f64 = 0.0
+        let cz: f64 = 0.0
+        let count = s.pts.len() / 2u64
+        for k in 0..count {
+            cx = cx + s.pts[k * 2u64]
+            cz = cz + s.pts[k * 2u64 + 1u64]
+        }
+        cx = cx / count.to_f64()
+        cz = cz / count.to_f64()
+        for hi in 0..9u64 {
+            let hx = cx + (hi % 3u64).to_f64() * 26.0 - 26.0
+                + hash2(51u64, hi.to_i64(), 1i64) * 6.0
+            let hz = cz + (hi / 3u64).to_f64() * 26.0 - 26.0
+                + hash2(53u64, hi.to_i64(), 2i64) * 6.0
+            let hy = tile_sample(tile, hx, hz)
+            let wall = if hi % 3u64 == 0u64 { col(0.85, 0.78, 0.66) }
+                else if hi % 3u64 == 1u64 { col(0.72, 0.42, 0.30) }
+                else { col(0.80, 0.82, 0.85) }
+            push_box(mut tris, hx, hy, hz, 14.0, 7.5, 11.0, wall)
+            push_cone(mut tris, hx, hy + 7.5, hz, 10.0, 5.0,
+                col(0.45, 0.22, 0.16))
+        }
+        break
+    }
+    let drawn = tris.len()
+    frame_render(mut f, cam, tris)
+    let ms = (std.perf.now_ns() - t0).to_f64() / 1000000.0
+    (drawn, ms)
+}
+
+test "stamp doc parses and bake is deterministic" {
+    let doc = stamp_doc_parse(move std.bytes.of_str(
+        "# demo\nseed 42\nsize 400\nwater 1\nstamp 0 60 60 1 1 4 -200 -200 0 -200 0 0 -200 0\npad 8 30 0 0 4 40 40 120 40 120 120 40 120\nroad 5 0.08 3 -180 160 0 80 160 40\n"))
+    assert doc.stamps.len() == 2u64
+    assert doc.roads.len() == 1u64
+    let a = terrain_bake(doc, 65u64)
+    let doc2 = stamp_doc_parse(move std.bytes.of_str(
+        "seed 42\nsize 400\nwater 1\nstamp 0 60 60 1 1 4 -200 -200 0 -200 0 0 -200 0\npad 8 30 0 0 4 40 40 120 40 120 120 40 120\nroad 5 0.08 3 -180 160 0 80 160 40\n"))
+    let b = terrain_bake(doc2, 65u64)
+    let sum_a: f64 = 0.0
+    let sum_b: f64 = 0.0
+    for i in 0..a.height.len() {
+        sum_a = sum_a + a.height[i]
+        sum_b = sum_b + b.height[i]
+    }
+    assert sum_a == sum_b
+    // Mountain corner higher than pad centre.
+    assert tile_sample(a, -150.0, -150.0) > tile_sample(a, 80.0, 80.0)
+    // Pad is flat at its stamp height.
+    let pad_h = tile_sample(a, 80.0, 80.0)
+    assert pad_h > 7.5 && pad_h < 8.5
+}
