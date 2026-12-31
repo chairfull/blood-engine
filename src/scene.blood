@@ -1,0 +1,408 @@
+// The shot scene: an articulated procedural character in a lit set.
+// Everything is tapered-box segments and ellipsoids lit per face;
+// the same triangle list is what a GPU path would consume.
+namespace atrium
+
+// Warm key, cool fill, sky ambient. Direction points toward the light.
+pub fn shade(normal: V3, albedo: Col) -> Col {
+    let key_dir = vnorm(v3(0.55, 0.8, 0.45))
+    let fill_dir = vnorm(v3(-0.7, 0.25, 0.55))
+    let k = clampf(vdot(normal, key_dir), 0.0, 1.0)
+    let f = clampf(vdot(normal, fill_dir), 0.0, 1.0)
+    let light = cadd(col(0.30, 0.40, 0.56),
+        cadd(cscale(col(1.30, 0.98, 0.68), k), cscale(col(0.20, 0.30, 0.46), f)))
+    cmul(albedo, light)
+}
+
+fn tri_out(mut tris: Vec<Tri>, a: V3, b: V3, c: V3, albedo: Col, inside: V3) {
+    let n = vcross(vsub(b, a), vsub(c, a))
+    let centroid = vscale(vadd(vadd(a, b), c), 1.0 / 3.0)
+    if vdot(n, vsub(centroid, inside)) < 0.0 {
+        let colr = shade(vnorm(vscale(n, -1.0)), albedo)
+        tris.push(Tri { a: a, b: c, c: b, ca: colr, cb: colr, cc: colr })
+    } else {
+        let colr = shade(vnorm(n), albedo)
+        tris.push(Tri { a: a, b: b, c: c, ca: colr, cb: colr, cc: colr })
+    }
+}
+
+fn quad_out(mut tris: Vec<Tri>, a: V3, b: V3, c: V3, d: V3, albedo: Col, inside: V3) {
+    tri_out(mut tris, a, b, c, albedo, inside)
+    tri_out(mut tris, a, c, d, albedo, inside)
+}
+
+// Oriented box from centre + three half-extent axis vectors.
+pub fn add_obox(mut tris: Vec<Tri>, centre: V3, ax: V3, ay: V3, az: V3, albedo: Col) {
+    let p000 = vsub(vsub(vsub(centre, ax), ay), az)
+    let p100 = vsub(vsub(vadd(centre, ax), ay), az)
+    let p110 = vsub(vadd(vadd(centre, ax), ay), az)
+    let p010 = vsub(vadd(vsub(centre, ax), ay), az)
+    let p001 = vadd(vsub(vsub(centre, ax), ay), az)
+    let p101 = vadd(vsub(vadd(centre, ax), ay), az)
+    let p111 = vadd(vadd(vadd(centre, ax), ay), az)
+    let p011 = vadd(vadd(vsub(centre, ax), ay), az)
+    quad_out(mut tris, p001, p101, p111, p011, albedo, centre)
+    quad_out(mut tris, p100, p000, p010, p110, albedo, centre)
+    quad_out(mut tris, p101, p100, p110, p111, albedo, centre)
+    quad_out(mut tris, p000, p001, p011, p010, albedo, centre)
+    quad_out(mut tris, p011, p111, p110, p010, albedo, centre)
+    quad_out(mut tris, p000, p100, p101, p001, albedo, centre)
+}
+
+pub fn rot_y(v: V3, a: f64) -> V3 {
+    let c = a.cos()
+    let s = a.sin()
+    v3(v.x * c + v.z * s, v.y, -v.x * s + v.z * c)
+}
+pub fn rot_x(v: V3, a: f64) -> V3 {
+    let c = a.cos()
+    let s = a.sin()
+    v3(v.x, v.y * c - v.z * s, v.y * s + v.z * c)
+}
+pub fn rot_z(v: V3, a: f64) -> V3 {
+    let c = a.cos()
+    let s = a.sin()
+    v3(v.x * c - v.y * s, v.x * s + v.y * c, v.z)
+}
+
+pub fn add_box(mut tris: Vec<Tri>, centre: V3, size: V3, albedo: Col, yaw: f64) {
+    add_obox(mut tris, centre,
+        rot_y(v3(size.x * 0.5, 0.0, 0.0), yaw),
+        v3(0.0, size.y * 0.5, 0.0),
+        rot_y(v3(0.0, 0.0, size.z * 0.5), yaw), albedo)
+}
+
+// Tapered box segment from a to b: the limb/body building block.
+// w = half width across, d = half depth, at each end.
+pub fn add_segment(mut tris: Vec<Tri>, a: V3, b: V3, w0: f64, d0: f64, w1: f64, d1: f64, albedo: Col) {
+    let dir = vnorm(vsub(b, a))
+    let side_raw = vcross(dir, v3(0.0, 0.0, 1.0))
+    let side = if vlen(side_raw) < 0.01 { v3(1.0, 0.0, 0.0) } else { vnorm(side_raw) }
+    let other = vnorm(vcross(dir, side))
+    let a00 = vadd(a, vadd(vscale(side, -w0), vscale(other, -d0)))
+    let a10 = vadd(a, vadd(vscale(side, w0), vscale(other, -d0)))
+    let a11 = vadd(a, vadd(vscale(side, w0), vscale(other, d0)))
+    let a01 = vadd(a, vadd(vscale(side, -w0), vscale(other, d0)))
+    let b00 = vadd(b, vadd(vscale(side, -w1), vscale(other, -d1)))
+    let b10 = vadd(b, vadd(vscale(side, w1), vscale(other, -d1)))
+    let b11 = vadd(b, vadd(vscale(side, w1), vscale(other, d1)))
+    let b01 = vadd(b, vadd(vscale(side, -w1), vscale(other, d1)))
+    let mid = vscale(vadd(a, b), 0.5)
+    quad_out(mut tris, a01, a11, b11, b01, albedo, mid)
+    quad_out(mut tris, a10, a00, b00, b10, albedo, mid)
+    quad_out(mut tris, a11, a10, b10, b11, albedo, mid)
+    quad_out(mut tris, a00, a01, b01, b00, albedo, mid)
+    quad_out(mut tris, a00, a10, a11, a01, albedo, mid)
+    quad_out(mut tris, b10, b00, b01, b11, albedo, mid)
+}
+
+pub fn add_ellipsoid(mut tris: Vec<Tri>, centre: V3, radii: V3, albedo: Col, yaw: f64) {
+    let around: u64 = 12
+    let bands: u64 = 7
+    for band in 0..bands {
+        let lat0 = -1.5707963 + 3.1415926 * band.to_f64() / bands.to_f64()
+        let lat1 = -1.5707963 + 3.1415926 * (band + 1u64).to_f64() / bands.to_f64()
+        for i in 0..around {
+            let lon0 = 6.2831853 * i.to_f64() / around.to_f64()
+            let lon1 = 6.2831853 * (i + 1u64).to_f64() / around.to_f64()
+            let p00 = ellipsoid_point(centre, radii, lat0, lon0, yaw)
+            let p10 = ellipsoid_point(centre, radii, lat0, lon1, yaw)
+            let p11 = ellipsoid_point(centre, radii, lat1, lon1, yaw)
+            let p01 = ellipsoid_point(centre, radii, lat1, lon0, yaw)
+            quad_out(mut tris, p00, p10, p11, p01, albedo, centre)
+        }
+    }
+}
+
+fn ellipsoid_point(centre: V3, radii: V3, lat: f64, lon: f64, yaw: f64) -> V3 {
+    let local = v3(radii.x * lat.cos() * lon.sin(), radii.y * lat.sin(),
+        radii.z * lat.cos() * lon.cos())
+    vadd(centre, rot_y(local, yaw))
+}
+
+// ---- Set: plaza ground with contact shadow, backdrop blocks, trees ----
+
+fn ground_colour(x: f64, z: f64) -> Col {
+    let checker = ((x * 2.0).floor() + (z * 2.0).floor()) % 2.0
+    let base = if checker == 0.0 { col(0.25, 0.21, 0.17) } else { col(0.19, 0.16, 0.13) }
+    let r = (x * x + z * z).sqrt()
+    let painted = if r <= 1.15 { cscale(base, 1.18) } else { base }
+    let lit = shade(v3(0.0, 1.0, 0.0), painted)
+    // Soft blob contact shadow, thrown away from the key light.
+    let dx = (x + 0.20) / 0.50
+    let dz = (z + 0.16) / 0.38
+    let d = dx * dx + dz * dz
+    let s0 = clampf(1.15 - d, 0.0, 1.0)
+    let s = s0 * s0 * (3.0 - 2.0 * s0)
+    // Ambient occlusion strip where the backdrop meets the ground.
+    let ao = clampf((z + 3.1) / 0.9, 0.0, 1.0)
+    cscale(lit, (1.0 - 0.64 * s) * (0.50 + 0.50 * ao))
+}
+
+fn add_ground(mut tris: Vec<Tri>) {
+    let step: f64 = 0.25
+    let nx: u64 = 48
+    let nz: u64 = 30
+    for iz in 0..nz {
+        for ix in 0..nx {
+            let x0 = -6.0 + ix.to_f64() * step
+            let z0 = -4.5 + iz.to_f64() * step
+            let x1 = x0 + step
+            let z1 = z0 + step
+            let a = v3(x0, 0.0, z0)
+            let b = v3(x1, 0.0, z0)
+            let c = v3(x1, 0.0, z1)
+            let d = v3(x0, 0.0, z1)
+            tris.push(Tri { a: a, b: c, c: b,
+                ca: ground_colour(x0, z0), cb: ground_colour(x1, z1), cc: ground_colour(x1, z0) })
+            tris.push(Tri { a: a, b: d, c: c,
+                ca: ground_colour(x0, z0), cb: ground_colour(x0, z1), cc: ground_colour(x1, z1) })
+        }
+    }
+}
+
+fn add_building(mut tris: Vec<Tri>, cx: f64, w: f64, h: f64, albedo: Col, lit_seed: u64) {
+    add_box(mut tris, v3(cx, h * 0.5, -3.3), v3(w, h, 1.0), albedo, 0.0)
+    add_box(mut tris, v3(cx, h + 0.06, -3.3), v3(w + 0.12, 0.12, 1.12),
+        cscale(albedo, 0.55), 0.0)
+    let cols: u64 = 3
+    let rows = (h / 0.62).floor().to_u64()
+    for row in 0..rows {
+        for cix in 0..cols {
+            let wx = cx - w * 0.5 + w * (cix.to_f64() + 0.5) / cols.to_f64()
+            let wy = 0.55 + row.to_f64() * 0.62
+            if wy > h - 0.35 { continue }
+            let lit = (row * 7u64 + cix * 3u64 + lit_seed) % 3u64 == 0u64
+            let glass = if lit { col(0.98, 0.62, 0.16) } else { col(0.03, 0.10, 0.18) }
+            let z = -2.79
+            quad_out(mut tris,
+                v3(wx - 0.11, wy - 0.16, z), v3(wx + 0.11, wy - 0.16, z),
+                v3(wx + 0.11, wy + 0.16, z), v3(wx - 0.11, wy + 0.16, z),
+                glass, v3(wx, wy, z - 1.0))
+        }
+    }
+}
+
+fn add_tree(mut tris: Vec<Tri>, x: f64, z: f64, s: f64) {
+    add_segment(mut tris, v3(x, 0.0, z), v3(x, 0.85 * s, z),
+        0.07 * s, 0.07 * s, 0.05 * s, 0.05 * s, col(0.16, 0.09, 0.05))
+    add_ellipsoid(mut tris, v3(x, 1.35 * s, z), v3(0.52, 0.58, 0.52),
+        col(0.02, 0.26, 0.06), 0.0)
+    add_ellipsoid(mut tris, v3(x - 0.34 * s, 1.05 * s, z + 0.1),
+        v3(0.36, 0.38, 0.36), col(0.04, 0.34, 0.07), 0.0)
+    add_ellipsoid(mut tris, v3(x + 0.36 * s, 1.12 * s, z - 0.05),
+        v3(0.38, 0.42, 0.38), col(0.015, 0.21, 0.05), 0.0)
+    add_box(mut tris, v3(x, 0.11, z), v3(0.80 * s, 0.22, 0.80 * s),
+        col(0.36, 0.17, 0.09), 0.0)
+}
+
+fn add_set(mut tris: Vec<Tri>) {
+    add_ground(mut tris)
+    add_building(mut tris, -4.6, 1.8, 2.7, col(0.03, 0.20, 0.24), 1u64)
+    add_building(mut tris, -2.75, 1.8, 3.4, col(0.42, 0.22, 0.05), 2u64)
+    add_building(mut tris, -0.92, 1.8, 2.35, col(0.38, 0.10, 0.07), 0u64)
+    add_building(mut tris, 0.92, 1.8, 3.0, col(0.16, 0.10, 0.30), 3u64)
+    add_building(mut tris, 2.75, 1.8, 2.5, col(0.10, 0.28, 0.13), 1u64)
+    add_building(mut tris, 4.6, 1.8, 3.2, col(0.06, 0.14, 0.34), 2u64)
+    add_tree(mut tris, -2.35, -1.55, 1.0)
+    add_tree(mut tris, 2.45, -1.75, 1.15)
+    // Clouds: flattened white ellipsoids above the roofs.
+    let cloud = col(0.92, 0.90, 0.88)
+    add_ellipsoid(mut tris, v3(-2.6, 3.9, -7.0), v3(1.15, 0.30, 0.4), cloud, 0.0)
+    add_ellipsoid(mut tris, v3(-1.8, 4.15, -7.0), v3(0.8, 0.34, 0.4), cloud, 0.0)
+    add_ellipsoid(mut tris, v3(2.9, 4.3, -7.5), v3(1.3, 0.32, 0.4), cloud, 0.0)
+    add_ellipsoid(mut tris, v3(3.8, 4.05, -7.5), v3(0.75, 0.28, 0.4), cloud, 0.0)
+}
+
+// ---- Character: walk-cycle pose from animation time t ----
+
+pub fn build_scene(t: f64) -> Vec<Tri> {
+    let tris = Vec.new<Tri>()
+    add_set(mut tris)
+    add_character(mut tris, t)
+    tris
+}
+
+fn add_character(mut tris: Vec<Tri>, t: f64) {
+    let yaw: f64 = 0.52 // three-quarter view: stride reads, face visible
+    let phase = t * 5.2
+    let swing = phase.sin()
+    let bob = 0.028 * (0.5 - 0.5 * (2.0 * phase).cos())
+    let roll = 0.055 * swing
+    let twist = 0.20 * swing
+    let lean: f64 = 0.09
+
+    let skin = col(0.48, 0.26, 0.15)
+    let hair = col(0.045, 0.03, 0.085)
+    let jacket = col(0.72, 0.065, 0.03)
+    let shirt = col(0.92, 0.80, 0.58)
+    let pants = col(0.02, 0.34, 0.37)
+    let mustard = col(0.88, 0.55, 0.07)
+    let coral = col(0.86, 0.27, 0.17)
+    let cream = col(0.88, 0.82, 0.68)
+
+    // Legs first, relative to the hip, so the pelvis can sit at the
+    // height that puts the lower foot on the ground.
+    let leg_len: f64 = 0.43
+    let hip_x: f64 = 0.105
+    let knee_r = leg_joint(phase, leg_len)
+    let ankle_r = leg_ankle(phase, leg_len)
+    let knee_l = leg_joint(phase + 3.1415926, leg_len)
+    let ankle_l = leg_ankle(phase + 3.1415926, leg_len)
+    let low = std.num.min(ankle_r.y, ankle_l.y)
+    let pelvis_y = 0.10 - low + bob
+    let pelvis = v3(0.0, pelvis_y, 0.0)
+
+    for side in 0..2u64 {
+        let s = if side == 0u64 { 1.0 } else { -1.0 }
+        let ph = if side == 0u64 { phase } else { phase + 3.1415926 }
+        let knee_rel = if side == 0u64 { knee_r } else { knee_l }
+        let ankle_rel = if side == 0u64 { ankle_r } else { ankle_l }
+        let hip = vadd(pelvis, rot_z(v3(s * hip_x, 0.0, 0.0), roll))
+        let knee = vadd(hip, knee_rel)
+        let ankle = vadd(hip, ankle_rel)
+        let sock_top = vadd(knee, vscale(vsub(ankle, knee), 0.72))
+        add_segment(mut tris, xf(hip, yaw), xf(knee, yaw),
+            0.088, 0.092, 0.068, 0.072, pants)
+        add_segment(mut tris, xf(knee, yaw), xf(sock_top, yaw),
+            0.066, 0.070, 0.052, 0.056, pants)
+        add_segment(mut tris, xf(sock_top, yaw), xf(ankle, yaw),
+            0.052, 0.056, 0.044, 0.048, coral)
+        // Shoe: cream upper on a coral sole, toe-off pitch when trailing.
+        let pitch = -0.55 * clampf(-ph.sin(), 0.0, 1.0)
+            + 0.18 * clampf(ph.sin(), 0.0, 1.0)
+        let foot_c = vadd(ankle, rot_x(v3(0.0, -0.055, 0.065), pitch))
+        add_obox(mut tris, xf(foot_c, yaw),
+            rot_y(v3(0.058, 0.0, 0.0), yaw),
+            rot_y(rot_x(v3(0.0, 0.038, 0.0), pitch), yaw),
+            rot_y(rot_x(v3(0.0, 0.0, 0.14), pitch), yaw), cream)
+        let sole_c = vadd(ankle, rot_x(v3(0.0, -0.095, 0.065), pitch))
+        add_obox(mut tris, xf(sole_c, yaw),
+            rot_y(v3(0.062, 0.0, 0.0), yaw),
+            rot_y(rot_x(v3(0.0, 0.016, 0.0), pitch), yaw),
+            rot_y(rot_x(v3(0.0, 0.0, 0.145), pitch), yaw), coral)
+    }
+
+    // Pelvis, belt, torso (jacket over a cream shirt front).
+    add_obox(mut tris, xf(vadd(pelvis, v3(0.0, 0.045, 0.0)), yaw),
+        rot_y(rot_z(v3(0.155, 0.0, 0.0), roll), yaw),
+        rot_y(rot_z(v3(0.0, 0.105, 0.0), roll), yaw),
+        rot_y(v3(0.0, 0.0, 0.105), yaw), pants)
+    add_obox(mut tris, xf(vadd(pelvis, v3(0.0, 0.155, 0.0)), yaw),
+        rot_y(rot_z(v3(0.16, 0.0, 0.0), roll), yaw),
+        rot_y(rot_z(v3(0.0, 0.028, 0.0), roll), yaw),
+        rot_y(v3(0.0, 0.0, 0.11), yaw), mustard)
+    let waist = vadd(pelvis, v3(0.0, 0.14, 0.0))
+    let chest = vadd(pelvis, v3(0.0, 0.54, 0.045))
+    add_segment(mut tris, xf(waist, yaw), xf(chest, yaw),
+        0.165, 0.108, 0.195, 0.118, jacket)
+    let shirt_c = vadd(pelvis, v3(0.0, 0.34, 0.105))
+    add_obox(mut tris, xf(shirt_c, yaw),
+        rot_y(v3(0.105, 0.0, 0.0), yaw),
+        rot_y(rot_x(v3(0.0, 0.20, 0.0), lean), yaw),
+        rot_y(rot_x(v3(0.0, 0.0, 0.022), lean), yaw), shirt)
+    add_obox(mut tris, xf(vadd(pelvis, v3(0.0, 0.555, -0.04)), yaw),
+        rot_y(v3(0.10, 0.0, 0.0), yaw), v3(0.0, 0.035, 0.0),
+        rot_y(v3(0.0, 0.0, 0.10), yaw), mustard)
+
+    // Arms swing against the same-side leg; elbows stay bent.
+    for side in 0..2u64 {
+        let s = if side == 0u64 { 1.0 } else { -1.0 }
+        let ph = if side == 0u64 { phase } else { phase + 3.1415926 }
+        let shoulder = vadd(chest, rot_y(rot_z(v3(s * 0.215, -0.02, 0.0), roll), twist))
+        let arm_ang = -0.58 * ph.sin()
+        let fore_ang = arm_ang + 0.62 + 0.22 * ph.sin()
+        let elbow = vadd(shoulder, v3(s * 0.055, -0.30 * arm_ang.cos(), 0.30 * arm_ang.sin()))
+        let wrist = vadd(elbow, v3(s * 0.02, -0.27 * fore_ang.cos(), 0.27 * fore_ang.sin()))
+        add_segment(mut tris, xf(shoulder, yaw), xf(elbow, yaw),
+            0.068, 0.068, 0.056, 0.056, jacket)
+        add_segment(mut tris, xf(elbow, yaw), xf(wrist, yaw),
+            0.050, 0.050, 0.042, 0.042, skin)
+        add_ellipsoid(mut tris, xf(vadd(wrist, v3(0.0, -0.045, 0.01)), yaw),
+            v3(0.046, 0.072, 0.050), skin, yaw)
+    }
+
+    // Neck and head, turned back toward the camera against the body yaw.
+    let neck_base = vadd(pelvis, v3(0.0, 0.54, 0.03))
+    let head_c = vadd(pelvis, v3(0.0, 0.80, 0.055))
+    add_segment(mut tris, xf(neck_base, yaw), xf(vadd(head_c, v3(0.0, -0.09, 0.0)), yaw),
+        0.052, 0.052, 0.048, 0.048, skin)
+    let head_yaw = yaw - 0.38 + 0.10 * (phase * 0.5).sin()
+    add_ellipsoid(mut tris, xf(head_c, yaw), v3(0.117, 0.148, 0.122), skin, head_yaw)
+    // Hair cap (shallower than the face so the forehead stays clear),
+    // side panels, and a swinging ponytail.
+    let hair_c = vadd(head_c, rot_y(v3(0.0, 0.048, -0.030), head_yaw - yaw))
+    add_ellipsoid(mut tris, xf(hair_c, yaw), v3(0.128, 0.152, 0.122), hair, head_yaw)
+    for side in 0..2u64 {
+        let s = if side == 0u64 { 1.0 } else { -1.0 }
+        let top = vadd(head_c, rot_y(v3(s * 0.115, 0.06, -0.01), head_yaw - yaw))
+        let jaw = vadd(head_c, rot_y(v3(s * 0.108, -0.13, 0.005), head_yaw - yaw))
+        add_segment(mut tris, xf(top, yaw), xf(jaw, yaw),
+            0.030, 0.075, 0.026, 0.068, hair)
+        let ear = vadd(head_c, rot_y(v3(s * 0.118, -0.015, 0.0), head_yaw - yaw))
+        add_ellipsoid(mut tris, xf(ear, yaw), v3(0.022, 0.038, 0.030), skin, head_yaw)
+    }
+    let tail_top = vadd(head_c, rot_y(v3(0.0, 0.10, -0.11), head_yaw - yaw))
+    let tail_tip = vadd(pelvis, v3(0.10 * (phase - 0.7).sin(), 0.38, -0.27))
+    add_segment(mut tris, xf(tail_top, yaw), xf(tail_tip, yaw),
+        0.058, 0.058, 0.034, 0.034, col(0.16, 0.05, 0.22))
+    add_ellipsoid(mut tris, xf(tail_top, yaw), v3(0.045, 0.045, 0.045), mustard, yaw)
+
+    // Face: eyes, brows, nose, mouth, blush — small boxes on the
+    // head ellipsoid's front, in the head's own frame.
+    let dark = col(0.03, 0.02, 0.02)
+    face_box(mut tris, head_c, yaw, head_yaw, v3(-0.046, 0.012, 0.113),
+        v3(0.015, 0.018, 0.012), dark)
+    face_box(mut tris, head_c, yaw, head_yaw, v3(0.046, 0.012, 0.113),
+        v3(0.015, 0.018, 0.012), dark)
+    face_box(mut tris, head_c, yaw, head_yaw, v3(-0.047, 0.052, 0.110),
+        v3(0.026, 0.008, 0.010), hair)
+    face_box(mut tris, head_c, yaw, head_yaw, v3(0.047, 0.052, 0.110),
+        v3(0.026, 0.008, 0.010), hair)
+    face_box(mut tris, head_c, yaw, head_yaw, v3(0.0, -0.032, 0.122),
+        v3(0.016, 0.030, 0.018), cscale(skin, 0.82))
+    face_box(mut tris, head_c, yaw, head_yaw, v3(0.0, -0.082, 0.104),
+        v3(0.032, 0.010, 0.010), col(0.48, 0.08, 0.07))
+    face_box(mut tris, head_c, yaw, head_yaw, v3(-0.072, -0.048, 0.096),
+        v3(0.026, 0.016, 0.008), col(0.62, 0.24, 0.18))
+    face_box(mut tris, head_c, yaw, head_yaw, v3(0.072, -0.048, 0.096),
+        v3(0.026, 0.016, 0.008), col(0.62, 0.24, 0.18))
+}
+
+fn xf(p: V3, yaw: f64) -> V3 { rot_y(p, yaw) }
+
+fn face_box(mut tris: Vec<Tri>, head_c: V3, yaw: f64, head_yaw: f64,
+    offset: V3, half: V3, albedo: Col) {
+    let rel = head_yaw - yaw
+    let centre = vadd(head_c, rot_y(offset, rel))
+    add_obox(mut tris, xf(centre, yaw),
+        rot_y(v3(half.x, 0.0, 0.0), head_yaw),
+        v3(0.0, half.y, 0.0),
+        rot_y(v3(0.0, 0.0, half.z), head_yaw), albedo)
+}
+
+// Knee offset from the hip for a walk phase; shin trails, knee bends
+// hardest while the leg swings through.
+fn leg_joint(phase: f64, len: f64) -> V3 {
+    let thigh = 0.62 * phase.sin()
+    v3(0.0, -len * thigh.cos(), len * thigh.sin())
+}
+fn leg_ankle(phase: f64, len: f64) -> V3 {
+    let thigh = 0.62 * phase.sin()
+    let bend = 0.18 + 0.85 * clampf((phase - 0.9).sin(), 0.0, 1.0)
+    let shin = thigh - bend
+    let knee = leg_joint(phase, len)
+    vadd(knee, v3(0.0, -len * shin.cos(), len * shin.sin()))
+}
+
+test "scene builds a real triangle list" {
+    let tris = build_scene(0.35)
+    assert tris.len() > 2000u64
+}
+
+test "walk pose keeps feet near the ground plane" {
+    // Ankle height relative to hip stays within one leg length.
+    let a = leg_ankle(0.0, 0.43)
+    assert a.y < -0.5
+    assert a.y > -0.87
+}

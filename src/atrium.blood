@@ -1,0 +1,164 @@
+// Atrium: agent-first game engine. Headless by default; every
+// feature is a CLI verb, every visual claim is a rendered PNG.
+//
+//   atrium shot [path] [time]   one frame to PNG (default shot.png, t=0.35)
+//   atrium bench [frames]       headless frames, prints mean frame ms
+//   atrium help
+//
+// Simulation runs on a fixed 60 Hz timestep behind an accumulator;
+// rendering (software rasteriser today, GPU path later) only reads
+// the resulting animation time.
+namespace atrium
+
+pub struct Sim {
+    tick: u64
+    acc: f64
+}
+
+pub fn sim_new() -> Sim { Sim { tick: 0u64, acc: 0.0 } }
+
+pub fn sim_step_dt() -> f64 { 1.0 / 60.0 }
+
+// Feed a frame duration; returns how many fixed steps ran.
+pub fn sim_advance(mut s: Sim, frame_dt: f64) -> u64 {
+    s.acc = s.acc + clampf(frame_dt, 0.0, 0.25)
+    let steps: u64 = 0
+    while s.acc >= sim_step_dt() {
+        s.acc = s.acc - sim_step_dt()
+        s.tick = s.tick + 1u64
+        steps = steps + 1u64
+    }
+    steps
+}
+
+pub fn sim_time(s: Sim) -> f64 { s.tick.to_f64() * sim_step_dt() }
+
+// Advance in 30 Hz frame chunks so the accumulator, not the caller,
+// decides the step count. Deterministic for a given target time.
+pub fn sim_run_to(mut s: Sim, target: f64) {
+    while sim_time(s) < target - sim_step_dt() * 0.5 {
+        sim_advance(mut s, 1.0 / 30.0)
+    }
+}
+
+pub fn render_into(mut f: Frame, t: f64) {
+    frame_reset(mut f, col(0.045, 0.22, 0.80), col(0.98, 0.62, 0.30))
+    let cam = camera_look(v3(0.0, 1.42, 3.55), v3(0.0, 0.94, 0.0), 38.0, f.h)
+    let tris = build_scene(t)
+    frame_render(mut f, cam, tris)
+}
+
+pub fn render_frame(t: f64, w: u64, h: u64) -> Frame {
+    let f = frame_new(w, h)
+    render_into(mut f, t)
+    f
+}
+
+fn parse_f64(s: str) -> f64 {
+    let value: f64 = 0.0
+    let frac: f64 = 0.0
+    let scale: f64 = 1.0
+    let neg = false
+    let seen_dot = false
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 45u8 { neg = true }
+        else if b == 46u8 { seen_dot = true }
+        else if b >= 48u8 && b <= 57u8 {
+            let digit = (b - 48u8).to_f64()
+            if seen_dot {
+                scale = scale * 0.1
+                frac = frac + digit * scale
+            } else {
+                value = value * 10.0 + digit
+            }
+        }
+    }
+    let total = value + frac
+    if neg { -total } else { total }
+}
+
+fn parse_u64(s: str) -> u64 {
+    let value: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 48u8 && b <= 57u8 {
+            value = value * 10u64 + (b - 48u8).to_u64()
+        }
+    }
+    value
+}
+
+fn out(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(s)?
+}
+
+pub fn main() fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let verb = if args.len() > 0u64 { args[0u64] } else { "help" }
+        if verb == "shot" {
+            let path = if args.len() > 1u64 { args[1u64] } else { "shot.png" }
+            let target = if args.len() > 2u64 { parse_f64(args[2u64]) } else { 0.35 }
+            let sim = sim_new()
+            sim_run_to(mut sim, target)
+            let t0 = std.perf.now_ns()
+            let frame = render_frame(sim_time(sim), 960u64, 540u64)
+            let png = frame_png(frame)
+            let ms = (std.perf.now_ns() - t0).to_f64() / 1000000.0
+            std.sys.Fs.write_atomic(path, png.view_of())?
+            out("shot ${path} 960x540 t=${sim_time(sim)} ticks=${sim.tick} render+png ${ms} ms, ${png.len()} bytes\n")?
+        } else if verb == "bench" {
+            let frames = if args.len() > 1u64 { parse_u64(args[1u64]) } else { 60u64 }
+            let n = if frames == 0u64 { 60u64 } else { frames }
+            let sim = sim_new()
+            sim_run_to(mut sim, 0.35)
+            // One frame buffer reused across the bench, warm-up untimed.
+            let frame = frame_new(960u64, 540u64)
+            render_into(mut frame, sim_time(sim))
+            let checksum = frame.rgb[0u64]
+            let total_ns: u64 = 0
+            let worst_ns: u64 = 0
+            for _i in 0..n {
+                let t0 = std.perf.now_ns()
+                sim_advance(mut sim, sim_step_dt())
+                render_into(mut frame, sim_time(sim))
+                checksum = checksum + frame.rgb[12345u64]
+                let dt = std.perf.now_ns() - t0
+                total_ns = total_ns + dt
+                if dt > worst_ns { worst_ns = dt }
+            }
+            let mean_ms = total_ns.to_f64() / n.to_f64() / 1000000.0
+            let worst_ms = worst_ns.to_f64() / 1000000.0
+            out("bench ${n} frames 960x540 software: mean ${mean_ms} ms, worst ${worst_ms} ms (checksum ${checksum})\n")?
+        } else {
+            out("atrium — headless engine verbs:\n  shot [path] [time]  render one frame to PNG (default shot.png, t=0.35)\n  bench [frames]      render N frames, print mean frame ms\n")?
+        }
+    }
+}
+
+test "fixed-step accumulator counts whole steps only" {
+    let sim = sim_new()
+    let steps = sim_advance(mut sim, 0.5)
+    // Frame dt clamps to 0.25 s, so at most 15 steps of 1/60.
+    assert steps == 15u64
+    assert sim.tick == 15u64
+    let more = sim_advance(mut sim, 1.0 / 30.0)
+    assert more == 2u64
+    assert sim_time(sim) > 0.28
+    assert sim_time(sim) < 0.29
+}
+
+test "render produces a non-blank frame" {
+    let f = render_frame(0.35, 160u64, 90u64)
+    let distinct: u64 = 0
+    let prev: f64 = -1.0
+    for i in 0..(160u64 * 90u64) {
+        let v = f.rgb[i * 3u64]
+        if v > prev + 0.01 || v < prev - 0.01 {
+            distinct = distinct + 1u64
+            prev = v
+        }
+    }
+    assert distinct > 20u64
+}
