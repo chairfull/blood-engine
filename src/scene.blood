@@ -216,6 +216,12 @@ fn add_set(mut tris: Vec<Tri>) {
 
 // ---- Character: walk-cycle pose from animation time t ----
 
+pub fn build_set() -> Vec<Tri> {
+    let tris = Vec.new<Tri>()
+    add_set(mut tris)
+    tris
+}
+
 pub fn build_scene(t: f64) -> Vec<Tri> {
     let tris = Vec.new<Tri>()
     add_set(mut tris)

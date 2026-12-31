@@ -1,0 +1,788 @@
+// glTF 2.0 binary (GLB) import: JSON chunk + binary buffers, one
+// skinned mesh primitive, one animation clip, base-colour texture.
+// Authoring format only — the runtime format is a baked flat binary
+// later (docs/GLTF.md). Own parser; no code copied.
+namespace atrium
+
+// ---- Minimal JSON DOM ----
+
+pub enum Json {
+    Null,
+    Bool(bool),
+    Num(f64),
+    Str(str),
+    Arr(Vec<Json>),
+    Obj(Vec<JsonPair>),
+}
+pub struct JsonPair { key: str, val: Json }
+
+struct JsonParser { data: Vec<u8>, pos: u64 }
+
+fn jp_ws(mut p: JsonParser) {
+    while p.pos < p.data.len() {
+        let b = p.data[p.pos]
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+            p.pos = p.pos + 1u64
+        } else { return }
+    }
+}
+
+fn jp_peek(p: JsonParser) -> u8 {
+    if p.pos < p.data.len() { p.data[p.pos] } else { 0u8 }
+}
+
+fn jp_string(mut p: JsonParser) -> str {
+    // Assumes current byte is the opening quote.
+    p.pos = p.pos + 1u64
+    let out = std.bytes.Bytes.new()
+    while p.pos < p.data.len() {
+        let b = p.data[p.pos]
+        p.pos = p.pos + 1u64
+        if b == 34u8 { break }
+        if b == 92u8 && p.pos < p.data.len() {
+            let e = p.data[p.pos]
+            p.pos = p.pos + 1u64
+            if e == 110u8 { out.push_byte(10u8) }
+            else if e == 116u8 { out.push_byte(9u8) }
+            else if e == 114u8 { out.push_byte(13u8) }
+            else if e == 117u8 {
+                // \uXXXX: ASCII kept, rest becomes '?'. Names we
+                // match on (keys, paths) are ASCII in practice.
+                let code: u64 = 0
+                for _i in 0..4u64 {
+                    if p.pos < p.data.len() {
+                        let h = p.data[p.pos]
+                        p.pos = p.pos + 1u64
+                        code = code * 16u64 + hex_val(h)
+                    }
+                }
+                if code < 128u64 { out.push_byte(code.to_u8()) }
+                else { out.push_byte(63u8) }
+            } else { out.push_byte(e) }
+        } else {
+            out.push_byte(b)
+        }
+    }
+    let decoded = try out.to_str()
+    match decoded {
+        Result.Ok(v) => v,
+        Result.Err(_) => "",
+    }
+}
+
+fn hex_val(b: u8) -> u64 {
+    if b >= 48u8 && b <= 57u8 { (b - 48u8).to_u64() }
+    else if b >= 97u8 && b <= 102u8 { (b - 97u8).to_u64() + 10u64 }
+    else if b >= 65u8 && b <= 70u8 { (b - 65u8).to_u64() + 10u64 }
+    else { 0u64 }
+}
+
+fn jp_number(mut p: JsonParser) -> f64 {
+    let neg = false
+    if jp_peek(p) == 45u8 { neg = true; p.pos = p.pos + 1u64 }
+    let value: f64 = 0.0
+    while p.pos < p.data.len() {
+        let b = p.data[p.pos]
+        if b >= 48u8 && b <= 57u8 {
+            value = value * 10.0 + (b - 48u8).to_f64()
+            p.pos = p.pos + 1u64
+        } else { break }
+    }
+    if jp_peek(p) == 46u8 {
+        p.pos = p.pos + 1u64
+        let scale: f64 = 0.1
+        while p.pos < p.data.len() {
+            let b = p.data[p.pos]
+            if b >= 48u8 && b <= 57u8 {
+                value = value + (b - 48u8).to_f64() * scale
+                scale = scale * 0.1
+                p.pos = p.pos + 1u64
+            } else { break }
+        }
+    }
+    let e = jp_peek(p)
+    if e == 101u8 || e == 69u8 {
+        p.pos = p.pos + 1u64
+        let eneg = false
+        let s = jp_peek(p)
+        if s == 45u8 { eneg = true; p.pos = p.pos + 1u64 }
+        else if s == 43u8 { p.pos = p.pos + 1u64 }
+        let exp: f64 = 0.0
+        while p.pos < p.data.len() {
+            let b = p.data[p.pos]
+            if b >= 48u8 && b <= 57u8 {
+                exp = exp * 10.0 + (b - 48u8).to_f64()
+                p.pos = p.pos + 1u64
+            } else { break }
+        }
+        let k = if eneg { -exp } else { exp }
+        value = value * (k * 2.302585092994046).exp()
+    }
+    if neg { -value } else { value }
+}
+
+fn jp_value(mut p: JsonParser) -> Json {
+    jp_ws(mut p)
+    let b = jp_peek(p)
+    if b == 123u8 {
+        p.pos = p.pos + 1u64
+        let pairs = Vec.new<JsonPair>()
+        jp_ws(mut p)
+        if jp_peek(p) == 125u8 { p.pos = p.pos + 1u64; return Json.Obj(pairs) }
+        loop {
+            jp_ws(mut p)
+            let key = jp_string(mut p)
+            jp_ws(mut p)
+            if jp_peek(p) == 58u8 { p.pos = p.pos + 1u64 }
+            let val = jp_value(mut p)
+            pairs.push(JsonPair { key: key, val: val })
+            jp_ws(mut p)
+            let c = jp_peek(p)
+            p.pos = p.pos + 1u64
+            if c != 44u8 { break }
+        }
+        Json.Obj(pairs)
+    } else if b == 91u8 {
+        p.pos = p.pos + 1u64
+        let items = Vec.new<Json>()
+        jp_ws(mut p)
+        if jp_peek(p) == 93u8 { p.pos = p.pos + 1u64; return Json.Arr(items) }
+        loop {
+            items.push(jp_value(mut p))
+            jp_ws(mut p)
+            let c = jp_peek(p)
+            p.pos = p.pos + 1u64
+            if c != 44u8 { break }
+        }
+        Json.Arr(items)
+    } else if b == 34u8 {
+        Json.Str(jp_string(mut p))
+    } else if b == 116u8 {
+        p.pos = p.pos + 4u64
+        Json.Bool(true)
+    } else if b == 102u8 {
+        p.pos = p.pos + 5u64
+        Json.Bool(false)
+    } else if b == 110u8 {
+        p.pos = p.pos + 4u64
+        Json.Null
+    } else {
+        Json.Num(jp_number(mut p))
+    }
+}
+
+pub fn json_parse(move data: Vec<u8>) -> Json {
+    let p = JsonParser { data: data, pos: 0u64 }
+    jp_value(mut p)
+}
+
+pub fn json_get(j: Json, key: str) -> Json {
+    match j {
+        Json.Obj(pairs) => {
+            for pair in pairs {
+                if pair.key == key { return pair.val.clone() }
+            }
+            Json.Null
+        },
+        _ => Json.Null,
+    }
+}
+
+pub fn json_at(j: Json, i: u64) -> Json {
+    match j {
+        Json.Arr(items) => {
+            if i < items.len() { items[i].clone() } else { Json.Null }
+        },
+        _ => Json.Null,
+    }
+}
+
+pub fn json_count(j: Json) -> u64 {
+    match j {
+        Json.Arr(items) => items.len(),
+        Json.Obj(pairs) => pairs.len(),
+        _ => 0u64,
+    }
+}
+
+pub fn json_num(j: Json, fallback: f64) -> f64 {
+    match j {
+        Json.Num(v) => v,
+        _ => fallback,
+    }
+}
+
+pub fn json_str(j: Json) -> str {
+    match j {
+        Json.Str(s) => s.clone(),
+        _ => "",
+    }
+}
+
+// ---- 4x4 matrices, column-major like glTF ----
+
+pub struct Mat4 { m: Vec<f64> }
+
+pub fn mat_identity() -> Mat4 {
+    let m = Vec.filled<f64>(16u64, 0.0)
+    m[0u64] = 1.0; m[5u64] = 1.0; m[10u64] = 1.0; m[15u64] = 1.0
+    Mat4 { m: m }
+}
+
+pub fn mat_mul(a: Mat4, b: Mat4) -> Mat4 {
+    let m = Vec.filled<f64>(16u64, 0.0)
+    for c in 0..4u64 {
+        for r in 0..4u64 {
+            let s: f64 = 0.0
+            for k in 0..4u64 {
+                s = s + a.m[k * 4u64 + r] * b.m[c * 4u64 + k]
+            }
+            m[c * 4u64 + r] = s
+        }
+    }
+    Mat4 { m: m }
+}
+
+pub fn mat_point(a: Mat4, p: V3) -> V3 {
+    v3(a.m[0u64] * p.x + a.m[4u64] * p.y + a.m[8u64] * p.z + a.m[12u64],
+       a.m[1u64] * p.x + a.m[5u64] * p.y + a.m[9u64] * p.z + a.m[13u64],
+       a.m[2u64] * p.x + a.m[6u64] * p.y + a.m[10u64] * p.z + a.m[14u64])
+}
+
+pub fn mat_dir(a: Mat4, p: V3) -> V3 {
+    v3(a.m[0u64] * p.x + a.m[4u64] * p.y + a.m[8u64] * p.z,
+       a.m[1u64] * p.x + a.m[5u64] * p.y + a.m[9u64] * p.z,
+       a.m[2u64] * p.x + a.m[6u64] * p.y + a.m[10u64] * p.z)
+}
+
+// Translation * quaternion rotation * scale. q = (x, y, z, w).
+pub fn mat_trs(t: V3, q: Vec<f64>, s: V3) -> Mat4 {
+    let x = q[0u64]; let y = q[1u64]; let z = q[2u64]; let w = q[3u64]
+    let m = Vec.filled<f64>(16u64, 0.0)
+    m[0u64] = (1.0 - 2.0 * (y * y + z * z)) * s.x
+    m[1u64] = 2.0 * (x * y + z * w) * s.x
+    m[2u64] = 2.0 * (x * z - y * w) * s.x
+    m[4u64] = 2.0 * (x * y - z * w) * s.y
+    m[5u64] = (1.0 - 2.0 * (x * x + z * z)) * s.y
+    m[6u64] = 2.0 * (y * z + x * w) * s.y
+    m[8u64] = 2.0 * (x * z + y * w) * s.z
+    m[9u64] = 2.0 * (y * z - x * w) * s.z
+    m[10u64] = (1.0 - 2.0 * (x * x + y * y)) * s.z
+    m[12u64] = t.x; m[13u64] = t.y; m[14u64] = t.z; m[15u64] = 1.0
+    Mat4 { m: m }
+}
+
+fn quat_slerp(a: Vec<f64>, b: Vec<f64>, t: f64) -> Vec<f64> {
+    let dot = a[0u64] * b[0u64] + a[1u64] * b[1u64]
+        + a[2u64] * b[2u64] + a[3u64] * b[3u64]
+    let sign: f64 = 1.0
+    if dot < 0.0 { dot = -dot; sign = -1.0 }
+    let out = Vec.filled<f64>(4u64, 0.0)
+    if dot > 0.9995 {
+        for i in 0..4u64 {
+            out[i] = lerpf(a[i], sign * b[i], t)
+        }
+    } else {
+        let theta = dot.clamp(-1.0, 1.0).acos()
+        let s = theta.sin()
+        let wa = ((1.0 - t) * theta).sin() / s
+        let wb = (t * theta).sin() / s
+        for i in 0..4u64 {
+            out[i] = wa * a[i] + wb * sign * b[i]
+        }
+    }
+    let l = (out[0u64] * out[0u64] + out[1u64] * out[1u64]
+        + out[2u64] * out[2u64] + out[3u64] * out[3u64]).sqrt()
+    if l > 0.000001 {
+        for i in 0..4u64 { out[i] = out[i] / l }
+    }
+    out
+}
+
+// ---- Model ----
+
+pub struct GltfNode {
+    parent: i64
+    children: Vec<u64>
+    rest_t: V3
+    rest_q: Vec<f64>
+    rest_s: V3
+    rest_matrix: Mat4
+    has_matrix: bool
+    mesh: i64
+    skin: i64
+}
+
+pub struct GltfChannel {
+    node: u64
+    path: str
+    times: Vec<f64>
+    values: Vec<f64>
+    comps: u64
+}
+
+pub struct GltfModel {
+    positions: Vec<V3>
+    normals: Vec<V3>
+    uvs: Vec<f64>
+    joints: Vec<u64>
+    weights: Vec<f64>
+    indices: Vec<u64>
+    nodes: Vec<GltfNode>
+    skin_joints: Vec<u64>
+    inverse_bind: Vec<Mat4>
+    channels: Vec<GltfChannel>
+    duration: f64
+    base_color: Col
+    tex_w: u64
+    tex_h: u64
+    tex_pixels: Vec<u8>
+    tex_channels: u64
+}
+
+fn read_u32le(data: Vec<u8>, at: u64) -> u32 {
+    data[at].to_u32() | (data[at + 1u64].to_u32() << 8u32)
+        | (data[at + 2u64].to_u32() << 16u32)
+        | (data[at + 3u64].to_u32() << 24u32)
+}
+
+fn read_u16le(data: Vec<u8>, at: u64) -> u64 {
+    data[at].to_u64() | (data[at + 1u64].to_u64() << 8u64)
+}
+
+// IEEE-754 binary32 decode by hand (no bitcast assumed).
+fn f32_from_bits(bits: u32) -> f64 {
+    let sign: f64 = if bits >> 31u32 != 0u32 { -1.0 } else { 1.0 }
+    let exp = ((bits >> 23u32) & 0xFFu32).to_f64()
+    let mant = (bits & 0x7FFFFFu32).to_f64()
+    if exp == 255.0 { return 0.0 }
+    if exp == 0.0 {
+        return sign * (mant / 8388608.0) * (2.0f64.ln() * -126.0).exp()
+    }
+    sign * (1.0 + mant / 8388608.0) * (2.0f64.ln() * (exp - 127.0)).exp()
+}
+
+fn read_f32le(data: Vec<u8>, at: u64) -> f64 {
+    f32_from_bits(read_u32le(data, at))
+}
+
+// Accessor layout resolved against the binary chunk.
+struct AccLayout {
+    offset: u64
+    count: u64
+    comp_type: u64
+    comps: u64
+    stride: u64
+}
+
+fn acc_layout(root: Json, bin_start: u64, index: u64) -> AccLayout {
+    let acc = json_at(json_get(root, "accessors"), index)
+    let view_index = json_num(json_get(acc, "bufferView"), 0.0).to_u64()
+    let view = json_at(json_get(root, "bufferViews"), view_index)
+    let type_name = json_str(json_get(acc, "type"))
+    let comps = if type_name == "VEC2" { 2u64 }
+        else if type_name == "VEC3" { 3u64 }
+        else if type_name == "VEC4" { 4u64 }
+        else if type_name == "MAT4" { 16u64 }
+        else { 1u64 }
+    let comp_type = json_num(json_get(acc, "componentType"), 5126.0).to_u64()
+    let comp_bytes = if comp_type == 5126u64 || comp_type == 5125u64 { 4u64 }
+        else if comp_type == 5123u64 || comp_type == 5122u64 { 2u64 }
+        else { 1u64 }
+    let stride = json_num(json_get(view, "byteStride"), 0.0).to_u64()
+    AccLayout {
+        offset: bin_start
+            + json_num(json_get(view, "byteOffset"), 0.0).to_u64()
+            + json_num(json_get(acc, "byteOffset"), 0.0).to_u64(),
+        count: json_num(json_get(acc, "count"), 0.0).to_u64(),
+        comp_type: comp_type,
+        comps: comps,
+        stride: if stride == 0u64 { comp_bytes * comps } else { stride },
+    }
+}
+
+fn acc_f64(data: Vec<u8>, lay: AccLayout, i: u64, comp: u64) -> f64 {
+    let comp_bytes = if lay.comp_type == 5126u64 || lay.comp_type == 5125u64 { 4u64 }
+        else if lay.comp_type == 5123u64 || lay.comp_type == 5122u64 { 2u64 }
+        else { 1u64 }
+    let at = lay.offset + i * lay.stride + comp * comp_bytes
+    if lay.comp_type == 5126u64 { read_f32le(data, at) }
+    else if lay.comp_type == 5123u64 { read_u16le(data, at).to_f64() }
+    else if lay.comp_type == 5125u64 { read_u32le(data, at).to_f64() }
+    else { data[at].to_f64() }
+}
+
+fn json_vec3(j: Json, fallback: V3) -> V3 {
+    if json_count(j) >= 3u64 {
+        v3(json_num(json_at(j, 0u64), 0.0),
+           json_num(json_at(j, 1u64), 0.0),
+           json_num(json_at(j, 2u64), 0.0))
+    } else { fallback }
+}
+
+fn json_vec4(j: Json, fallback: Vec<f64>) -> Vec<f64> {
+    if json_count(j) >= 4u64 {
+        let out = Vec.filled<f64>(4u64, 0.0)
+        for i in 0..4u64 { out[i] = json_num(json_at(j, i), 0.0) }
+        out
+    } else { fallback }
+}
+
+pub fn gltf_parse(data: Vec<u8>) -> GltfModel {
+    // GLB header + JSON chunk + BIN chunk.
+    let json_len = read_u32le(data, 12u64).to_u64()
+    let json_bytes = Vec.new<u8>()
+    for i in 0..json_len { json_bytes.push(data[20u64 + i]) }
+    let root = json_parse(move json_bytes)
+    let bin_header = 20u64 + json_len
+    let bin_start = bin_header + 8u64
+
+    // Nodes.
+    let nodes_json = json_get(root, "nodes")
+    let nodes = Vec.new<GltfNode>()
+    for ni in 0..json_count(nodes_json) {
+        let n = json_at(nodes_json, ni)
+        let children = Vec.new<u64>()
+        let children_json = json_get(n, "children")
+        for ci in 0..json_count(children_json) {
+            children.push(json_num(json_at(children_json, ci), 0.0).to_u64())
+        }
+        let matrix_json = json_get(n, "matrix")
+        let has_matrix = json_count(matrix_json) >= 16u64
+        let rest_matrix = mat_identity()
+        if has_matrix {
+            for i in 0..16u64 {
+                rest_matrix.m[i] = json_num(json_at(matrix_json, i), 0.0)
+            }
+        }
+        let mesh_v = json_get(n, "mesh")
+        let skin_v = json_get(n, "skin")
+        nodes.push(GltfNode {
+            parent: -1i64,
+            children: children,
+            rest_t: json_vec3(json_get(n, "translation"), v3(0.0, 0.0, 0.0)),
+            rest_q: json_vec4(json_get(n, "rotation"),
+                [0.0, 0.0, 0.0, 1.0]),
+            rest_s: json_vec3(json_get(n, "scale"), v3(1.0, 1.0, 1.0)),
+            rest_matrix: rest_matrix,
+            has_matrix: has_matrix,
+            mesh: match mesh_v { Json.Num(v) => v.to_i64(), _ => -1i64 },
+            skin: match skin_v { Json.Num(v) => v.to_i64(), _ => -1i64 },
+        })
+    }
+    for ni in 0..nodes.len() {
+        for child in nodes[ni].children {
+            nodes[child].parent = ni.to_i64()
+        }
+    }
+
+    // First mesh primitive of the first skinned node (spike scope:
+    // one character, one primitive; multi-primitive is a bake step).
+    let prim = json_at(json_get(json_at(json_get(root, "meshes"), 0u64),
+        "primitives"), 0u64)
+    let attrs = json_get(prim, "attributes")
+    let pos_lay = acc_layout(root, bin_start,
+        json_num(json_get(attrs, "POSITION"), 0.0).to_u64())
+    let nrm_lay = acc_layout(root, bin_start,
+        json_num(json_get(attrs, "NORMAL"), 0.0).to_u64())
+    let uv_lay = acc_layout(root, bin_start,
+        json_num(json_get(attrs, "TEXCOORD_0"), 0.0).to_u64())
+    let jnt_lay = acc_layout(root, bin_start,
+        json_num(json_get(attrs, "JOINTS_0"), 0.0).to_u64())
+    let wgt_lay = acc_layout(root, bin_start,
+        json_num(json_get(attrs, "WEIGHTS_0"), 0.0).to_u64())
+    let idx_lay = acc_layout(root, bin_start,
+        json_num(json_get(prim, "indices"), 0.0).to_u64())
+
+    let positions = Vec.new<V3>()
+    let normals = Vec.new<V3>()
+    let uvs = Vec.new<f64>()
+    let joints = Vec.new<u64>()
+    let weights = Vec.new<f64>()
+    for i in 0..pos_lay.count {
+        positions.push(v3(acc_f64(data, pos_lay, i, 0u64),
+            acc_f64(data, pos_lay, i, 1u64),
+            acc_f64(data, pos_lay, i, 2u64)))
+        normals.push(v3(acc_f64(data, nrm_lay, i, 0u64),
+            acc_f64(data, nrm_lay, i, 1u64),
+            acc_f64(data, nrm_lay, i, 2u64)))
+        uvs.push(acc_f64(data, uv_lay, i, 0u64))
+        uvs.push(acc_f64(data, uv_lay, i, 1u64))
+        for c in 0..4u64 {
+            joints.push(acc_f64(data, jnt_lay, i, c).to_u64())
+            weights.push(acc_f64(data, wgt_lay, i, c))
+        }
+    }
+    let indices = Vec.new<u64>()
+    for i in 0..idx_lay.count {
+        indices.push(acc_f64(data, idx_lay, i, 0u64).to_u64())
+    }
+
+    // Skin.
+    let skin = json_at(json_get(root, "skins"), 0u64)
+    let skin_joints = Vec.new<u64>()
+    let joints_json = json_get(skin, "joints")
+    for i in 0..json_count(joints_json) {
+        skin_joints.push(json_num(json_at(joints_json, i), 0.0).to_u64())
+    }
+    let inverse_bind = Vec.new<Mat4>()
+    let ibm_lay = acc_layout(root, bin_start,
+        json_num(json_get(skin, "inverseBindMatrices"), 0.0).to_u64())
+    for i in 0..ibm_lay.count {
+        let m = mat_identity()
+        for c in 0..16u64 { m.m[c] = acc_f64(data, ibm_lay, i, c) }
+        inverse_bind.push(m)
+    }
+
+    // First animation clip.
+    let anim = json_at(json_get(root, "animations"), 0u64)
+    let samplers = json_get(anim, "samplers")
+    let channels_json = json_get(anim, "channels")
+    let channels = Vec.new<GltfChannel>()
+    let duration: f64 = 0.0
+    for ci in 0..json_count(channels_json) {
+        let channel = json_at(channels_json, ci)
+        let sampler = json_at(samplers,
+            json_num(json_get(channel, "sampler"), 0.0).to_u64())
+        let target = json_get(channel, "target")
+        let in_lay = acc_layout(root, bin_start,
+            json_num(json_get(sampler, "input"), 0.0).to_u64())
+        let out_lay = acc_layout(root, bin_start,
+            json_num(json_get(sampler, "output"), 0.0).to_u64())
+        let times = Vec.new<f64>()
+        for i in 0..in_lay.count {
+            let t = acc_f64(data, in_lay, i, 0u64)
+            times.push(t)
+            if t > duration { duration = t }
+        }
+        let values = Vec.new<f64>()
+        for i in 0..out_lay.count {
+            for c in 0..out_lay.comps {
+                values.push(acc_f64(data, out_lay, i, c))
+            }
+        }
+        channels.push(GltfChannel {
+            node: json_num(json_get(target, "node"), 0.0).to_u64(),
+            path: json_str(json_get(target, "path")),
+            times: times,
+            values: values,
+            comps: out_lay.comps,
+        })
+    }
+
+    // Material base colour + texture image (JPEG/PNG via image pkg).
+    let material = json_at(json_get(root, "materials"),
+        json_num(json_get(prim, "material"), 0.0).to_u64())
+    let pbr = json_get(material, "pbrMetallicRoughness")
+    let factor = json_get(pbr, "baseColorFactor")
+    let base_color = if json_count(factor) >= 3u64 {
+        col(json_num(json_at(factor, 0u64), 1.0),
+            json_num(json_at(factor, 1u64), 1.0),
+            json_num(json_at(factor, 2u64), 1.0))
+    } else { col(1.0, 1.0, 1.0) }
+
+    let tex_w: u64 = 0
+    let tex_h: u64 = 0
+    let tex_pixels = Vec.new<u8>()
+    let tex_channels: u64 = 0
+    let tex_ref = json_get(pbr, "baseColorTexture")
+    if json_count(tex_ref) > 0u64 {
+        let texture = json_at(json_get(root, "textures"),
+            json_num(json_get(tex_ref, "index"), 0.0).to_u64())
+        let image_json = json_at(json_get(root, "images"),
+            json_num(json_get(texture, "source"), 0.0).to_u64())
+        let view = json_at(json_get(root, "bufferViews"),
+            json_num(json_get(image_json, "bufferView"), 0.0).to_u64())
+        let img_off = bin_start
+            + json_num(json_get(view, "byteOffset"), 0.0).to_u64()
+        let img_len = json_num(json_get(view, "byteLength"), 0.0).to_u64()
+        let img_bytes = Vec.new<u8>()
+        for i in 0..img_len { img_bytes.push(data[img_off + i]) }
+        let decoded = try image.decode(img_bytes.view_of(), image.Caps {})
+        match decoded {
+            Result.Ok(img) => {
+                tex_w = img.w.to_u64()
+                tex_h = img.h.to_u64()
+                if tex_w > 0u64 && tex_h > 0u64 {
+                    tex_channels = img.pixels.len() / (tex_w * tex_h)
+                }
+                for b in img.pixels { tex_pixels.push(b) }
+            },
+            Result.Err(_) => {},
+        }
+    }
+
+    GltfModel {
+        positions: positions,
+        normals: normals,
+        uvs: uvs,
+        joints: joints,
+        weights: weights,
+        indices: indices,
+        nodes: nodes,
+        skin_joints: skin_joints,
+        inverse_bind: inverse_bind,
+        channels: channels,
+        duration: duration,
+        base_color: base_color,
+        tex_w: tex_w,
+        tex_h: tex_h,
+        tex_pixels: tex_pixels,
+        tex_channels: tex_channels,
+    }
+}
+
+// Sample one channel at time t into comps values.
+fn channel_sample(ch: GltfChannel, t: f64) -> Vec<f64> {
+    let n = ch.times.len()
+    let out = Vec.filled<f64>(ch.comps, 0.0)
+    if n == 0u64 { return out }
+    if t <= ch.times[0u64] {
+        for c in 0..ch.comps { out[c] = ch.values[c] }
+        return out
+    }
+    if t >= ch.times[n - 1u64] {
+        for c in 0..ch.comps {
+            out[c] = ch.values[(n - 1u64) * ch.comps + c]
+        }
+        return out
+    }
+    let i: u64 = 0
+    while i + 1u64 < n && ch.times[i + 1u64] < t { i = i + 1u64 }
+    let t0 = ch.times[i]
+    let t1 = ch.times[i + 1u64]
+    let f = if t1 > t0 { (t - t0) / (t1 - t0) } else { 0.0 }
+    if ch.comps == 4u64 {
+        let a = Vec.filled<f64>(4u64, 0.0)
+        let b = Vec.filled<f64>(4u64, 0.0)
+        for c in 0..4u64 {
+            a[c] = ch.values[i * 4u64 + c]
+            b[c] = ch.values[(i + 1u64) * 4u64 + c]
+        }
+        return quat_slerp(a, b, f)
+    }
+    for c in 0..ch.comps {
+        out[c] = lerpf(ch.values[i * ch.comps + c],
+            ch.values[(i + 1u64) * ch.comps + c], f)
+    }
+    out
+}
+
+// World matrices for every node at animation time t (looped).
+pub fn gltf_world_matrices(model: GltfModel, t: f64) -> Vec<Mat4> {
+    let n = model.nodes.len()
+    let local_t = Vec.new<V3>()
+    let local_q = Vec.new<Vec<f64>>()
+    let local_s = Vec.new<V3>()
+    for node in model.nodes {
+        local_t.push(node.rest_t)
+        local_q.push(node.rest_q.clone())
+        local_s.push(node.rest_s)
+    }
+    let looped = if model.duration > 0.0 {
+        t - (t / model.duration).floor() * model.duration
+    } else { 0.0 }
+    for ch in model.channels {
+        if ch.node >= n { continue }
+        let v = channel_sample(ch, looped)
+        if ch.path == "translation" {
+            local_t[ch.node] = v3(v[0u64], v[1u64], v[2u64])
+        } else if ch.path == "rotation" {
+            local_q[ch.node] = v
+        } else if ch.path == "scale" {
+            local_s[ch.node] = v3(v[0u64], v[1u64], v[2u64])
+        }
+    }
+    let world = Vec.new<Mat4>()
+    for _i in 0..n { world.push(mat_identity()) }
+    // Nodes are not guaranteed parent-first; iterate to fixpoint.
+    let done = Vec.filled<bool>(n, false)
+    let remaining = n
+    while remaining > 0u64 {
+        let progressed = false
+        for i in 0..n {
+            if done[i] { continue }
+            let node = model.nodes[i]
+            let local = if node.has_matrix {
+                node.rest_matrix.clone()
+            } else {
+                mat_trs(local_t[i], local_q[i].clone(), local_s[i])
+            }
+            if node.parent < 0i64 {
+                world[i] = local
+                done[i] = true
+                remaining = remaining - 1u64
+                progressed = true
+            } else if done[node.parent.to_u64()] {
+                world[i] = mat_mul(world[node.parent.to_u64()].clone(), local)
+                done[i] = true
+                remaining = remaining - 1u64
+                progressed = true
+            }
+        }
+        if !progressed { break }
+    }
+    world
+}
+
+// CPU skinning: world-space positions + normals at time t.
+pub fn gltf_skin(model: GltfModel, t: f64) -> (Vec<V3>, Vec<V3>) {
+    let world = gltf_world_matrices(model, t)
+    let skin_mats = Vec.new<Mat4>()
+    for j in 0..model.skin_joints.len() {
+        let node_index = model.skin_joints[j]
+        skin_mats.push(mat_mul(world[node_index].clone(),
+            model.inverse_bind[j].clone()))
+    }
+    let out_pos = Vec.new<V3>()
+    let out_nrm = Vec.new<V3>()
+    for i in 0..model.positions.len() {
+        let p = model.positions[i]
+        let nrm = model.normals[i]
+        let acc_p = v3(0.0, 0.0, 0.0)
+        let acc_n = v3(0.0, 0.0, 0.0)
+        let wsum: f64 = 0.0
+        for c in 0..4u64 {
+            let w = model.weights[i * 4u64 + c]
+            if w <= 0.0 { continue }
+            let joint = model.joints[i * 4u64 + c]
+            if joint >= skin_mats.len() { continue }
+            acc_p = vadd(acc_p, vscale(mat_point(skin_mats[joint].clone(), p), w))
+            acc_n = vadd(acc_n, vscale(mat_dir(skin_mats[joint].clone(), nrm), w))
+            wsum = wsum + w
+        }
+        if wsum > 0.000001 {
+            out_pos.push(vscale(acc_p, 1.0 / wsum))
+            out_nrm.push(vnorm(acc_n))
+        } else {
+            out_pos.push(p)
+            out_nrm.push(nrm)
+        }
+    }
+    (out_pos, out_nrm)
+}
+
+test "json dom parses nested values" {
+    let doc = json_parse(move std.bytes.of_str(
+        "{\"a\":[1.5,-2e2,\"x\"],\"b\":{\"c\":true}}"))
+    let a = json_get(doc, "a")
+    assert json_count(a) == 3u64
+    assert json_num(json_at(a, 0u64), 0.0) == 1.5
+    assert json_num(json_at(a, 1u64), 0.0) < -199.9
+    assert json_num(json_at(a, 1u64), 0.0) > -200.1
+    assert json_str(json_at(a, 2u64)) == "x"
+}
+
+test "f32 decode known values" {
+    assert f32_from_bits(0x3FC00000u32) == 1.5
+    assert f32_from_bits(0xC0200000u32) == -2.5
+    assert f32_from_bits(0u32) == 0.0
+}
+
+test "mat_trs identity rotation translates" {
+    let m = mat_trs(v3(1.0, 2.0, 3.0), [0.0, 0.0, 0.0, 1.0], v3(1.0, 1.0, 1.0))
+    let p = mat_point(m, v3(0.5, 0.0, 0.0))
+    assert p.x == 1.5
+    assert p.y == 2.0
+    assert p.z == 3.0
+}

@@ -2,7 +2,10 @@
 // feature is a CLI verb, every visual claim is a rendered PNG.
 //
 //   atrium shot [path] [time]   one frame to PNG (default shot.png, t=0.35)
+//   atrium shot-gltf [path] [asset] [time]
+//                               glTF character in the same set
 //   atrium bench [frames]       headless frames, prints mean frame ms
+//   atrium bench-gltf [frames] [asset]
 //   atrium help
 //
 // Simulation runs on a fixed 60 Hz timestep behind an accumulator;
@@ -52,6 +55,66 @@ pub fn render_frame(t: f64, w: u64, h: u64) -> Frame {
     let f = frame_new(w, h)
     render_into(mut f, t)
     f
+}
+
+
+// Render the glTF character into the plaza set at animation time t.
+// Returns (skin_ms, render_ms). Character is grounded, centred and
+// scaled to 1.72 m so any humanoid export frames like shot.png.
+pub fn render_gltf_into(mut f: Frame, model: GltfModel, t: f64)
+    -> (f64, f64) {
+    frame_reset(mut f, col(0.045, 0.22, 0.80), col(0.98, 0.62, 0.30))
+    let cam = camera_look(v3(0.0, 1.42, 3.55), v3(0.0, 0.94, 0.0), 38.0, f.h)
+    frame_render(mut f, cam, build_set())
+    let t0 = std.perf.now_ns()
+    let (pos, nrm) = gltf_skin(model, t)
+    let skin_ms = (std.perf.now_ns() - t0).to_f64() / 1000000.0
+    let min_y: f64 = 1000000.0
+    let max_y: f64 = -1000000.0
+    let min_x: f64 = 1000000.0
+    let max_x: f64 = -1000000.0
+    let min_z: f64 = 1000000.0
+    let max_z: f64 = -1000000.0
+    for p in pos {
+        if p.y < min_y { min_y = p.y }
+        if p.y > max_y { max_y = p.y }
+        if p.x < min_x { min_x = p.x }
+        if p.x > max_x { max_x = p.x }
+        if p.z < min_z { min_z = p.z }
+        if p.z > max_z { max_z = p.z }
+    }
+    let height = max_y - min_y
+    let scale = if height > 0.01 { 1.72 / height } else { 1.0 }
+    let centre = v3((min_x + max_x) * 0.5, 0.0, (min_z + max_z) * 0.5)
+    let yaw: f64 = 2.75
+    let placed = Vec.new<V3>()
+    let placed_n = Vec.new<V3>()
+    for i in 0..pos.len() {
+        let rel = vsub(pos[i], centre)
+        let r = rot_y(rel, yaw)
+        placed.push(v3(r.x * scale, (pos[i].y - min_y) * scale, r.z * scale))
+        placed_n.push(rot_y(nrm[i], yaw))
+    }
+    let lut = srgb_lut()
+    let t1 = std.perf.now_ns()
+    let tri_count = model.indices.len() / 3u64
+    for tri in 0..tri_count {
+        let ia = model.indices[tri * 3u64]
+        let ib = model.indices[tri * 3u64 + 1u64]
+        let ic = model.indices[tri * 3u64 + 2u64]
+        frame_ttri(mut f, cam, TTri {
+            a: placed[ia], b: placed[ib], c: placed[ic],
+            ca: shade(placed_n[ia], model.base_color),
+            cb: shade(placed_n[ib], model.base_color),
+            cc: shade(placed_n[ic], model.base_color),
+            ua: model.uvs[ia * 2u64], va: model.uvs[ia * 2u64 + 1u64],
+            ub: model.uvs[ib * 2u64], vb: model.uvs[ib * 2u64 + 1u64],
+            uc: model.uvs[ic * 2u64], vc: model.uvs[ic * 2u64 + 1u64],
+        }, model.tex_pixels, model.tex_w, model.tex_h,
+            model.tex_channels, lut)
+    }
+    let render_ms = (std.perf.now_ns() - t1).to_f64() / 1000000.0
+    (skin_ms, render_ms)
 }
 
 fn parse_f64(s: str) -> f64 {
@@ -108,6 +171,39 @@ pub fn main() fails { std.sys.IoError } {
             let ms = (std.perf.now_ns() - t0).to_f64() / 1000000.0
             std.sys.Fs.write_atomic(path, png.view_of())?
             out("shot ${path} 960x540 t=${sim_time(sim)} ticks=${sim.tick} render+png ${ms} ms, ${png.len()} bytes\n")?
+
+        } else if verb == "shot-gltf" {
+            let path = if args.len() > 1u64 { args[1u64] } else { "shot-gltf.png" }
+            let asset = if args.len() > 2u64 { args[2u64] } else { "assets/CesiumMan.glb" }
+            let target = if args.len() > 3u64 { parse_f64(args[3u64]) } else { 0.5 }
+            let data = std.sys.Fs.read(asset)?
+            let t0 = std.perf.now_ns()
+            let model = gltf_parse(data)
+            let parse_ms = (std.perf.now_ns() - t0).to_f64() / 1000000.0
+            let frame = frame_new(960u64, 540u64)
+            let (skin_ms, render_ms) = render_gltf_into(mut frame, model, target)
+            let png = frame_png(frame)
+            std.sys.Fs.write_atomic(path, png.view_of())?
+            out("shot-gltf ${path} 960x540 asset=${asset} t=${target} verts=${model.positions.len()} tris=${model.indices.len() / 3u64} joints=${model.skin_joints.len()} tex=${model.tex_w}x${model.tex_h}x${model.tex_channels} duration=${model.duration} parse ${parse_ms} ms skin ${skin_ms} ms char-render ${render_ms} ms, ${png.len()} bytes\n")?
+        } else if verb == "bench-gltf" {
+            let frames = if args.len() > 1u64 { parse_u64(args[1u64]) } else { 60u64 }
+            let asset = if args.len() > 2u64 { args[2u64] } else { "assets/CesiumMan.glb" }
+            let n = if frames == 0u64 { 60u64 } else { frames }
+            let data = std.sys.Fs.read(asset)?
+            let model = gltf_parse(data)
+            let frame = frame_new(960u64, 540u64)
+            render_gltf_into(mut frame, model, 0.5)
+            let skin_total: f64 = 0.0
+            let render_total: f64 = 0.0
+            let checksum = frame.rgb[0u64]
+            for i in 0..n {
+                let (skin_ms, render_ms) = render_gltf_into(mut frame, model,
+                    0.5 + i.to_f64() / 60.0)
+                skin_total = skin_total + skin_ms
+                render_total = render_total + render_ms
+                checksum = checksum + frame.rgb[12345u64]
+            }
+            out("bench-gltf ${n} frames 960x540 software: skin mean ${skin_total / n.to_f64()} ms, char-render mean ${render_total / n.to_f64()} ms (checksum ${checksum})\n")?
         } else if verb == "bench" {
             let frames = if args.len() > 1u64 { parse_u64(args[1u64]) } else { 60u64 }
             let n = if frames == 0u64 { 60u64 } else { frames }
@@ -132,7 +228,7 @@ pub fn main() fails { std.sys.IoError } {
             let worst_ms = worst_ns.to_f64() / 1000000.0
             out("bench ${n} frames 960x540 software: mean ${mean_ms} ms, worst ${worst_ms} ms (checksum ${checksum})\n")?
         } else {
-            out("atrium — headless engine verbs:\n  shot [path] [time]  render one frame to PNG (default shot.png, t=0.35)\n  bench [frames]      render N frames, print mean frame ms\n")?
+            out("atrium — headless engine verbs:\n  shot [path] [time]  render one frame to PNG (default shot.png, t=0.35)\n  shot-gltf [path] [asset] [time]\n  bench [frames]      render N frames, print mean frame ms\n  bench-gltf [frames] [asset]\n")?
         }
     }
 }

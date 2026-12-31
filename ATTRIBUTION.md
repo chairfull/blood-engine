@@ -12,5 +12,13 @@
 - Bones — MIT, © 2026 spacemandev. Verbs/patterns studied;
   no code copied.
 
+- CesiumMan sample character (`assets/CesiumMan.glb`) — CC-BY 4.0,
+  © 2017 Cesium, via Khronos glTF Sample Assets
+  (github.com/KhronosGroup/glTF-Sample-Assets). The Cesium logo on
+  the model is a trademark of Cesium; no affiliation claimed.
+  Spike stand-in only, not shipped game content.
+- Blood `image` package — MIT, Anomaly (first-party, via
+  `blood pkg add image`). JPEG texture decode at import time.
+
 Copied code is marked at the copy site with source + licence.
 Techniques are credited in docs/CANNIBALISE.md.
