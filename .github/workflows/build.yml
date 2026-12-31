@@ -1,0 +1,47 @@
+name: Build Cannibal (generic CPU)
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: build
+  cancel-in-progress: true
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Blood 0.0.26
+        run: |
+          curl -fsSL -o blood.tar.gz https://github.com/anomalyco/blood/releases/download/v0.0.26/blood-0.0.26-linux-x86_64.tar.gz
+          echo "48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6  blood.tar.gz" | sha256sum -c -
+          mkdir -p "$HOME/.blood/toolchains/v0.0.26"
+          tar -xzf blood.tar.gz -C "$HOME/.blood/toolchains/v0.0.26"
+          echo "$HOME/.blood/toolchains/v0.0.26" >> "$GITHUB_PATH"
+      - name: Build generic (FX-6300 floor)
+        run: |
+          blood --version
+          BLOOD_CPU=generic timeout 600 blood build --release -o cannibal
+          ls -la cannibal
+          file cannibal
+      - name: Smoke shot
+        run: timeout 120 ./cannibal shot-terrain smoke.png
+      - name: Package
+        run: tar -czf cannibal-linux-x86_64-generic.tar.gz cannibal terrain assets README.md
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cannibal-linux-x86_64-generic
+          path: cannibal-linux-x86_64-generic.tar.gz
+          retention-days: 14
+      - name: Rolling latest release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete latest --yes --cleanup-tag || true
+          gh release create latest cannibal-linux-x86_64-generic.tar.gz \
+            --title "Cannibal latest (generic CPU)" \
+            --notes "Rolling build from main ${{ github.sha }}. Generic x86-64, no AVX2 required." \
+            --prerelease
