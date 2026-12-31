@@ -205,11 +205,8 @@ pub fn window_open(w: u64, h: u64, title: str)
     let _ = X11Lib.set_wm_protocols(fp[X_PROTOCOLS], dpy, win,
         atoms, 1i32)
     let _ = X11Lib.map_window(fp[X_MAP], dpy, win)
-    // RevertToParent=1. Without explicit focus, KDE/XWayland may
-    // keep keyboard focus elsewhere while pointer grab succeeds:
-    // WASD can arrive via grab, Esc gets eaten by the compositor.
-    let _ = X11Lib.set_input_focus(fp[X_FOCUS], dpy, win, 1i32,
-        0u64)
+    // No XSetInputFocus: BadMatch crash on KDE/XWayland before
+    // window viewable (user R9 run). Esc/Q via keymap polling.
     let _ = X11Lib.flush(fp[X_FLUSH], dpy)
     let kc = fp[X_KEYCODE]
     let window = Window {
@@ -234,13 +231,6 @@ pub fn window_grab(mut win: Window) needs { X11Lib } {
     let rc = X11Lib.grab_pointer(win.fp[X_GRAB], win.dpy, win.win,
         0i32, mask, 1i32, 1i32, win.win, 0u64, 0u64)
     win.grabbed = rc == 0i32
-    if win.grabbed {
-        // Keyboard grab too: Esc under XWayland/KDE is otherwise
-        // liable to be consumed releasing the pointer grab and
-        // never delivered as KeyPress (user had to Alt+F4).
-        let _ = X11Lib.set_input_focus(win.fp[X_FOCUS], win.dpy,
-            win.win, 1i32, 0u64)
-    }
     if win.grabbed {
         let _ = X11Lib.warp_pointer(win.fp[X_WARP], win.dpy, 0u64,
             win.win, 0i32, 0i32, 0u32, 0u32,
