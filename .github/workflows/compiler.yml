@@ -1,0 +1,44 @@
+name: Generic Blood compiler
+on:
+  workflow_dispatch:
+  push:
+    paths: [".github/workflows/compiler.yml"]
+permissions:
+  contents: write
+jobs:
+  compiler:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Install seed Blood 0.0.26
+        run: |
+          curl -fsSL -o blood.tar.gz https://github.com/anomalyco/blood/releases/download/v0.0.26/blood-0.0.26-linux-x86_64.tar.gz
+          echo "48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6  blood.tar.gz" | sha256sum -c -
+          mkdir -p "$HOME/.blood/toolchains/v0.0.26"
+          tar -xzf blood.tar.gz -C "$HOME/.blood/toolchains/v0.0.26"
+          echo "$HOME/.blood/toolchains/v0.0.26" >> "$GITHUB_PATH"
+      - name: Clone Blood source v0.0.26
+        run: git clone --depth 1 --branch v0.0.26 https://github.com/anomalyco/blood blood-src
+      - name: Build generic compiler
+        run: |
+          cd blood-src
+          timeout 600 blood load --stage-only .
+          time BLOOD_CPU=generic BLOOD_JOBS=2 timeout 5400 blood build blood.drive.main -o "$GITHUB_WORKSPACE/blood-generic"
+          ls -la "$GITHUB_WORKSPACE/blood-generic"
+          objdump -d "$GITHUB_WORKSPACE/blood-generic" | grep -c ymm || true
+          "$GITHUB_WORKSPACE/blood-generic" --version
+      - name: Build std-store
+        run: |
+          "$GITHUB_WORKSPACE/blood-generic" build --std-store "$GITHUB_WORKSPACE/std-store-generic" || echo "std-store step failed, shipping compiler only"
+          tar -czf blood-0.0.26-generic-linux-x86_64.tar.gz blood-generic std-store-generic 2>/dev/null || tar -czf blood-0.0.26-generic-linux-x86_64.tar.gz blood-generic
+          ls -la blood-0.0.26-generic-linux-x86_64.tar.gz
+      - uses: actions/upload-artifact@v4
+        with:
+          name: blood-generic-compiler
+          path: blood-0.0.26-generic-linux-x86_64.tar.gz
+          retention-days: 30
+      - name: Publish to latest release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: gh release upload latest blood-0.0.26-generic-linux-x86_64.tar.gz --clobber || echo "latest release not ready yet"
