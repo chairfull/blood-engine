@@ -43,6 +43,15 @@ pub extern service X11Lib {
         only_if_exists: i32) -> u64
     @indirect fn set_wm_protocols(fp: u64, dpy: u64, win: u64,
         @ptr atoms: [u64], count: i32) -> i32
+    @indirect fn set_input_focus(fp: u64, dpy: u64, win: u64,
+        revert: i32, time: u64) -> i32
+    @indirect fn grab_keyboard(fp: u64, dpy: u64, win: u64,
+        owner_events: i32, pointer_mode: i32, keyboard_mode: i32,
+        time: u64) -> i32
+    @indirect fn ungrab_keyboard(fp: u64, dpy: u64,
+        time: u64) -> i32
+    @indirect fn query_keymap(fp: u64, dpy: u64,
+        @ptr mut keys: [u8]) -> i32
 }
 
 // Function-pointer table indices.
@@ -64,6 +73,10 @@ const X_GRAB: u64 = 14
 const X_UNGRAB: u64 = 15
 const X_ATOM: u64 = 16
 const X_PROTOCOLS: u64 = 17
+const X_FOCUS: u64 = 18
+const X_GRAB_KB: u64 = 19
+const X_UNGRAB_KB: u64 = 20
+const X_KEYMAP: u64 = 21
 
 pub struct Window {
     fp: Vec<u64>
@@ -136,6 +149,11 @@ fn x_sym(lib: u64, name: str) -> u64 needs { X11Lib } {
         "XGrabPointer" => X11Lib.dlsym(lib, c"XGrabPointer"),
         "XUngrabPointer" => X11Lib.dlsym(lib, c"XUngrabPointer"),
         "XInternAtom" => X11Lib.dlsym(lib, c"XInternAtom"),
+        "XSetInputFocus" => X11Lib.dlsym(lib, c"XSetInputFocus"),
+        "XGrabKeyboard" => X11Lib.dlsym(lib, c"XGrabKeyboard"),
+        "XUngrabKeyboard" =>
+            X11Lib.dlsym(lib, c"XUngrabKeyboard"),
+        "XQueryKeymap" => X11Lib.dlsym(lib, c"XQueryKeymap"),
         "XSetWMProtocols" => X11Lib.dlsym(lib, c"XSetWMProtocols"),
         _ => 0u64,
     }
@@ -153,7 +171,8 @@ pub fn window_open(w: u64, h: u64, title: str)
         "XSelectInput", "XMapWindow", "XStoreName", "XFlush",
         "XPending", "XNextEvent", "XKeysymToKeycode",
         "XWarpPointer", "XGrabPointer", "XUngrabPointer",
-        "XInternAtom", "XSetWMProtocols"]
+        "XInternAtom", "XSetWMProtocols", "XSetInputFocus",
+        "XGrabKeyboard", "XUngrabKeyboard", "XQueryKeymap"]
     let fp = Vec.new<u64>()
     for name in names {
         let addr = x_sym(lib, name)
@@ -177,7 +196,7 @@ pub fn window_open(w: u64, h: u64, title: str)
     }
     // KeyPress|KeyRelease|ButtonPress|PointerMotion|
     // StructureNotify|Exposure
-    let mask: i64 = 1 + 2 + 4 + 64 + 131072 + 32768
+    let mask: i64 = 1 + 2 + 4 + 64 + 131072 + 32768 + 2097152
     let _ = X11Lib.select_input(fp[X_SELECT], dpy, win, mask)
     let _ = X11Lib.store_name(fp[X_NAME], dpy, win, c_bytes(title))
     let wm_delete = X11Lib.intern_atom(fp[X_ATOM], dpy,
@@ -186,6 +205,11 @@ pub fn window_open(w: u64, h: u64, title: str)
     let _ = X11Lib.set_wm_protocols(fp[X_PROTOCOLS], dpy, win,
         atoms, 1i32)
     let _ = X11Lib.map_window(fp[X_MAP], dpy, win)
+    // RevertToParent=1. Without explicit focus, KDE/XWayland may
+    // keep keyboard focus elsewhere while pointer grab succeeds:
+    // WASD can arrive via grab, Esc gets eaten by the compositor.
+    let _ = X11Lib.set_input_focus(fp[X_FOCUS], dpy, win, 1i32,
+        0u64)
     let _ = X11Lib.flush(fp[X_FLUSH], dpy)
     let kc = fp[X_KEYCODE]
     let window = Window {
@@ -210,6 +234,13 @@ pub fn window_grab(mut win: Window) needs { X11Lib } {
     let rc = X11Lib.grab_pointer(win.fp[X_GRAB], win.dpy, win.win,
         0i32, mask, 1i32, 1i32, win.win, 0u64, 0u64)
     win.grabbed = rc == 0i32
+    if win.grabbed {
+        // Keyboard grab too: Esc under XWayland/KDE is otherwise
+        // liable to be consumed releasing the pointer grab and
+        // never delivered as KeyPress (user had to Alt+F4).
+        let _ = X11Lib.set_input_focus(win.fp[X_FOCUS], win.dpy,
+            win.win, 1i32, 0u64)
+    }
     if win.grabbed {
         let _ = X11Lib.warp_pointer(win.fp[X_WARP], win.dpy, 0u64,
             win.win, 0i32, 0i32, 0u32, 0u32,
@@ -286,6 +317,8 @@ pub fn window_poll(mut win: Window, mut input: WinInput)
             }
         } else if kind == 4i32 { // ButtonPress: click re-grabs
             if !win.grabbed { window_grab(mut win) }
+        } else if kind == 9i32 { // FocusIn: re-assert grab
+            if !win.grabbed { window_grab(mut win) }
         } else if kind == 22i32 { // ConfigureNotify
             let nw = ev_i32(ev, 64u64)
             let nh = ev_i32(ev, 68u64)
@@ -301,7 +334,25 @@ pub fn window_poll(mut win: Window, mut input: WinInput)
             }
         }
     }
+    // Belt and braces: physical key state, independent of event
+    // delivery/focus/grab quirks. Esc/Q quit even if the
+    // compositor swallowed the KeyPress.
+    let keys = Vec.filled<u8>(32u64, 0u8)
+    let _ = X11Lib.query_keymap(win.fp[X_KEYMAP], win.dpy,
+        mut keys)
+    if keymap_down(keys, win.code_esc)
+        || keymap_down(keys, win.code_q) {
+        input.quit = true
+    }
     let _ = X11Lib.flush(win.fp[X_FLUSH], win.dpy)
+}
+
+// XQueryKeymap bitmap: keycode k is bit k%8 of byte k/8.
+pub fn keymap_down(keys: Vec<u8>, code: u32) -> bool {
+    if code == 0u32 { return false }
+    let byte = (code / 8u32).to_u64()
+    if byte >= keys.len() { return false }
+    keys[byte] & (1u8 << (code % 8u32).to_u8()) != 0u8
 }
 
 // Frame pacing when present does not block (Immediate mode).
@@ -318,4 +369,14 @@ pub fn sleep_ms(ms: f64) needs { X11Lib } {
     }
     let rem = Vec.filled<u8>(16u64, 0u8)
     let _ = X11Lib.nanosleep(req, mut rem)
+}
+
+test "keymap bitmap decodes esc/q keycodes" {
+    let keys = Vec.filled<u8>(32u64, 0u8)
+    assert !keymap_down(keys, 9u32)
+    keys[1u64] = 2u8 // keycode 9 = byte 1, bit 1 (typical Esc)
+    assert keymap_down(keys, 9u32)
+    assert !keymap_down(keys, 10u32)
+    assert !keymap_down(keys, 0u32)
+    assert !keymap_down(keys, 255u32)
 }

@@ -3,13 +3,18 @@
 ```sh
 ./bin/cannibal play                      # 1920x1080, terrain/demo.stamps
 ./bin/cannibal play terrain/demo.stamps 1280 720
+./bin/cannibal play --uncapped           # Immediate/Mailbox present, no pacing
 ./bin/cannibal replay                    # headless proof, no display
 ```
 
 WASD walk (6 m/s), Shift run (18 m/s), mouse look (pointer
 grabbed, click re-grabs), Esc/Q/window-close quit. On exit:
-frames, sim ticks, position, distance, frame-mean/worst ms,
-adapter name. Simulation is the existing fixed 60 Hz accumulator;
+frames, sim ticks, position, distance, frame-mean/p50/p95/p99/
+worst ms, present mode, adapter name. HUD top-left: frame ms
+large, fps, rolling 64-frame graph (16.6 ms guide). Capped mode
+prefers Fifo + 16 ms pacing; --uncapped negotiates Immediate,
+else Mailbox, else FifoRelaxed, and the startup/exit lines print
+the mode actually negotiated. Simulation is the existing fixed 60 Hz accumulator;
 rendering presents every frame through a bgpu surface
 (Vulkan/GL, MSAA 4x when the surface format offers it, Fifo
 present preferred). Scene: stamp terrain (256 tile, stride 1,

@@ -489,7 +489,14 @@ pub fn gpu_render(scene: SceneDraw, w: u64, h: u64, frames: u64,
             resource: .Buffer(bgpu.BufferBinding {
                 buffer: globals, size: .Some(GLOBALS_SIZE) }) },
         bgpu.BindGroupEntry { binding: 1,
-            resource: joints.as_entire_binding() },
+            // Window-sized binding, NOT entire buffer: dynamic
+            // offset selects the instance window, but validation
+            // checks the binding range itself against the 16 KiB
+            // uniform limit (RADV rejects 100x10240 B whole-buffer
+            // range even though each draw reads one window).
+            resource: .Buffer(bgpu.BufferBinding {
+                buffer: joints,
+                size: .Some(GPU_MAX_JOINTS * 64u64) }) },
         bgpu.BindGroupEntry { binding: 2,
             resource: .TextureView(device.create_view(albedo)) },
         bgpu.BindGroupEntry { binding: 3,
@@ -1160,6 +1167,85 @@ fn fs_main(v: VertexOut) -> @location(0) vec4<f32> {
     }
     return vec4<f32>(tonemap(c), 1.0);
 }
+
+// ---- Frame-time HUD (play only) --------------------------------
+// Separate bind group/pipeline; panel top-left, frame ms large,
+// fps small, rolling 64-frame graph. 3x5 bitmap digits in-shader.
+struct Hud {
+    a: vec4<f32>, // frame_ms, fps, width, height
+    times: array<vec4<f32>, 16>,
+};
+@group(0) @binding(0) var<uniform> hud: Hud;
+fn hud_digit(d: u32) -> u32 {
+    // 3x5 rows packed, bit (row*3+col), row 0 top.
+    if (d == 0u) { return 31599u; }
+    if (d == 1u) { return 29850u; }
+    if (d == 2u) { return 29671u; }
+    if (d == 3u) { return 31207u; }
+    if (d == 4u) { return 18925u; }
+    if (d == 5u) { return 31183u; }
+    if (d == 6u) { return 31695u; }
+    if (d == 7u) { return 9383u; }
+    if (d == 8u) { return 31727u; }
+    return 31215u;
+}
+fn hud_num(p: vec2<f32>, origin: vec2<f32>, scale: f32,
+    value: u32, digits: u32, dot_at: i32) -> bool {
+    let cell = vec2<f32>(4.0, 6.0) * scale;
+    let rel = p - origin;
+    if (rel.x < 0.0 || rel.y < 0.0) { return false; }
+    let idx = u32(rel.x / cell.x);
+    if (idx >= digits) { return false; }
+    let local = rel - vec2<f32>(f32(idx) * cell.x, 0.0);
+    let col = u32(local.x / scale);
+    let row = u32(local.y / scale);
+    if (col >= 3u || row >= 5u) { return false; }
+    var div = 1u;
+    for (var i = idx + 1u; i < digits; i++) { div *= 10u; }
+    if (i32(idx) == dot_at) {
+        return row == 4u && col == 1u;
+    }
+    var d = (value / div) % 10u;
+    if (dot_at >= 0 && i32(idx) > dot_at) {
+        d = (value / (div * 10u)) % 10u;
+    }
+    let bits = hud_digit(d);
+    return ((bits >> (row * 3u + col)) & 1u) == 1u;
+}
+@fragment
+fn fs_hud(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let p = pos.xy;
+    let panel = vec2<f32>(380.0, 150.0);
+    if (p.x > panel.x || p.y > panel.y) {
+        return vec4<f32>(0.0);
+    }
+    var c = vec4<f32>(0.02, 0.03, 0.04, 0.72);
+    let ms10 = u32(clamp(hud.a.x, 0.0, 999.9) * 10.0);
+    // ms large: 4 cells incl dot, scale 8
+    if (hud_num(p, vec2<f32>(16.0, 14.0), 8.0, ms10, 5u, 3)) {
+        c = vec4<f32>(0.55, 1.0, 0.65, 1.0);
+    }
+    let fps = u32(clamp(hud.a.y, 0.0, 9999.0));
+    if (hud_num(p, vec2<f32>(16.0, 66.0), 4.0, fps, 4u, -1)) {
+        c = vec4<f32>(0.75, 0.85, 0.95, 1.0);
+    }
+    // Graph: 64 bars, baseline y=140, 33ms = full 44px height,
+    // 16.6ms guide line.
+    if (p.x >= 16.0 && p.x < 16.0 + 64.0 * 5.0
+        && p.y >= 92.0 && p.y <= 140.0) {
+        let i = u32((p.x - 16.0) / 5.0);
+        let t = hud.times[i / 4u][i % 4u];
+        let hgt = clamp(t / 33.0, 0.0, 1.0) * 44.0;
+        if (p.y >= 140.0 - hgt) {
+            c = vec4<f32>(0.35, 0.85, 0.55, 0.95);
+            if (t > 16.6) { c = vec4<f32>(0.95, 0.55, 0.30, 0.95); }
+        }
+        if (abs(p.y - (140.0 - 16.6 / 33.0 * 44.0)) < 1.0) {
+            c = vec4<f32>(0.9, 0.9, 0.9, 0.55);
+        }
+    }
+    return c;
+}
 "
 
 test "gpu mesh builder ranges add up" {
@@ -1213,6 +1299,10 @@ pub linear struct GpuPlay {
     shadow_group: bgpu.BindGroup
     main_pipeline: bgpu.RenderPipeline
     sky_pipeline: bgpu.RenderPipeline
+    hud_buffer: bgpu.Buffer
+    hud_group: bgpu.BindGroup
+    hud_pipeline: bgpu.RenderPipeline
+    pub present_label: str
     msaa_view: Option<bgpu.TextureView>
     depth_view: bgpu.TextureView
     set_first: u64
@@ -1247,7 +1337,7 @@ fn gpu_play_targets(device: bgpu.Device,
 }
 
 pub fn gpu_play_open(move scene: SceneDraw, display: u64, window: u64,
-    w: u64, h: u64) -> GpuPlay
+    w: u64, h: u64, uncapped: bool) -> GpuPlay
     needs { bgpu.Gpu, std.Log, std.sys.Env } fails { bgpu.Error } {
     let instance = bgpu.Instance.from_env(
         .Some(bgpu_types.RawDisplayHandle.Xlib {
@@ -1282,11 +1372,35 @@ pub fn gpu_play_open(move scene: SceneDraw, display: u64, window: u64,
             break
         }
     }
+    // Capped: Fifo (vsync). Uncapped: Immediate, else Mailbox,
+    // else FifoRelaxed, else whatever exists -- label reports
+    // what was actually negotiated, never the request.
     let present = if caps.present_modes.is_empty() {
         bgpu_types.PresentMode.Fifo
     } else { caps.present_modes[0u64] }
-    for m in caps.present_modes {
-        if m is bgpu_types.PresentMode.Fifo { present = m; break }
+    if uncapped {
+        for want in [bgpu_types.PresentMode.Immediate,
+            bgpu_types.PresentMode.Mailbox,
+            bgpu_types.PresentMode.FifoRelaxed] {
+            let found = false
+            for m in caps.present_modes {
+                if m == want { present = m; found = true; break }
+            }
+            if found { break }
+        }
+    } else {
+        for m in caps.present_modes {
+            if m is bgpu_types.PresentMode.Fifo {
+                present = m; break
+            }
+        }
+    }
+    let present_label = match present {
+        .Immediate => "immediate",
+        .Mailbox => "mailbox",
+        .FifoRelaxed => "fifo-relaxed",
+        .Fifo => "fifo",
+        _ => "other",
     }
     surface.configure(device, bgpu_types.SurfaceConfiguration {
         format: format, width: w.to_u32(), height: h.to_u32(),
@@ -1364,7 +1478,9 @@ pub fn gpu_play_open(move scene: SceneDraw, display: u64, window: u64,
                 resource: .Buffer(bgpu.BufferBinding {
                     buffer: globals, size: .Some(GLOBALS_SIZE) }) },
             bgpu.BindGroupEntry { binding: 1,
-                resource: joints.as_entire_binding() },
+                resource: .Buffer(bgpu.BufferBinding {
+                    buffer: joints,
+                    size: .Some(GPU_MAX_JOINTS * 64u64) }) },
             bgpu.BindGroupEntry { binding: 2,
                 resource: .TextureView(device.create_view(white)) },
             bgpu.BindGroupEntry { binding: 3,
@@ -1445,6 +1561,46 @@ pub fn gpu_play_open(move scene: SceneDraw, display: u64, window: u64,
                 format: format })] }),
         depth_stencil: .Some(sky_depth),
         multisample: bgpu_types.MultisampleState { count: msaa })
+    // HUD: own uniform (272 B) + pipeline, alpha-blended,
+    // depth Always/no-write, drawn last in the same pass.
+    let hud_buffer = device.create_buffer(size: 272u64,
+        usage: bgpu_types.BufferUsages.UNIFORM
+            | bgpu_types.BufferUsages.COPY_DST)
+    let hud_layout = device.create_bind_group_layout(entries: [
+        bgpu_types.BindGroupLayoutEntry { binding: 0,
+            visibility: fragment_stage,
+            ty: .Buffer { ty: .Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: .Some(272u64) } }])
+    let hud_group = device.create_bind_group(layout: hud_layout,
+        entries: [bgpu.BindGroupEntry { binding: 0,
+            resource: .Buffer(bgpu.BufferBinding {
+                buffer: hud_buffer, size: .Some(272u64) }) }])
+    let hud_pipe_layout = device.create_pipeline_layout(
+        bind_group_layouts: [.Some(hud_layout)])
+    let hud_depth = bgpu_types.DepthStencilState {
+        format: bgpu_types.TextureFormat.Depth32Float,
+        depth_write_enabled: .Some(false),
+        depth_compare: .Some(.Always) }
+    let hud_pipeline = device.create_render_pipeline(
+        label: "play hud", layout: .Some(hud_pipe_layout),
+        vertex: bgpu.VertexState { module: module,
+            entry_point: "vs_sky", buffers: [] },
+        fragment: .Some(bgpu.FragmentState { module: module,
+            entry_point: "fs_hud",
+            targets: [.Some(bgpu_types.ColorTargetState {
+                format: format,
+                blend: .Some(bgpu_types.BlendState {
+                    color: bgpu_types.BlendComponent {
+                        src_factor: .SrcAlpha,
+                        dst_factor: .OneMinusSrcAlpha,
+                        operation: .Add },
+                    alpha: bgpu_types.BlendComponent {
+                        src_factor: .One,
+                        dst_factor: .OneMinusSrcAlpha,
+                        operation: .Add } }) })] }),
+        depth_stencil: .Some(hud_depth),
+        multisample: bgpu_types.MultisampleState { count: msaa })
     let (msaa_view, depth_view) = gpu_play_targets(device, format,
         msaa, w, h)
     GpuPlay {
@@ -1454,7 +1610,9 @@ pub fn gpu_play_open(move scene: SceneDraw, display: u64, window: u64,
         vertex_buffer: vertex_buffer, index_buffer: index_buffer,
         globals: globals, group: group,
         shadow_group: shadow_group, main_pipeline: main_pipeline,
-        sky_pipeline: sky_pipeline, msaa_view: msaa_view,
+        sky_pipeline: sky_pipeline, hud_buffer: hud_buffer,
+        hud_group: hud_group, hud_pipeline: hud_pipeline,
+        present_label: present_label, msaa_view: msaa_view,
         depth_view: depth_view, set_first: mesh.set_first,
         set_count: mesh.set_count, adapter_label: label,
         msaa_count: msaa.to_u64(),
@@ -1484,7 +1642,8 @@ pub fn gpu_play_resize(mut g: GpuPlay, w: u64, h: u64)
 
 // One presented frame. Surface hiccups (timeout/occluded/
 // outdated) skip or reconfigure; they never kill the loop.
-pub fn gpu_play_frame(mut g: GpuPlay, eye: V3, target: V3)
+pub fn gpu_play_frame(mut g: GpuPlay, eye: V3, target: V3,
+    frame_ms: f64, times: Vec<f64>)
     needs { bgpu.Gpu, std.Log } {
     let acquired = try {
         g.surface.get_current_texture(g.device)?
@@ -1534,6 +1693,22 @@ pub fn gpu_play_frame(mut g: GpuPlay, eye: V3, target: V3)
     if g.set_count > 0u64 {
         pass.draw_indexed(g.set_first..g.set_first + g.set_count)
     }
+    // HUD uniform: ms, fps, w, h + last 64 frame times.
+    let hud_bytes = std.bytes.Bytes.with_capacity(272u64)
+    gpu_push_f32(mut hud_bytes, frame_ms)
+    gpu_push_f32(mut hud_bytes,
+        if frame_ms > 0.0 { 1000.0 / frame_ms } else { 0.0 })
+    gpu_push_f32(mut hud_bytes, g.w.to_f64())
+    gpu_push_f32(mut hud_bytes, g.h.to_f64())
+    for i in 0..64u64 {
+        let t = if i < times.len() { times[i] } else { 0.0 }
+        gpu_push_f32(mut hud_bytes, t)
+    }
+    g.device.write_buffer(g.hud_buffer, 0u64,
+        std.bytes.Bytes.into_vec(move hud_bytes))
+    pass.set_bind_group(0u32, g.hud_group)
+    pass.set_pipeline(g.hud_pipeline)
+    pass.draw(0..3)
     pass.end(mut encoder)
     let _submitted = g.device.submit([encoder.finish()])
     frame.present(g.surface, g.device)
@@ -1548,4 +1723,17 @@ pub fn gpu_play_close(move g: GpuPlay)
     device.close()
     adapter.close()
     instance.close()
+}
+
+test "uniform binding windows fit 16KiB downlevel limit" {
+    // Regression: crowd bind group bound the whole joints buffer
+    // (n * 10240 B) and RADV rejected range > 16384. Bindings
+    // must be window-sized; dynamic offsets do the selection.
+    assert GPU_MAX_JOINTS * 64u64 <= 16384u64
+    assert GLOBALS_SIZE <= 16384u64
+    // Dynamic offsets must stay 256 B aligned for every slot.
+    assert (GPU_MAX_JOINTS * 64u64) % 256u64 == 0u64
+    assert GLOBALS_STRIDE % 256u64 == 0u64
+    // n=500 buffer exists, but no single binding covers it.
+    assert 500u64 * GPU_MAX_JOINTS * 64u64 > 16384u64
 }

@@ -181,7 +181,7 @@ is the shot. Asset may be GLB or baked `.atrium-asset`
 
 Draws/frame = 2N+2 (sky + ground + N shadow + N main);
 tris/frame counts the shadow pass. Reference single-character
-R9 number: `bench-gpu` frame-mean 1.70 ms (RADV PITCAIRN,
+R9 number: `bench-gpu` frame-mean 1.70 ms, looks v3 1.36 ms (RADV PITCAIRN,
 1080p MSAA4). The crowd question is where frame-mean leaves
 that floor: if `joints-cpu`+`encode` grows linearly and
 dominates, the next slice is instancing / joint-matrix storage
@@ -189,3 +189,12 @@ buffer; if `wait` dominates, it is vertex/fragment throughput
 and LOD tiers are next. No lavapipe crowd table: CPU-adapter
 scaling would measure llvmpipe, not the engine (user call,
 2026-12-31 — R9 runs above are the numbers that count).
+
+R9 verdicts 2026-12-31: looks v3 bench-gpu 1.36 ms (vs 1.70
+baseline); play terrain 1080p frame-mean 20.4 ms, worst 42.4,
+139k tris, 1504 frames, exited Alt+F4 (Esc may not have been
+tried); quit path hardened with input focus + XQueryKeymap
+polling, retest Esc/Q. Crowd first
+run failed validation: joints bound whole-buffer (n*10240 B)
+exceeding 16 KiB uniform limit; binding is now window-sized,
+dynamic offsets select instances. Retest crowd scaling on R9.

@@ -285,8 +285,17 @@ pub fn replay_default_script() -> str {
 // proof mode (Xvfb/CI): synthetic W + slow look is injected
 // through the same WinInput, labelled in the exit line. Real
 // sessions pass 0 and quit on Esc/Q/window-close.
+pub fn frame_percentile(times: Vec<f64>, q: f64) -> f64 {
+    if times.is_empty() { return 0.0 }
+    let sorted = times.clone()
+    sorted.sort_by_key(|x: f64| -> u64 {
+        (x * 1000.0).to_u64() })
+    let idx = ((sorted.len() - 1u64).to_f64() * q).to_u64()
+    sorted[idx]
+}
+
 pub fn play_loop(doc: StampDoc, tile: TerrainTile, w: u64,
-    h: u64, max_frames: u64)
+    h: u64, max_frames: u64, uncapped: bool)
     needs { std.sys.Stdio, std.sys.Env, X11Lib, bgpu.Gpu, std.Log }
     fails { std.sys.IoError } {
     let (opened, why) = window_open(w, h, "Cannibal")
@@ -299,7 +308,7 @@ pub fn play_loop(doc: StampDoc, tile: TerrainTile, w: u64,
     let scene = play_scene(doc, tile, player)
     let tris = scene.set.len()
     let opened_gpu = try {
-        gpu_play_open(move scene, win.dpy, win.win, win.w, win.h)?
+        gpu_play_open(move scene, win.dpy, win.win, win.w, win.h, uncapped)?
     } catch {
         e => {
             out("play gpu unavailable: ${e.message}\n")?
@@ -309,12 +318,14 @@ pub fn play_loop(doc: StampDoc, tile: TerrainTile, w: u64,
     }
     let gpu = opened_gpu
     errdefer gpu_play_close(move gpu)
-    out("play ${win.w}x${win.h} adapter=\"${gpu.adapter_label}\" msaa=${gpu.msaa_count} tris=${tris} WASD + mouse, Shift run, Esc quit\n")?
+    out("play ${win.w}x${win.h} adapter=\"${gpu.adapter_label}\" msaa=${gpu.msaa_count} present=${gpu.present_label} tris=${tris} WASD + mouse, Shift run, Esc quit\n")?
     let input = win_input_new()
     let sim = sim_new()
     let frames: u64 = 0
     let frame_total_ms: f64 = 0.0
     let frame_worst_ms: f64 = 0.0
+    let frame_times = Vec.new<f64>()
+    let hud_ms: f64 = 0.0
     let last_ns = std.perf.now_ns()
     loop {
         let frame_t0 = std.perf.now_ns()
@@ -351,8 +362,14 @@ pub fn play_loop(doc: StampDoc, tile: TerrainTile, w: u64,
                 player.pitch - input.mouse_dy * 0.0025,
                 -1.45, 1.45)
         }
+        let recent = Vec.new<f64>()
+        let start = if frame_times.len() > 64u64 {
+            frame_times.len() - 64u64 } else { 0u64 }
+        for i in start..frame_times.len() {
+            recent.push(frame_times[i])
+        }
         gpu_play_frame(mut gpu, play_eye(player, tile),
-            play_target(player, tile))
+            play_target(player, tile), hud_ms, recent)
         frames = frames + 1u64
         let frame_ms = (std.perf.now_ns() - frame_t0).to_f64()
             / 1000000.0
@@ -360,17 +377,22 @@ pub fn play_loop(doc: StampDoc, tile: TerrainTile, w: u64,
         if frame_ms > frame_worst_ms {
             frame_worst_ms = frame_ms
         }
+        frame_times.push(frame_ms)
+        hud_ms = if hud_ms == 0.0 { frame_ms }
+            else { hud_ms * 0.9 + frame_ms * 0.1 }
         if max_frames > 0u64 && frames >= max_frames { break }
         // Pace to ~60 fps when present does not block on vsync.
         let spent = (std.perf.now_ns() - frame_t0).to_f64()
             / 1000000.0
-        if spent < 16.0 { sleep_ms(16.0 - spent) }
+        if !uncapped && spent < 16.0 {
+            sleep_ms(16.0 - spent)
+        }
     }
     let mean = if frames > 0u64 {
         frame_total_ms / frames.to_f64() } else { 0.0 }
     let mode = if max_frames > 0u64 {
         "proof(synthetic-input)" } else { "interactive" }
-    out("play exit mode=${mode} frames=${frames} ticks=${player.ticks} pos=(${player.x},${player.z}) yaw=${player.yaw} dist=${player.dist} frame-mean ${mean} ms frame-worst ${frame_worst_ms} ms adapter=\"${gpu.adapter_label}\"\n")?
+    out("play exit mode=${mode} frames=${frames} ticks=${player.ticks} pos=(${player.x},${player.z}) yaw=${player.yaw} dist=${player.dist} frame-mean ${mean} ms p50 ${frame_percentile(frame_times, 0.50)} p95 ${frame_percentile(frame_times, 0.95)} p99 ${frame_percentile(frame_times, 0.99)} frame-worst ${frame_worst_ms} ms present=${gpu.present_label} adapter=\"${gpu.adapter_label}\"\n")?
     gpu_play_close(move gpu)
     window_close(move win)
 }
@@ -410,4 +432,13 @@ test "replay script parsing splits lines and words" {
     assert words.len() == 4u64
     assert words[1u64] == "W"
     assert replay_ticks(words) == 10u64
+}
+
+test "frame percentiles pick ordered samples" {
+    let times = Vec.new<f64>()
+    for t in [10.0f64, 30.0, 20.0, 40.0, 50.0] { times.push(t) }
+    assert frame_percentile(times, 0.50) == 30.0
+    assert frame_percentile(times, 0.95) == 40.0
+    assert frame_percentile(times, 0.99) == 40.0
+    assert frame_percentile(Vec.new<f64>(), 0.50) == 0.0
 }

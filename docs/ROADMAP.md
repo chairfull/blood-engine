@@ -26,7 +26,7 @@ Physics (bbox3d), streaming, audio, input, save. Each with a bench.
 - GPU (bgpu vendored, llvmpipe CPU adapter only): CesiumMan 1080p
   frame-mean 188 ms — path proof, not GPU data. Binary 7.78 MB
   vs 1.15 MB software-only; cold build >300 s (900 s allowed).
-  R9 (RADV PITCAIRN): bench-gpu 1080p MSAA4 frame-mean 1.70 ms,
+  R9 (RADV PITCAIRN): bench-gpu 1080p MSAA4 frame-mean 1.70 ms, looks v3 1.36 ms; play 20.4 ms mean/42.4 worst 139k tris,
   single character. Crowd bench `bench-gpu-crowd [n]` landed
   (grid, per-instance joints/draws, joints-cpu/encode/wait
   split); R9 scaling numbers owed — run 10/50/100/250/500,
