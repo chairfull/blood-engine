@@ -79,3 +79,13 @@ noise is own code (value-noise fbm + ridged).
 4. Multi-tile world + dirty-tile rebake; stamp editor verbs
    (`stamp add/move`, preview shot per edit).
 5. zlf exporter: `.stamps` → Terrain3D region data.
+
+## Far distance
+
+Terrain LOD is an image pyramid: clipmap rings are mip levels of the
+heightfield, sampled at screen-error rate. Far field is one low-res
+heightfield ring to the horizon (silhouette preserved, detail carried
+by normal/splat shading + aerial perspective), not baked fake chunks.
+Fancy mountains keep ridged silhouettes via detail-normal shading and
+impostor cards for hero peaks. Altitude (blimp) just shifts ring radii;
+draw cost stays constant.
