@@ -1,0 +1,413 @@
+// Play: window + input + fixed 60 Hz timestep, walking the
+// stamp-terrain/plaza scene. One simulation step function
+// (play_step) is driven three ways: real X11 input in the window
+// loop, scripted input in the replay driver (headless proof), and
+// unit tests. Rendering is the existing seam: terrain + plaza set
+// triangles, GPU surface present in the window, software
+// rasteriser for replay shots. See docs/PLAY.md.
+namespace atrium
+
+pub struct Player {
+    x: f64
+    z: f64
+    yaw: f64   // 0 faces -Z, positive turns right (+X)
+    pitch: f64 // positive looks up
+    dist: f64  // metres travelled, for expect/stats
+    ticks: u64
+}
+
+pub const PLAY_SPEED: f64 = 6.0
+pub const PLAY_RUN_SPEED: f64 = 18.0
+pub const PLAY_EYE: f64 = 1.7
+pub const PLAY_FOV: f64 = 62.0
+
+// Spawn south of the first pad stamp, facing it (-Z). Falls back
+// to south of origin for pad-less documents.
+pub fn play_spawn(doc: StampDoc) -> Player {
+    let cx: f64 = 0.0
+    let cz: f64 = 0.0
+    for s in doc.stamps {
+        if s.kind != 2u64 { continue }
+        let count = s.pts.len() / 2u64
+        for k in 0..count {
+            cx = cx + s.pts[k * 2u64]
+            cz = cz + s.pts[k * 2u64 + 1u64]
+        }
+        if count > 0u64 {
+            cx = cx / count.to_f64()
+            cz = cz / count.to_f64()
+        }
+        break
+    }
+    Player { x: cx, z: cz + 85.0, yaw: 0.0, pitch: -0.04,
+        dist: 0.0, ticks: 0u64 }
+}
+
+pub fn play_eye(p: Player, tile: TerrainTile) -> V3 {
+    v3(p.x, tile_sample(tile, p.x, p.z) + PLAY_EYE, p.z)
+}
+
+pub fn play_target(p: Player, tile: TerrainTile) -> V3 {
+    let eye = play_eye(p, tile)
+    let cp = p.pitch.cos()
+    vadd(eye, v3(p.yaw.sin() * cp, p.pitch.sin(),
+        -p.yaw.cos() * cp))
+}
+
+// One fixed 60 Hz step. Mouse delta is consumed here (radians via
+// 0.0025 rad/px) so replay `look` and window motion agree.
+pub fn play_step(mut p: Player, input: WinInput,
+    tile: TerrainTile) {
+    p.yaw = p.yaw + input.mouse_dx * 0.0025
+    p.pitch = clampf(p.pitch - input.mouse_dy * 0.0025,
+        -1.45, 1.45)
+    let fwd_in: f64 = (if input.w { 1.0 } else { 0.0 })
+        - (if input.s { 1.0 } else { 0.0 })
+    let right_in: f64 = (if input.d { 1.0 } else { 0.0 })
+        - (if input.a { 1.0 } else { 0.0 })
+    let len = (fwd_in * fwd_in + right_in * right_in).sqrt()
+    if len > 0.0 {
+        let speed = if input.shift { PLAY_RUN_SPEED }
+            else { PLAY_SPEED }
+        let step = speed * sim_step_dt() / len
+        // Forward (sin yaw, -cos yaw); right (cos yaw, sin yaw).
+        let dx = (p.yaw.sin() * fwd_in + p.yaw.cos() * right_in)
+            * step
+        let dz = (-p.yaw.cos() * fwd_in + p.yaw.sin() * right_in)
+            * step
+        let half = tile.size * 0.5 - 2.0
+        p.x = clampf(p.x + dx, -half, half)
+        p.z = clampf(p.z + dz, -half, half)
+        p.dist = p.dist + speed * sim_step_dt()
+    }
+    p.ticks = p.ticks + 1u64
+}
+
+// Play scene: terrain tris (stride 1 on a 256 tile: ~130k tris,
+// trivial for the GPU, the software replay shot pays once) plus
+// the plaza set scaled x4 on the pad as the landmark town front.
+pub fn play_scene(doc: StampDoc, tile: TerrainTile,
+    spawn: Player) -> SceneDraw {
+    let eye = play_eye(spawn, tile)
+    let tris = terrain_tris(doc, tile, eye, 1u64)
+    let pad_x = spawn.x
+    let pad_z = spawn.z - 70.0
+    let pad_y = tile_sample(tile, pad_x, pad_z) + 0.06
+    for t in build_set() {
+        tris.push(Tri {
+            a: v3(pad_x + t.a.x * 4.0, pad_y + t.a.y * 4.0,
+                pad_z + t.a.z * 4.0),
+            b: v3(pad_x + t.b.x * 4.0, pad_y + t.b.y * 4.0,
+                pad_z + t.b.z * 4.0),
+            c: v3(pad_x + t.c.x * 4.0, pad_y + t.c.y * 4.0,
+                pad_z + t.c.z * 4.0),
+            ca: t.ca, cb: t.cb, cc: t.cc })
+    }
+    SceneDraw {
+        sky_top: col(0.10, 0.32, 0.85),
+        sky_horizon: col(0.78, 0.80, 0.82),
+        eye: eye,
+        target: play_target(spawn, tile),
+        fov_deg: PLAY_FOV,
+        far: 2500.0,
+        set: tris,
+        has_ground: false,
+        ground_albedo: col(0.62, 0.65, 0.70),
+        ground_radius: 6.0,
+        ground_centre: v3(0.0, 0.0, 0.0),
+        character: .None,
+        hair: Vec.new<Tri>(),
+    }
+}
+
+// Software shot of the play scene from the player's eye (replay).
+pub fn play_shot_sw(mut f: Frame, scene: SceneDraw, p: Player,
+    tile: TerrainTile) {
+    frame_reset(mut f, scene.sky_top, scene.sky_horizon)
+    let cam = camera_look(play_eye(p, tile),
+        play_target(p, tile), PLAY_FOV, f.h)
+    frame_render(mut f, cam, scene.set)
+}
+
+// ---- Replay: step / input / expect over the same loop ----------
+//
+//   shot play-start.png
+//   input W --ticks 180        (combos: W+D, W+SHIFT; NONE)
+//   look 240 -30               (mouse pixels, one step)
+//   step 60                    (no input)
+//   expect dist > 15           (x z yaw pitch dist height ticks)
+//   expect z < 150             (ops: > < ~, ~ is +-0.75)
+//
+// Returns (passed, failed). Shots are 960x540 software renders.
+pub fn replay_run(script: str, doc: StampDoc, tile: TerrainTile)
+    -> (u64, u64)
+    needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    let player = play_spawn(doc)
+    let scene = play_scene(doc, tile, player)
+    let passed: u64 = 0
+    let failed: u64 = 0
+    let lines = split_lines(script)
+    for line in lines {
+        let words = split_words(line)
+        if words.len() == 0u64 { continue }
+        let verb = words[0u64]
+        if verb == "#" { continue }
+        else if verb == "shot" && words.len() > 1u64 {
+            let frame = frame_new(960u64, 540u64)
+            let t0 = std.perf.now_ns()
+            play_shot_sw(mut frame, scene, player, tile)
+            let png = frame_png(frame)
+            std.sys.Fs.write_atomic(words[1u64], png.view_of())?
+            let ms = (std.perf.now_ns() - t0).to_f64() / 1000000.0
+            out("replay shot ${words[1u64]} 960x540 ticks=${player.ticks} pos=(${player.x},${player.z}) yaw=${player.yaw} render+png ${ms} ms, ${png.len()} bytes\n")?
+        } else if verb == "input" && words.len() > 1u64 {
+            let ticks = replay_ticks(words)
+            let input = win_input_new()
+            let keys = words[1u64]
+            input.w = has_key(keys, "W")
+            input.a = has_key(keys, "A")
+            input.s = has_key(keys, "S")
+            input.d = has_key(keys, "D")
+            input.shift = has_key(keys, "SHIFT")
+            for _i in 0..ticks {
+                play_step(mut player, input, tile)
+            }
+            out("replay input ${keys} ticks=${ticks} pos=(${player.x},${player.z}) dist=${player.dist}\n")?
+        } else if verb == "look" && words.len() > 2u64 {
+            let input = win_input_new()
+            input.mouse_dx = parse_f64(words[1u64])
+            input.mouse_dy = parse_f64(words[2u64])
+            play_step(mut player, input, tile)
+            out("replay look ${words[1u64]} ${words[2u64]} yaw=${player.yaw} pitch=${player.pitch}\n")?
+        } else if verb == "step" && words.len() > 1u64 {
+            let ticks = parse_u64(words[1u64])
+            let input = win_input_new()
+            for _i in 0..ticks {
+                play_step(mut player, input, tile)
+            }
+            out("replay step ${ticks} ticks=${player.ticks}\n")?
+        } else if verb == "expect" && words.len() > 3u64 {
+            let field = words[1u64]
+            let op = words[2u64]
+            let want = parse_f64(words[3u64])
+            let got = if field == "x" { player.x }
+                else if field == "z" { player.z }
+                else if field == "yaw" { player.yaw }
+                else if field == "pitch" { player.pitch }
+                else if field == "dist" { player.dist }
+                else if field == "height" {
+                    tile_sample(tile, player.x, player.z) }
+                else if field == "ticks" {
+                    player.ticks.to_f64() }
+                else { 0.0 }
+            let ok = if op == ">" { got > want }
+                else if op == "<" { got < want }
+                else if op == "~" {
+                    got > want - 0.75 && got < want + 0.75 }
+                else { false }
+            if ok { passed = passed + 1u64 }
+            else { failed = failed + 1u64 }
+            let verdict = if ok { "PASS" } else { "FAIL" }
+            out("replay expect ${field} ${op} ${want}: got ${got} ${verdict}\n")?
+        } else {
+            failed = failed + 1u64
+            out("replay unknown line: ${line} FAIL\n")?
+        }
+    }
+    out("replay done ticks=${player.ticks} pos=(${player.x},${player.z}) yaw=${player.yaw} dist=${player.dist} expect pass=${passed} fail=${failed}\n")?
+    (passed, failed)
+}
+
+fn replay_ticks(words: Vec<str>) -> u64 {
+    for i in 0..words.len() {
+        if words[i] == "--ticks" && i + 1u64 < words.len() {
+            return parse_u64(words[i + 1u64])
+        }
+    }
+    60u64
+}
+
+// "W+SHIFT" contains key "W" and "SHIFT", not "S".
+fn has_key(keys: str, key: str) -> bool {
+    let start: u64 = 0
+    for i in 0..=keys.len() {
+        if i == keys.len() || keys.byte(i) == 43u8 {
+            if keys[start..i] == key { return true }
+            start = i + 1u64
+        }
+    }
+    false
+}
+
+pub fn split_lines(script: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let start: u64 = 0
+    for i in 0..script.len() {
+        if script.byte(i) == 10u8 {
+            out.push(script[start..i].clone())
+            start = i + 1u64
+        }
+    }
+    if start < script.len() {
+        out.push(script[start..script.len()].clone())
+    }
+    out
+}
+
+pub fn split_words(line: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let start: u64 = 0
+    let in_word = false
+    for i in 0..line.len() {
+        let b = line.byte(i)
+        let space = b == 32u8 || b == 9u8 || b == 13u8
+        if space && in_word {
+            out.push(line[start..i].clone())
+            in_word = false
+        } else if !space && !in_word {
+            start = i
+            in_word = true
+        }
+    }
+    if in_word { out.push(line[start..line.len()].clone()) }
+    out
+}
+
+// Built-in proof script: walk to the plaza, look right, run on.
+pub fn replay_default_script() -> str {
+    "shot play-start.png\ninput W --ticks 240\nexpect dist ~ 24\nshot play-mid.png\nlook 320 -20\nexpect yaw ~ 0.8\ninput W+SHIFT --ticks 120\nexpect dist ~ 60\nshot play-end.png\nexpect ticks ~ 361\n"
+}
+
+// ---- Window loop -------------------------------------------------
+//
+// Fixed 60 Hz simulation behind the existing accumulator; render
+// every presented frame. max_frames > 0 is the self-terminating
+// proof mode (Xvfb/CI): synthetic W + slow look is injected
+// through the same WinInput, labelled in the exit line. Real
+// sessions pass 0 and quit on Esc/Q/window-close.
+pub fn play_loop(doc: StampDoc, tile: TerrainTile, w: u64,
+    h: u64, max_frames: u64)
+    needs { std.sys.Stdio, std.sys.Env, X11Lib, bgpu.Gpu, std.Log }
+    fails { std.sys.IoError } {
+    let (opened, why) = window_open(w, h, "Cannibal")
+    let .Some(win) = opened else {
+        out("play unavailable: ${why}\n")?
+        out("headless proof instead: ./bin/cannibal replay\n")?
+        return
+    }
+    let player = play_spawn(doc)
+    let scene = play_scene(doc, tile, player)
+    let tris = scene.set.len()
+    let opened_gpu = try {
+        gpu_play_open(move scene, win.dpy, win.win, win.w, win.h)?
+    } catch {
+        e => {
+            out("play gpu unavailable: ${e.message}\n")?
+            window_close(move win)
+            return
+        }
+    }
+    let gpu = opened_gpu
+    errdefer gpu_play_close(move gpu)
+    out("play ${win.w}x${win.h} adapter=\"${gpu.adapter_label}\" msaa=${gpu.msaa_count} tris=${tris} WASD + mouse, Shift run, Esc quit\n")?
+    let input = win_input_new()
+    let sim = sim_new()
+    let frames: u64 = 0
+    let frame_total_ms: f64 = 0.0
+    let frame_worst_ms: f64 = 0.0
+    let last_ns = std.perf.now_ns()
+    loop {
+        let frame_t0 = std.perf.now_ns()
+        let dt = (frame_t0 - last_ns).to_f64() / 1000000000.0
+        last_ns = frame_t0
+        input.mouse_dx = 0.0
+        input.mouse_dy = 0.0
+        input.resized = false
+        window_poll(mut win, mut input)
+        if max_frames > 0u64 {
+            // Proof mode: deterministic synthetic input.
+            input.w = true
+            input.mouse_dx = 1.5
+        }
+        if input.quit { break }
+        if input.resized {
+            gpu_play_resize(mut gpu, win.w, win.h)
+        }
+        let steps = sim_advance(mut sim, dt)
+        for _i in 0..steps {
+            let step_input = input
+            if _i > 0u64 {
+                step_input.mouse_dx = 0.0
+                step_input.mouse_dy = 0.0
+            }
+            play_step(mut player, step_input, tile)
+        }
+        if steps == 0u64 && (input.mouse_dx != 0.0
+            || input.mouse_dy != 0.0) {
+            // Look stays responsive between sim ticks; the next
+            // tick would double-apply, so consume it here only.
+            player.yaw = player.yaw + input.mouse_dx * 0.0025
+            player.pitch = clampf(
+                player.pitch - input.mouse_dy * 0.0025,
+                -1.45, 1.45)
+        }
+        gpu_play_frame(mut gpu, play_eye(player, tile),
+            play_target(player, tile))
+        frames = frames + 1u64
+        let frame_ms = (std.perf.now_ns() - frame_t0).to_f64()
+            / 1000000.0
+        frame_total_ms = frame_total_ms + frame_ms
+        if frame_ms > frame_worst_ms {
+            frame_worst_ms = frame_ms
+        }
+        if max_frames > 0u64 && frames >= max_frames { break }
+        // Pace to ~60 fps when present does not block on vsync.
+        let spent = (std.perf.now_ns() - frame_t0).to_f64()
+            / 1000000.0
+        if spent < 16.0 { sleep_ms(16.0 - spent) }
+    }
+    let mean = if frames > 0u64 {
+        frame_total_ms / frames.to_f64() } else { 0.0 }
+    let mode = if max_frames > 0u64 {
+        "proof(synthetic-input)" } else { "interactive" }
+    out("play exit mode=${mode} frames=${frames} ticks=${player.ticks} pos=(${player.x},${player.z}) yaw=${player.yaw} dist=${player.dist} frame-mean ${mean} ms frame-worst ${frame_worst_ms} ms adapter=\"${gpu.adapter_label}\"\n")?
+    gpu_play_close(move gpu)
+    window_close(move win)
+}
+
+test "play step walks forward, strafes, looks, clamps" {
+    let doc = stamp_doc_parse(move std.bytes.of_str(
+        "seed 1\nsize 400\nwater -10\npad 5 20 0 0 4 -40 -40 40 -40 40 40 -40 40\n"))
+    let tile = terrain_bake(doc, 65u64)
+    let p = play_spawn(doc)
+    assert p.z == 85.0
+    let input = win_input_new()
+    input.w = true
+    for _i in 0..60u64 { play_step(mut p, input, tile) }
+    assert p.dist > 5.9 && p.dist < 6.1
+    assert p.z > 78.9 && p.z < 79.1
+    assert p.x > -0.01 && p.x < 0.01
+    let look = win_input_new()
+    look.mouse_dx = 400.0
+    look.mouse_dy = -10000.0
+    play_step(mut p, look, tile)
+    assert p.yaw > 0.99 && p.yaw < 1.01
+    assert p.pitch == 1.45
+    let strafe = win_input_new()
+    strafe.d = true
+    let x0 = p.x
+    let z0 = p.z
+    for _i in 0..60u64 { play_step(mut p, strafe, tile) }
+    // Facing mostly +X after yaw~1: strafe right moves +Z-ish.
+    assert p.z > z0 + 3.0
+    assert p.x > x0
+}
+
+test "replay script parsing splits lines and words" {
+    let lines = split_lines("input W --ticks 10\nstep 5\n")
+    assert lines.len() == 2u64
+    let words = split_words(lines[0u64])
+    assert words.len() == 4u64
+    assert words[1u64] == "W"
+    assert replay_ticks(words) == 10u64
+}

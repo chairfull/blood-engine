@@ -12,6 +12,12 @@ Package {
         // Blood 0.0.26 (verified). See docs/GPU.md, ATTRIBUTION.md.
         Dep { name: "bgpu", allow_ffi: true, caps: [.Env] }
         Dep { name: "bgpu_types", caps: [.Env] }
+        // Surface creation takes bgpu_core.WindowHandle (raw Xlib
+        // handles from src/window.blood); no bgpu_window vendored.
+        Dep { name: "bgpu_core", allow_ffi: true, caps: [.Env] }
     ]
-    ffi: Ffi {}
+    // X11 window/input via dlopen (src/window.blood): no link-time
+    // libX11, headless verbs never load it.
+    ffi: Ffi { symbols: ["@indirect", "dlopen", "dlsym",
+        "nanosleep"] }
 }

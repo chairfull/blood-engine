@@ -29,6 +29,7 @@ pub struct SceneDraw {
     eye: V3
     target: V3
     fov_deg: f64
+    far: f64
     // Baked-colour triangles (plaza set, studio discs). Software
     // draws them as-is; GPU draws them unlit through the same
     // tonemap, except the studio ground disc (see has_ground).
@@ -38,6 +39,10 @@ pub struct SceneDraw {
     // keeps the baked contact shadow in `set`.
     has_ground: bool
     ground_albedo: Col
+    // Lit ground disc radius/centre in metres (studio 6 at origin,
+    // crowd grid-sized around the grid centre).
+    ground_radius: f64
+    ground_centre: V3
     character: Option<CharacterDraw>
     // Baked-colour hair cards in placed space (looks.blood),
     // empty unless requested. Both backends draw them unlit
@@ -143,9 +148,12 @@ pub fn studio_scene(move model: GltfModel, yaw: f64, mode: u64, t: f64,
         eye: eye,
         target: target,
         fov_deg: fov,
+        far: 60.0,
         set: set,
         has_ground: true,
         ground_albedo: col(0.62, 0.65, 0.70),
+        ground_radius: 6.0,
+        ground_centre: v3(0.0, 0.0, 0.0),
         character: .Some(ch),
         hair: hair,
     }
@@ -159,9 +167,12 @@ pub fn plaza_scene(move model: GltfModel, t: f64) -> SceneDraw {
         eye: v3(0.0, 1.42, 3.55),
         target: v3(0.0, 0.94, 0.0),
         fov_deg: 38.0,
+        far: 60.0,
         set: build_set(),
         has_ground: false,
         ground_albedo: col(0.62, 0.65, 0.70),
+        ground_radius: 6.0,
+        ground_centre: v3(0.0, 0.0, 0.0),
         character: .Some(character_draw(move model, t, 2.75)),
         hair: Vec.new<Tri>(),
     }
@@ -221,7 +232,7 @@ pub fn mat_ortho(left: f64, right: f64, bottom: f64, top: f64,
 
 pub fn scene_view_proj(scene: SceneDraw, w: u64, h: u64) -> Mat4 {
     let aspect = w.to_f64() / h.to_f64()
-    mat_mul(mat_perspective(scene.fov_deg, aspect, 0.05, 60.0),
+    mat_mul(mat_perspective(scene.fov_deg, aspect, 0.05, scene.far),
         mat_look_at(scene.eye, scene.target, v3(0.0, 1.0, 0.0)))
 }
 
@@ -230,10 +241,18 @@ pub fn scene_view_proj(scene: SceneDraw, w: u64, h: u64) -> Mat4 {
 pub fn key_dir() -> V3 { vnorm(v3(0.45, 0.75, 0.65)) }
 
 pub fn shadow_view_proj() -> Mat4 {
+    shadow_view_proj_for(v3(0.0, 0.85, 0.0), 1.6)
+}
+
+// One directional cascade covering a disc of `radius` around
+// `centre` (crowd bench: the whole grid; texel size grows with
+// radius, which the bench numbers make visible).
+pub fn shadow_view_proj_for(centre: V3, radius: f64) -> Mat4 {
     let dir = key_dir()
-    let centre = v3(0.0, 0.85, 0.0)
-    let eye = vadd(centre, vscale(dir, 4.0))
-    mat_mul(mat_ortho(-1.6, 1.6, -1.6, 1.6, 0.5, 8.0),
+    let dist = radius * 2.5 + 2.0
+    let eye = vadd(centre, vscale(dir, dist))
+    mat_mul(mat_ortho(-radius, radius, -radius, radius,
+            0.5, dist * 2.0 + radius),
         mat_look_at(eye, centre, v3(0.0, 1.0, 0.0)))
 }
 

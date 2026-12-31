@@ -168,7 +168,8 @@ pub fn build_hair(placed: Vec<V3>, yaw: f64, cam_eye: V3) -> Vec<Tri> {
             if p00.y < -100.0 || p11.y < -100.0 { continue }
             let stripe = 0.45 + 0.75 * (0.5 + 0.5
                 * (phi0 * 110.0).sin())
-            let alb = cscale(base, stripe * 0.55)
+            // Dark underlayer: card gaps read as depth (v3).
+            let alb = cscale(base, stripe * 0.42)
             let root_t = row.to_f64() / shell_rows.to_f64()
             tris.push(Tri { a: p00, b: p10, c: p11,
                 ca: hair_colour(alb, n00, v3(0.0, -1.0, 0.0), p00,
@@ -187,8 +188,9 @@ pub fn build_hair(placed: Vec<V3>, yaw: f64, cam_eye: V3) -> Vec<Tri> {
         }
     }
 
-    // Hanging cards.
-    let cards: u64 = 340
+    // Hanging cards. v3: more, narrower, tapered to the tip so
+    // the silhouette breaks up instead of ending in a slab hem.
+    let cards: u64 = 460
     let segs: u64 = 11
     for ci in 0..cards {
         let phi = ci.to_f64() / cards.to_f64() * 6.2831853
@@ -207,13 +209,13 @@ pub fn build_hair(placed: Vec<V3>, yaw: f64, cam_eye: V3) -> Vec<Tri> {
         // Hem height (local y): fringe above the brows, bob at the
         // jaw sides, a touch longer at the back. Jagged per card.
         let hem = if fringe {
-            centre.y + ry * 0.60 + side * 0.016 + (h2 - 0.5) * 0.020
+            centre.y + ry * 0.60 + side * 0.016 + (h2 - 0.5) * 0.045
         } else {
             top - height * (0.132 + 0.022 * (0.5 - 0.5 * front))
                 + (h2 - 0.5) * 0.045
         }
-        let lift = 0.002 + 0.014 * h3
-        let width = 0.0021 + 0.0018 * h1
+        let lift = 0.002 + 0.020 * h3
+        let width = 0.0016 + 0.0014 * h1
         let shade_v = 0.45 + 1.05 * h2
         let alb = cscale(base, shade_v)
         let alb_edge = cscale(base, shade_v * 0.42)
@@ -231,8 +233,10 @@ pub fn build_hair(placed: Vec<V3>, yaw: f64, cam_eye: V3) -> Vec<Tri> {
             let n = rot_y(normal, yaw)
             let tg = rot_y(tangent, yaw)
             let tw = rot_y(tang, yaw)
-            let pl = vadd(p, vscale(tw, -width))
-            let pr = vadd(p, vscale(tw, width))
+            // Tip taper: full width at the root, a point at the hem.
+            let w_t = width * (1.0 - 0.68 * smoothstep(0.55, 1.0, t))
+            let pl = vadd(p, vscale(tw, -w_t))
+            let pr = vadd(p, vscale(tw, w_t))
             let cl = hair_colour(alb_edge, n, tg, pl, cam_eye, t)
             let cr = hair_colour(alb, n, tg, pr, cam_eye, t)
             if sgi > 0u64 {
@@ -321,4 +325,19 @@ test "material name match is case-insensitive" {
     assert str_contains_ci("Eyes_spike", "eye")
     assert str_contains_ci("eye_L", "eye")
     assert !str_contains_ci("SkinAtlas", "eye")
+}
+
+test "hair build produces shell plus tapered cards" {
+    // Synthetic placed verts: a 1.72 m figure, head band extents
+    // about 0.16 m wide, so build_hair derives a plausible head.
+    let placed = Vec.new<V3>()
+    for i in 0..64u64 {
+        let a = i.to_f64() / 64.0 * 6.2831853
+        placed.push(v3(a.sin() * 0.08, 1.66, a.cos() * 0.09))
+        placed.push(v3(a.sin() * 0.07, 1.72, a.cos() * 0.08))
+    }
+    placed.push(v3(0.0, 0.0, 0.0))
+    let tris = build_hair(placed, 0.0, v3(0.0, 1.0, 2.85))
+    // 460 cards x 11 segs x 2 tris, minus skipped fringe, + shell.
+    assert tris.len() > 8000u64
 }

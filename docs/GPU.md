@@ -33,10 +33,41 @@ types. Shot verbs select the backend:
   (minification aliasing at distance; mip generation is next).
   Atlases over 2048 are nearest-downsampled to the downlevel cap.
 - Eye-named materials sample the procedural eye texture
-  (looks.blood, second texture binding); hair cards draw unlit
-  with baked colours after the character. Hair is built for the
-  shot's pose/time (static across bench-gpu frames) and, like
-  set triangles, does not cast shadows yet.
+  (looks.blood, second texture binding); hair cards draw after
+  the character. Hair is built for the shot's pose/time (static
+  across bench-gpu frames) and, like set triangles, does not
+  cast shadows yet.
+
+## Looks v3 (GPU fragment)
+
+Per-pixel detail the software path cannot afford, all in
+`fs_main` (gpu.blood) plus card geometry in looks.blood:
+
+- Eyes (mode 3): synthesised in the fragment shader from the
+  looks.blood UV disc convention -- bright amber iris with
+  radial fibres, dark limbal ring, near-black pupil, bright
+  sclera with pink corners, a light floor + small emissive lift
+  so eyes read at full-body distance, and tight key + soft fill
+  GGX catchlights. The v2 eye was dark because the baked
+  texture's amber is ~0.18 in linear light.
+- Hair (mode 4): 460 narrower cards tapered to a point at the
+  hem over a darker scalp shell; fragment strand stripes with
+  dark grooves (derivative-faded at distance), per-strand shade
+  with occasional chestnut strands, tip lightening, narrow
+  Kajiya-Kay sheen band along the hanging tangent, cool fresnel
+  rim, and groove discard near the hem so the bob edge breaks
+  into strand tips. v2 baked the sheen per-vertex and the whole
+  fringe sat in the band: one pale slab curtain.
+- Skin (mode 1, skin-hued pixels only): procedural pore normal
+  perturbation + grain from UV value noise, faded out by UV
+  derivative when a pore cell drops below a pixel; roughness
+  0.40 with softer specular; the v2 wrap-diffuse SSS terminator
+  tint is retained and strengthened on skin.
+
+Software path keeps v2 shading (baked hair colour, eye texture)
+but shares the tapered/narrower cards. Strand angle is about
+the placed character centre and pores are UV-anchored, so both
+are stable under skinning; hair still does not cast shadows.
 - No culling yet (double-sided safety); set triangles draw unlit
   with baked colours and do not cast shadows yet.
 
@@ -112,3 +143,49 @@ WGPU_BACKEND=gl     ./atrium shot-gpu shot-gpu.png assets/CesiumMan.glb - 0.35 0
 
 Software path needs no device: `sw` shots and
 `bench`/`bench-gltf` never create a device.
+
+## Crowd bench (`bench-gpu-crowd`)
+
+N skinned instances of one character on a ground grid (varied
+yaw/jitter/animation phase, deterministic), camera dollying back
+to frame the grid, 1920x1080 MSAA 4x, one 2048² shadow cascade
+covering the whole grid (texel size grows with N — visible in
+the shot at large N, cascades are future work). Per instance:
+one shadow draw + one main draw, model matrix in a globals
+dynamic-offset slot, joint matrices in their own 160-matrix
+uniform window selected by dynamic offset (one shared window
+rewritten between draws in a submit would show the last write
+everywhere). Per frame the CPU evaluates every instance's joint
+matrices and uploads only the model's real joints
+(CesiumMan 19 joints = 1216 B/instance); that cost is inside
+the frame timing and printed separately (`joints-cpu`), next to
+`encode` (command encode + submit) and `wait` (poll to GPU
+completion), so the scaling split — CPU joints vs draw-call
+encode vs GPU vertex/fragment — is read off one line. One
+untimed warmup frame, then `frames` timed frames; last frame
+is the shot. Asset may be GLB or baked `.atrium-asset`
+(animation channels survive bake; see docs/BAKE.md).
+
+```sh
+./bin/cannibal bench-gpu-crowd 10
+./bin/cannibal bench-gpu-crowd 50
+./bin/cannibal bench-gpu-crowd 100
+./bin/cannibal bench-gpu-crowd 250
+./bin/cannibal bench-gpu-crowd 500
+# bench-gpu-crowd [n] [frames=30] [shot=bench-gpu-crowd.png|-]
+#                [asset=assets/CesiumMan.glb] [atlas|-]
+./bin/cannibal bench-gpu-crowd 100 30 crowd100.png
+./atrium bake assets/CesiumMan.glb - cesium.atrium-asset
+./bin/cannibal bench-gpu-crowd 500 30 - cesium.atrium-asset -
+```
+
+Draws/frame = 2N+2 (sky + ground + N shadow + N main);
+tris/frame counts the shadow pass. Reference single-character
+R9 number: `bench-gpu` frame-mean 1.70 ms (RADV PITCAIRN,
+1080p MSAA4). The crowd question is where frame-mean leaves
+that floor: if `joints-cpu`+`encode` grows linearly and
+dominates, the next slice is instancing / joint-matrix storage
+buffer; if `wait` dominates, it is vertex/fragment throughput
+and LOD tiers are next. No lavapipe crowd table: CPU-adapter
+scaling would measure llvmpipe, not the engine (user call,
+2026-12-31 — R9 runs above are the numbers that count).

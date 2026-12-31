@@ -113,3 +113,160 @@ pub fn render_crowd(mut f: Frame, model: GltfModel, prep: SkinPrep,
     }
     (skin_ms, raster_ms)
 }
+
+// ---- GPU crowd bench layout (bench-gpu-crowd) ----
+// N instances of one skinned character on a ground grid, camera
+// pulled back to frame the grid, so covered pixels stay roughly
+// constant as N grows while vertex/draw/joint-upload work scales
+// with N. Deterministic per-instance yaw/jitter/phase (no RNG
+// state, same shot every run). Layout/instances are pure data;
+// gpu.blood owns the draws.
+
+pub struct CrowdInstance {
+    place: Mat4
+    phase: f64
+}
+
+pub struct CrowdLayout {
+    cols: u64
+    rows: u64
+    spacing: f64
+    extent_x: f64
+    extent_z: f64
+    centre: V3
+    shadow_radius: f64
+    ground_radius: f64
+    eye: V3
+    target: V3
+}
+
+pub fn crowd_layout(count: u64) -> CrowdLayout {
+    let n = if count == 0u64 { 1u64 } else { count }
+    let spacing: f64 = 1.15
+    let cols_f = (n.to_f64() * 1.6).sqrt()
+    let cols = if cols_f < 1.0 { 1u64 } else { cols_f.ceil().to_u64() }
+    let rows = (n + cols - 1u64) / cols
+    let extent_x = (cols - 1u64).to_f64() * spacing
+    let extent_z = (rows - 1u64).to_f64() * spacing
+    let centre = v3(0.0, 0.85, -extent_z * 0.5)
+    let shadow_radius = ((extent_x * 0.5) * (extent_x * 0.5)
+        + (extent_z * 0.5) * (extent_z * 0.5)).sqrt() + 1.2
+    // Frame the grid at fov 40, 16:9: fit width, fit projected
+    // depth+height, whichever needs the longer dolly.
+    let dist_w = (extent_x * 0.5 + 0.7) / 0.647
+    let dist_h = (extent_z * 0.5 * 0.39 + 1.05) / 0.364
+    let dist = std.num.max(std.num.max(dist_w, dist_h), 3.4)
+    CrowdLayout {
+        cols: cols,
+        rows: rows,
+        spacing: spacing,
+        extent_x: extent_x,
+        extent_z: extent_z,
+        centre: centre,
+        shadow_radius: shadow_radius,
+        ground_radius: shadow_radius + 3.0,
+        eye: v3(0.0, 0.8 + dist * 0.42, centre.z + dist),
+        target: v3(0.0, 0.8, centre.z),
+    }
+}
+
+fn mat_translate(x: f64, y: f64, z: f64) -> Mat4 {
+    let m = mat_identity()
+    m.m[12u64] = x
+    m.m[13u64] = y
+    m.m[14u64] = z
+    m
+}
+
+fn mat_rot_y(yaw: f64) -> Mat4 {
+    let c = yaw.cos()
+    let s = yaw.sin()
+    let m = mat_identity()
+    m.m[0u64] = c
+    m.m[2u64] = -s
+    m.m[8u64] = s
+    m.m[10u64] = c
+    m
+}
+
+// Instances around `base_place` (character_place at yaw 0.35):
+// grid position + small jitter, yaw spread, phase spread over the
+// clip duration (0 when the model has no animation).
+pub fn crowd_instances(base_place: Mat4, count: u64, duration: f64,
+    layout: CrowdLayout) -> Vec<CrowdInstance> {
+    let out = Vec.new<CrowdInstance>()
+    for i in 0..count {
+        let col_i = i % layout.cols
+        let row_i = i / layout.cols
+        let x = (col_i.to_f64() - (layout.cols - 1u64).to_f64() * 0.5)
+            * layout.spacing
+            + ((i * 53u64) % 7u64).to_f64() * 0.03 - 0.09
+        let z = -row_i.to_f64() * layout.spacing
+            + ((i * 29u64) % 7u64).to_f64() * 0.03 - 0.09
+        let yaw = ((i * 37u64) % 11u64).to_f64() * 0.09 - 0.45
+        let frac = i.to_f64() * 0.6180339887
+        let phase = if duration > 0.0 {
+            (frac - frac.floor()) * duration
+        } else { 0.0 }
+        let place = mat_mul(mat_translate(x, 0.0, z),
+            mat_mul(mat_rot_y(yaw), base_place.clone()))
+        out.push(CrowdInstance { place: place, phase: phase })
+    }
+    out
+}
+
+// Studio-lit crowd scene for the GPU bench. The SceneDraw carries
+// the shared character (mesh/texture); instances carry placement
+// and phase. Software backend ignores instances (single character).
+pub fn crowd_scene(move model: GltfModel, count: u64)
+    -> (SceneDraw, Vec<CrowdInstance>, CrowdLayout) {
+    let layout = crowd_layout(count)
+    let base_place = character_place(model, 0.5, 0.35)
+    let instances = crowd_instances(base_place, count, model.duration,
+        layout)
+    let scene = SceneDraw {
+        sky_top: col(0.50, 0.57, 0.68),
+        sky_horizon: col(0.86, 0.88, 0.91),
+        eye: layout.eye,
+        target: layout.target,
+        fov_deg: 40.0,
+        far: 500.0,
+        set: Vec.new<Tri>(),
+        has_ground: true,
+        ground_albedo: col(0.62, 0.65, 0.70),
+        ground_radius: layout.ground_radius,
+        ground_centre: v3(layout.centre.x, 0.0, layout.centre.z),
+        character: .Some(character_draw(move model, 0.5, 0.35)),
+        hair: Vec.new<Tri>(),
+    }
+    (scene, instances, layout)
+}
+
+test "crowd layout covers count and grows with it" {
+    for n in [1u64, 10u64, 50u64, 100u64, 250u64, 500u64] {
+        let layout = crowd_layout(n)
+        assert layout.cols * layout.rows >= n
+        assert layout.shadow_radius > 1.2
+        assert layout.eye.z > layout.target.z
+        assert layout.eye.y > layout.target.y
+    }
+    assert crowd_layout(500u64).extent_x > crowd_layout(100u64).extent_x
+    assert crowd_layout(100u64).extent_x > crowd_layout(10u64).extent_x
+}
+
+test "crowd instances vary place and phase deterministically" {
+    let layout = crowd_layout(100u64)
+    let inst = crowd_instances(mat_identity(), 100u64, 2.0, layout)
+    assert inst.len() == 100u64
+    for i in 0..100u64 {
+        assert inst[i].phase >= 0.0 && inst[i].phase < 2.0
+        // Feet stay on the ground plane, grid stays in extent.
+        assert inst[i].place.m[13u64] == 0.0
+        assert inst[i].place.m[12u64] <= layout.extent_x * 0.5 + 0.1
+        assert inst[i].place.m[14u64] <= 0.1
+        assert inst[i].place.m[14u64] >= -layout.extent_z - 0.1
+    }
+    // Neighbours are not at the same phase or yaw.
+    assert inst[0u64].phase != inst[1u64].phase
+    assert inst[0u64].place.m[0u64] != inst[1u64].place.m[0u64]
+}

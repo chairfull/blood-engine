@@ -37,6 +37,9 @@ Looks: procedural eyes, card hair, GGX specular, idle-pose
 studio shots (`shot-studio ... [anim] [index] [t] [hair]`).
 Terrain: stamp-stack documents baked to tiles, `shot-terrain`;
 see `docs/TERRAIN.md`.
+Play: `play` window (X11 + bgpu surface, WASD/mouse, fixed
+60 Hz) walking terrain/plaza; `replay` headless proof;
+see `docs/PLAY.md`.
 
 ## Principle
 

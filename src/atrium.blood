@@ -5,10 +5,12 @@
 //   atrium shot-gltf [path] [asset] [time] [sw|gpu]
 //   atrium shot-studio [path] [asset] [atlas|-] [yaw] [mode] [w] [h]
 //                               [anim|-] [anim_index] [t] [hair] [sw|gpu]
-//   atrium shot-gpu / bench-gpu GPU backend (docs/GPU.md)
+//   atrium shot-gpu / bench-gpu / bench-gpu-crowd GPU (docs/GPU.md)
 //   atrium bake / shot-baked / bench-load / bench-skin / bench-crowd
 //                               flat asset + crowd (docs/BAKE.md)
 //   atrium shot-terrain [path] [doc] [tile_n]
+//   atrium play [doc] [w] [h] [frames]  window, WASD+mouse
+//   atrium replay [script|-] [doc]      headless input proof
 //   atrium bench / bench-gltf   headless frames, prints mean frame ms
 //   atrium help
 //
@@ -205,7 +207,8 @@ fn gpu_scene(path: str, scene: SceneDraw,
     needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.Unsafe, bgpu.Gpu, std.Log }
     fails { std.sys.IoError } {
     let result = try {
-                gpu_render(scene, w, h, joint_frames)?
+                gpu_render(scene, w, h, frames, joint_frames,
+                    Vec.new<CrowdInstance>(), shadow_view_proj())?
             } catch {
                 e => {
                     out("gpu unavailable: ${e.message}\n")?
@@ -216,10 +219,38 @@ fn gpu_scene(path: str, scene: SceneDraw,
     out("shot-gpu ${path} ${w}x${h} adapter=\"${result.adapter}\" msaa=${result.msaa} joints=${result.joints} tris=${result.tris} frames=${frames} setup ${result.setup_ms} ms frame-mean ${result.frame_ms} ms readback+png ${result.readback_ms} ms, ${result.png.len()} bytes\n")?
 }
 
+// GPU crowd bench: N instances of one character (GLB or baked
+// .atrium-asset via load_any), grid layout, varied yaw/phase,
+// 1920x1080 MSAA + one shadow cascade over the grid. Adapter name
+// printed with every number (lavapipe is not R9 data).
+fn gpu_crowd(shot_path: str, asset: str, move model: GltfModel,
+    load_ms: f64, count: u64, frames: u64)
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.Unsafe, bgpu.Gpu, std.Log }
+    fails { std.sys.IoError } {
+    let char_tris = model.indices.len() / 3u64
+    let (scene, instances, layout) = crowd_scene(move model, count)
+    let shadow = shadow_view_proj_for(layout.centre,
+        layout.shadow_radius)
+    let result = try {
+                gpu_render(scene, 1920u64, 1080u64, frames,
+                    Vec.new<Vec<Mat4>>(), instances, shadow)?
+            } catch {
+                e => {
+                    out("gpu unavailable: ${e.message}\n")?
+                    return
+                }
+            }
+    if shot_path != "-" {
+        std.sys.Fs.write_atomic(shot_path, result.png.view_of())?
+    }
+    out("bench-gpu-crowd n=${count} frames=${frames} (+1 warmup) 1920x1080 adapter=\"${result.adapter}\" msaa=${result.msaa} asset=${asset} load ${load_ms} ms joints/inst=${result.joints} tris/inst=${char_tris} tris/frame=${result.tris} draws/frame=${result.draws} grid=${layout.cols}x${layout.rows} setup ${result.setup_ms} ms frame-mean ${result.frame_ms} ms (joints-cpu ${result.joints_ms} + encode ${result.encode_ms} + wait ${result.wait_ms}) readback+png ${result.readback_ms} ms shot=${shot_path}\n")?
+}
+
 pub fn main() fails { std.sys.IoError } {
     provide { std.Unsafe } {
      provide { std.sys.Host } {
        provide { bgpu.Gpu, std.Log.Null } {
+        provide { X11Lib } {
         let args = std.os.args()
         let verb = if args.len() > 0u64 { args[0u64] } else { "help" }
         if verb == "shot" {
@@ -350,6 +381,21 @@ pub fn main() fails { std.sys.IoError } {
             gpu_studio(path, move model, yaw, mode, w, h,
                 if frames == 0u64 { 1u64 } else { frames },
                 anim_t, hair_on)?
+        } else if verb == "bench-gpu-crowd" {
+            // bench-gpu-crowd [n] [frames] [shot|-] [asset] [atlas|-]
+            let count = if args.len() > 1u64 {
+                parse_u64(args[1u64]) } else { 100u64 }
+            let frames = if args.len() > 2u64 {
+                parse_u64(args[2u64]) } else { 30u64 }
+            let shot_path = if args.len() > 3u64 { args[3u64] }
+                else { "bench-gpu-crowd.png" }
+            let asset = if args.len() > 4u64 { args[4u64] }
+                else { "assets/CesiumMan.glb" }
+            let atlas = if args.len() > 5u64 { args[5u64] } else { "-" }
+            let (model, load_ms) = load_any(asset, atlas)?
+            gpu_crowd(shot_path, asset, move model, load_ms,
+                if count == 0u64 { 100u64 } else { count },
+                if frames == 0u64 { 30u64 } else { frames })?
         } else if verb == "bench-gltf" {
             let frames = if args.len() > 1u64 { parse_u64(args[1u64]) } else { 60u64 }
             let asset = if args.len() > 2u64 { args[2u64] } else { "assets/CesiumMan.glb" }
@@ -545,6 +591,49 @@ pub fn main() fails { std.sys.IoError } {
             let png_ms = (std.perf.now_ns() - t2).to_f64() / 1000000.0
             std.sys.Fs.write_atomic(path, png.view_of())?
             out("shot-terrain ${path} 1920x1080 doc=${doc_path} tile=${tile_n}x${tile_n} stamps=${doc.stamps.len()} roads=${doc.roads.len()} bake ${bake_ms} ms render ${render_ms} ms png ${png_ms} ms tris=${drawn} walkable=${walk}/${tile.height.len()} h=[${hmin},${hmax}], ${png.len()} bytes\n")?
+        } else if verb == "play" {
+            // play [doc] [w] [h] [frames]  frames>0: proof mode
+            let doc_path = if args.len() > 1u64 { args[1u64] }
+                else { "terrain/demo.stamps" }
+            let w = if args.len() > 2u64 { parse_u64(args[2u64]) }
+                else { 1920u64 }
+            let h = if args.len() > 3u64 { parse_u64(args[3u64]) }
+                else { 1080u64 }
+            let frames = if args.len() > 4u64 {
+                parse_u64(args[4u64]) } else { 0u64 }
+            let data = std.sys.Fs.read(doc_path)?
+            let doc = stamp_doc_parse(move data)
+            let tile = terrain_bake(doc, 256u64)
+            play_loop(doc, tile, w, h, frames)?
+        } else if verb == "replay" {
+            // replay [script|-] [doc]  default: built-in script
+            let script_path = if args.len() > 1u64 { args[1u64] }
+                else { "-" }
+            let doc_path = if args.len() > 2u64 { args[2u64] }
+                else { "terrain/demo.stamps" }
+            let script = if script_path == "-" {
+                replay_default_script()
+            } else {
+                let raw = std.sys.Fs.read(script_path)?
+                let bytes = std.bytes.Bytes.with_capacity(
+                    raw.len())
+                for k in 0..raw.len() {
+                    bytes.push_byte(raw[k])
+                }
+                match try bytes.to_str() {
+                    Result.Ok(text) => text,
+                    Result.Err(_) => "",
+                }
+            }
+            let data = std.sys.Fs.read(doc_path)?
+            let doc = stamp_doc_parse(move data)
+            let tile = terrain_bake(doc, 512u64)
+            let (_passed, failed) = replay_run(script, doc, tile)?
+            if failed > 0u64 {
+                out("replay FAILED ${failed} expect(s)\n")?
+                fail std.sys.IoError { kind: .Invalid,
+                    path: "replay" }
+            }
         } else if verb == "bench" {
             let frames = if args.len() > 1u64 { parse_u64(args[1u64]) } else { 60u64 }
             let n = if frames == 0u64 { 60u64 } else { frames }
@@ -569,7 +658,8 @@ pub fn main() fails { std.sys.IoError } {
             let worst_ms = worst_ns.to_f64() / 1000000.0
             out("bench ${n} frames 960x540 software: mean ${mean_ms} ms, worst ${worst_ms} ms (checksum ${checksum})\n")?
         } else {
-            out("atrium — headless engine verbs:\n  shot [path] [time]  render one frame to PNG (default shot.png, t=0.35)\n  shot-gltf [path] [asset] [time] [sw|gpu]\n  shot-studio [path] [asset] [atlas|-] [yaw] [mode] [w] [h] [anim|-] [anim_index] [t] [hair] [sw|gpu]\n  shot-gpu [path] [asset] [atlas|-] [yaw] [mode] [w] [h] [anim|-] [anim_index] [t] [hair]\n  bench-gpu [frames] [asset] [atlas|-]  1920x1080 GPU frames\n  bake [in.glb] [atlas|-] [out.atrium-asset]\n  shot-baked [path] [asset] [atlas|-] [yaw] [mode] [w] [h]\n  bench-load [in.glb] [atlas|-] [baked] [iters]\n  bench-skin [asset] [atlas|-] [iters]\n  bench-crowd [asset] [atlas|-] [count] [frames] [w] [h] [shot|-]\n  shot-terrain [path] [doc] [tile_n]\n  bench [frames]      render N frames, print mean frame ms\n  bench-gltf [frames] [asset]\n")?
+            out("atrium — headless engine verbs:\n  shot [path] [time]  render one frame to PNG (default shot.png, t=0.35)\n  shot-gltf [path] [asset] [time] [sw|gpu]\n  shot-studio [path] [asset] [atlas|-] [yaw] [mode] [w] [h] [anim|-] [anim_index] [t] [hair] [sw|gpu]\n  shot-gpu [path] [asset] [atlas|-] [yaw] [mode] [w] [h] [anim|-] [anim_index] [t] [hair]\n  bench-gpu [frames] [asset] [atlas|-]  1920x1080 GPU frames\n  bench-gpu-crowd [n] [frames] [shot|-] [asset] [atlas|-]  N skinned instances, 1920x1080 GPU\n  bake [in.glb] [atlas|-] [out.atrium-asset]\n  shot-baked [path] [asset] [atlas|-] [yaw] [mode] [w] [h]\n  bench-load [in.glb] [atlas|-] [baked] [iters]\n  bench-skin [asset] [atlas|-] [iters]\n  bench-crowd [asset] [atlas|-] [count] [frames] [w] [h] [shot|-]\n  shot-terrain [path] [doc] [tile_n]\n  play [doc] [w] [h] [frames]  window: WASD + mouse, Esc quit\n  replay [script|-] [doc]  headless step/input/expect proof\n  bench [frames]      render N frames, print mean frame ms\n  bench-gltf [frames] [asset]\n")?
+        }
         }
        }
       }

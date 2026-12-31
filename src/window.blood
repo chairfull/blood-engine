@@ -1,0 +1,321 @@
+// Window + input: X11 via dlopen, no link-time dependency and no
+// window package (vendored bgpu has surface creation from raw
+// handles, but no bgpu_window -- see docs/PLAY.md). libX11 is
+// loaded at run time like bgpu loads Vulkan, so headless verbs
+// never touch it and a missing DISPLAY is a clean error, not a
+// loader failure. XWayland serves KDE/Wayland sessions; native
+// Wayland is a later slice behind this same WinInput shape.
+namespace atrium
+
+pub extern service X11Lib {
+    fn dlopen(@ptr name: [u8], flags: i32) -> u64 = "dlopen"
+    fn dlsym(lib: u64, name: std.ffi.CStr) -> u64 = "dlsym"
+    fn nanosleep(@ptr req: [u8], @ptr mut rem: [u8]) -> i32
+        = "nanosleep"
+    @indirect fn open_display(fp: u64, name: u64) -> u64
+    @indirect fn close_display(fp: u64, dpy: u64) -> i32
+    @indirect fn default_screen(fp: u64, dpy: u64) -> i32
+    @indirect fn root_window(fp: u64, dpy: u64, scr: i32) -> u64
+    @indirect fn create_window(fp: u64, dpy: u64, parent: u64,
+        x: i32, y: i32, w: u32, h: u32, border_w: u32,
+        border: u64, bg: u64) -> u64
+    @indirect fn destroy_window(fp: u64, dpy: u64, win: u64) -> i32
+    @indirect fn select_input(fp: u64, dpy: u64, win: u64,
+        mask: i64) -> i32
+    @indirect fn map_window(fp: u64, dpy: u64, win: u64) -> i32
+    @indirect fn store_name(fp: u64, dpy: u64, win: u64,
+        @ptr name: [u8]) -> i32
+    @indirect fn flush(fp: u64, dpy: u64) -> i32
+    @indirect fn pending(fp: u64, dpy: u64) -> i32
+    @indirect fn next_event(fp: u64, dpy: u64,
+        @ptr mut ev: [u8]) -> i32
+    @indirect fn keysym_to_keycode(fp: u64, dpy: u64,
+        keysym: u64) -> u32
+    @indirect fn warp_pointer(fp: u64, dpy: u64, src: u64,
+        dst: u64, src_x: i32, src_y: i32, src_w: u32, src_h: u32,
+        dst_x: i32, dst_y: i32) -> i32
+    @indirect fn grab_pointer(fp: u64, dpy: u64, win: u64,
+        owner_events: i32, event_mask: u32, pointer_mode: i32,
+        keyboard_mode: i32, confine: u64, cursor: u64,
+        time: u64) -> i32
+    @indirect fn ungrab_pointer(fp: u64, dpy: u64, time: u64) -> i32
+    @indirect fn intern_atom(fp: u64, dpy: u64, @ptr name: [u8],
+        only_if_exists: i32) -> u64
+    @indirect fn set_wm_protocols(fp: u64, dpy: u64, win: u64,
+        @ptr atoms: [u64], count: i32) -> i32
+}
+
+// Function-pointer table indices.
+const X_OPEN: u64 = 0
+const X_CLOSE: u64 = 1
+const X_SCREEN: u64 = 2
+const X_ROOT: u64 = 3
+const X_CREATE: u64 = 4
+const X_DESTROY: u64 = 5
+const X_SELECT: u64 = 6
+const X_MAP: u64 = 7
+const X_NAME: u64 = 8
+const X_FLUSH: u64 = 9
+const X_PENDING: u64 = 10
+const X_NEXT: u64 = 11
+const X_KEYCODE: u64 = 12
+const X_WARP: u64 = 13
+const X_GRAB: u64 = 14
+const X_UNGRAB: u64 = 15
+const X_ATOM: u64 = 16
+const X_PROTOCOLS: u64 = 17
+
+pub struct Window {
+    fp: Vec<u64>
+    dpy: u64
+    win: u64
+    w: u64
+    h: u64
+    grabbed: bool
+    wm_delete: u64
+    code_w: u32
+    code_a: u32
+    code_s: u32
+    code_d: u32
+    code_shift_l: u32
+    code_shift_r: u32
+    code_esc: u32
+    code_q: u32
+}
+
+// Held keys + accumulated mouse delta for one frame. The replay
+// driver fills the same struct from a script, so window input and
+// scripted input take the identical path into play_step.
+pub struct WinInput {
+    w: bool
+    a: bool
+    s: bool
+    d: bool
+    shift: bool
+    quit: bool
+    resized: bool
+    mouse_dx: f64
+    mouse_dy: f64
+}
+
+pub fn win_input_new() -> WinInput {
+    WinInput { w: false, a: false, s: false, d: false,
+        shift: false, quit: false, resized: false,
+        mouse_dx: 0.0, mouse_dy: 0.0 }
+}
+
+fn c_bytes(s: str) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    for i in 0..s.len() { out.push(s.byte(i)) }
+    out.push(0u8)
+    out
+}
+
+fn x_sym(lib: u64, name: str) -> u64 needs { X11Lib } {
+    // dlsym wants a NUL-terminated name; CStr from a static is not
+    // available for a runtime str, so go through bytes + the
+    // indirect-call-free path: names here are literals, matched
+    // below. This helper is only called with those literals.
+    match name {
+        "XOpenDisplay" => X11Lib.dlsym(lib, c"XOpenDisplay"),
+        "XCloseDisplay" => X11Lib.dlsym(lib, c"XCloseDisplay"),
+        "XDefaultScreen" => X11Lib.dlsym(lib, c"XDefaultScreen"),
+        "XRootWindow" => X11Lib.dlsym(lib, c"XRootWindow"),
+        "XCreateSimpleWindow" =>
+            X11Lib.dlsym(lib, c"XCreateSimpleWindow"),
+        "XDestroyWindow" => X11Lib.dlsym(lib, c"XDestroyWindow"),
+        "XSelectInput" => X11Lib.dlsym(lib, c"XSelectInput"),
+        "XMapWindow" => X11Lib.dlsym(lib, c"XMapWindow"),
+        "XStoreName" => X11Lib.dlsym(lib, c"XStoreName"),
+        "XFlush" => X11Lib.dlsym(lib, c"XFlush"),
+        "XPending" => X11Lib.dlsym(lib, c"XPending"),
+        "XNextEvent" => X11Lib.dlsym(lib, c"XNextEvent"),
+        "XKeysymToKeycode" =>
+            X11Lib.dlsym(lib, c"XKeysymToKeycode"),
+        "XWarpPointer" => X11Lib.dlsym(lib, c"XWarpPointer"),
+        "XGrabPointer" => X11Lib.dlsym(lib, c"XGrabPointer"),
+        "XUngrabPointer" => X11Lib.dlsym(lib, c"XUngrabPointer"),
+        "XInternAtom" => X11Lib.dlsym(lib, c"XInternAtom"),
+        "XSetWMProtocols" => X11Lib.dlsym(lib, c"XSetWMProtocols"),
+        _ => 0u64,
+    }
+}
+
+// Open a window, or None with `why` set (no libX11 / no DISPLAY).
+pub fn window_open(w: u64, h: u64, title: str)
+    -> (Option<Window>, str) needs { X11Lib } {
+    let lib = X11Lib.dlopen(c_bytes("libX11.so.6"), 2i32)
+    if lib == 0u64 {
+        return (.None, "libX11.so.6 not loadable")
+    }
+    let names = ["XOpenDisplay", "XCloseDisplay", "XDefaultScreen",
+        "XRootWindow", "XCreateSimpleWindow", "XDestroyWindow",
+        "XSelectInput", "XMapWindow", "XStoreName", "XFlush",
+        "XPending", "XNextEvent", "XKeysymToKeycode",
+        "XWarpPointer", "XGrabPointer", "XUngrabPointer",
+        "XInternAtom", "XSetWMProtocols"]
+    let fp = Vec.new<u64>()
+    for name in names {
+        let addr = x_sym(lib, name)
+        if addr == 0u64 {
+            return (.None, "libX11 missing ${name}")
+        }
+        fp.push(addr)
+    }
+    let dpy = X11Lib.open_display(fp[X_OPEN], 0u64)
+    if dpy == 0u64 {
+        return (.None,
+            "XOpenDisplay failed (DISPLAY unset or unreachable)")
+    }
+    let scr = X11Lib.default_screen(fp[X_SCREEN], dpy)
+    let root = X11Lib.root_window(fp[X_ROOT], dpy, scr)
+    let win = X11Lib.create_window(fp[X_CREATE], dpy, root,
+        0i32, 0i32, w.to_u32(), h.to_u32(), 0u32, 0u64, 0u64)
+    if win == 0u64 {
+        let _ = X11Lib.close_display(fp[X_CLOSE], dpy)
+        return (.None, "XCreateSimpleWindow failed")
+    }
+    // KeyPress|KeyRelease|ButtonPress|PointerMotion|
+    // StructureNotify|Exposure
+    let mask: i64 = 1 + 2 + 4 + 64 + 131072 + 32768
+    let _ = X11Lib.select_input(fp[X_SELECT], dpy, win, mask)
+    let _ = X11Lib.store_name(fp[X_NAME], dpy, win, c_bytes(title))
+    let wm_delete = X11Lib.intern_atom(fp[X_ATOM], dpy,
+        c_bytes("WM_DELETE_WINDOW"), 0i32)
+    let atoms = [wm_delete]
+    let _ = X11Lib.set_wm_protocols(fp[X_PROTOCOLS], dpy, win,
+        atoms, 1i32)
+    let _ = X11Lib.map_window(fp[X_MAP], dpy, win)
+    let _ = X11Lib.flush(fp[X_FLUSH], dpy)
+    let kc = fp[X_KEYCODE]
+    let window = Window {
+        fp: fp, dpy: dpy, win: win, w: w, h: h,
+        grabbed: false, wm_delete: wm_delete,
+        code_w: X11Lib.keysym_to_keycode(kc, dpy, 0x77u64),
+        code_a: X11Lib.keysym_to_keycode(kc, dpy, 0x61u64),
+        code_s: X11Lib.keysym_to_keycode(kc, dpy, 0x73u64),
+        code_d: X11Lib.keysym_to_keycode(kc, dpy, 0x64u64),
+        code_shift_l: X11Lib.keysym_to_keycode(kc, dpy, 0xffe1u64),
+        code_shift_r: X11Lib.keysym_to_keycode(kc, dpy, 0xffe2u64),
+        code_esc: X11Lib.keysym_to_keycode(kc, dpy, 0xff1bu64),
+        code_q: X11Lib.keysym_to_keycode(kc, dpy, 0x71u64),
+    }
+    window_grab(mut window)
+    (.Some(window), "")
+}
+
+pub fn window_grab(mut win: Window) needs { X11Lib } {
+    // GrabAsync=1 both modes; confine to the window; CurrentTime=0.
+    let mask: u32 = 4 + 8 + 64 // ButtonPress|Release|Motion
+    let rc = X11Lib.grab_pointer(win.fp[X_GRAB], win.dpy, win.win,
+        0i32, mask, 1i32, 1i32, win.win, 0u64, 0u64)
+    win.grabbed = rc == 0i32
+    if win.grabbed {
+        let _ = X11Lib.warp_pointer(win.fp[X_WARP], win.dpy, 0u64,
+            win.win, 0i32, 0i32, 0u32, 0u32,
+            (win.w / 2u64).to_i32(), (win.h / 2u64).to_i32())
+        let _ = X11Lib.flush(win.fp[X_FLUSH], win.dpy)
+    }
+}
+
+pub fn window_close(move win: Window) needs { X11Lib } {
+    if win.grabbed {
+        let _ = X11Lib.ungrab_pointer(win.fp[X_UNGRAB], win.dpy,
+            0u64)
+    }
+    let _ = X11Lib.destroy_window(win.fp[X_DESTROY], win.dpy,
+        win.win)
+    let _ = X11Lib.close_display(win.fp[X_CLOSE], win.dpy)
+}
+
+fn ev_i32(ev: Vec<u8>, at: u64) -> i32 {
+    let v = ev[at].to_u32() | (ev[at + 1u64].to_u32() << 8u32)
+        | (ev[at + 2u64].to_u32() << 16u32)
+        | (ev[at + 3u64].to_u32() << 24u32)
+    v.to_i32()
+}
+
+fn ev_u64(ev: Vec<u8>, at: u64) -> u64 {
+    let v: u64 = 0
+    for i in 0..8u64 {
+        v = v | (ev[at + i].to_u64() << (i * 8u64).to_u32())
+    }
+    v
+}
+
+// Drain pending X events into `input` (held keys persist across
+// frames; mouse delta and resized are per-frame, caller zeroes).
+// XEvent is a 192-byte union; field offsets are the Xlib ABI:
+// type@0, key/motion x@64 y@68 keycode@84,
+// configure width@64 height@68, client data.l[0]@56.
+pub fn window_poll(mut win: Window, mut input: WinInput)
+    needs { X11Lib } {
+    let ev = Vec.filled<u8>(192u64, 0u8)
+    while X11Lib.pending(win.fp[X_PENDING], win.dpy) > 0i32 {
+        let _ = X11Lib.next_event(win.fp[X_NEXT], win.dpy, mut ev)
+        let kind = ev_i32(ev, 0u64)
+        if kind == 2i32 || kind == 3i32 { // KeyPress / Release
+            let down = kind == 2i32
+            let keycode = ev_i32(ev, 84u64).to_u32()
+            if keycode == win.code_w { input.w = down }
+            else if keycode == win.code_a { input.a = down }
+            else if keycode == win.code_s { input.s = down }
+            else if keycode == win.code_d { input.d = down }
+            else if keycode == win.code_shift_l
+                || keycode == win.code_shift_r {
+                input.shift = down
+            } else if down && (keycode == win.code_esc
+                || keycode == win.code_q) {
+                input.quit = true
+            }
+        } else if kind == 6i32 { // MotionNotify
+            if win.grabbed {
+                let cx = (win.w / 2u64).to_i32()
+                let cy = (win.h / 2u64).to_i32()
+                let x = ev_i32(ev, 64u64)
+                let y = ev_i32(ev, 68u64)
+                if x != cx || y != cy {
+                    input.mouse_dx = input.mouse_dx
+                        + (x - cx).to_f64()
+                    input.mouse_dy = input.mouse_dy
+                        + (y - cy).to_f64()
+                    let _ = X11Lib.warp_pointer(win.fp[X_WARP],
+                        win.dpy, 0u64, win.win, 0i32, 0i32, 0u32,
+                        0u32, cx, cy)
+                }
+            }
+        } else if kind == 4i32 { // ButtonPress: click re-grabs
+            if !win.grabbed { window_grab(mut win) }
+        } else if kind == 22i32 { // ConfigureNotify
+            let nw = ev_i32(ev, 64u64)
+            let nh = ev_i32(ev, 68u64)
+            if nw > 0i32 && nh > 0i32
+                && (nw.to_u64() != win.w || nh.to_u64() != win.h) {
+                win.w = nw.to_u64()
+                win.h = nh.to_u64()
+                input.resized = true
+            }
+        } else if kind == 33i32 { // ClientMessage (WM close)
+            if ev_u64(ev, 56u64) == win.wm_delete {
+                input.quit = true
+            }
+        }
+    }
+    let _ = X11Lib.flush(win.fp[X_FLUSH], win.dpy)
+}
+
+// Frame pacing when present does not block (Immediate mode).
+pub fn sleep_ms(ms: f64) needs { X11Lib } {
+    if ms <= 0.0 { return }
+    let req = Vec.filled<u8>(16u64, 0u8)
+    let ns = (ms * 1000000.0).to_u64()
+    let sec = ns / 1000000000u64
+    let rem_ns = ns % 1000000000u64
+    for i in 0..8u64 {
+        req[i] = ((sec >> (i * 8u64).to_u32()) & 0xffu64).to_u8()
+        req[8u64 + i] = ((rem_ns >> (i * 8u64).to_u32())
+            & 0xffu64).to_u8()
+    }
+    let rem = Vec.filled<u8>(16u64, 0u8)
+    let _ = X11Lib.nanosleep(req, mut rem)
+}

@@ -535,15 +535,12 @@ fn push_cone(mut tris: Vec<Tri>, cx: f64, cy: f64, cz: f64,
     }
 }
 
-// Render baked tile at 1080p. Returns (tris_drawn, render_ms).
-pub fn render_terrain_into(mut f: Frame, doc: StampDoc,
-    tile: TerrainTile) -> (u64, f64) {
-    let t0 = std.perf.now_ns()
-    frame_reset(mut f, col(0.10, 0.32, 0.85), col(0.78, 0.80, 0.82))
-    let eye = v3(-340.0, 165.0, 440.0)
-    let cam = camera_look(eye, v3(30.0, 4.0, -30.0), 44.0, f.h)
+// Terrain + water + scatter + pad houses as baked-colour
+// triangles. `eye` only bakes distance fog. Shared by the
+// shot-terrain verb and the play scene (seam set triangles).
+pub fn terrain_tris(doc: StampDoc, tile: TerrainTile, eye: V3,
+    stride: u64) -> Vec<Tri> {
     let tris = Vec.new<Tri>()
-    let stride: u64 = 4
     let n = tile.n
     let gz: u64 = 0
     while gz + stride < n {
@@ -627,6 +624,17 @@ pub fn render_terrain_into(mut f: Frame, doc: StampDoc,
         }
         break
     }
+    tris
+}
+
+// Render baked tile at 1080p. Returns (tris_drawn, render_ms).
+pub fn render_terrain_into(mut f: Frame, doc: StampDoc,
+    tile: TerrainTile) -> (u64, f64) {
+    let t0 = std.perf.now_ns()
+    frame_reset(mut f, col(0.10, 0.32, 0.85), col(0.78, 0.80, 0.82))
+    let eye = v3(-340.0, 165.0, 440.0)
+    let cam = camera_look(eye, v3(30.0, 4.0, -30.0), 44.0, f.h)
+    let tris = terrain_tris(doc, tile, eye, 4u64)
     let drawn = tris.len()
     frame_render(mut f, cam, tris)
     let ms = (std.perf.now_ns() - t0).to_f64() / 1000000.0

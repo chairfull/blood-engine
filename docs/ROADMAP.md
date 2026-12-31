@@ -26,9 +26,23 @@ Physics (bbox3d), streaming, audio, input, save. Each with a bench.
 - GPU (bgpu vendored, llvmpipe CPU adapter only): CesiumMan 1080p
   frame-mean 188 ms — path proof, not GPU data. Binary 7.78 MB
   vs 1.15 MB software-only; cold build >300 s (900 s allowed).
+  R9 (RADV PITCAIRN): bench-gpu 1080p MSAA4 frame-mean 1.70 ms,
+  single character. Crowd bench `bench-gpu-crowd [n]` landed
+  (grid, per-instance joints/draws, joints-cpu/encode/wait
+  split); R9 scaling numbers owed — run 10/50/100/250/500,
+  see docs/GPU.md. No lavapipe crowd table by user call.
 - Bake: GLB->flat asset load 20-33x faster (CesiumMan), skinning
   5-8x (f32 SoA), PNG byte-identical parity, generic 0 AVX.
 - Looks: procedural eyes, card hair, GGX specular, idle pose.
+- Play: X11 window + bgpu surface present, WASD/mouse, fixed
+  60 Hz, terrain/plaza 139k tris; Xvfb/lavapipe path proof
+  only (~186 ms CPU frame), replay expects 4/4. R9 verdict owed.
+  See docs/PLAY.md.
+  V3 (GPU fragment): per-pixel bright iris/limbal/catchlight,
+  strand-striped tapered hair with narrow Kajiya-Kay sheen,
+  skin pore detail with SSS wrap retained. R9 frame cost of
+  the fragment detail is unmeasured (llvmpipe proof only);
+  bench-gpu on the R9 is the number that counts.
 
 ## GPU kill criteria (R9 proof)
 Keep bgpu if R9 1080p bench-gpu frame-mean is comfortably inside
