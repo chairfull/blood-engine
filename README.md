@@ -27,3 +27,9 @@ techniques and, where licences allow, code — credited precisely in
 Slice 1: skeleton, headless `shot` verb, first character render.
 Slice 2: glTF character import — `shot-gltf` renders a skinned,
 animated, textured sample character; see `docs/GLTF.md`.
+
+## Principle
+
+Engine, game, world, and characters stay separate: engine is generic,
+world is stamp documents, characters are flat assets, game is data +
+rules. Formats outlive engines; portability is insurance.
