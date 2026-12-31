@@ -27,6 +27,16 @@ techniques and, where licences allow, code — credited precisely in
 Slice 1: skeleton, headless `shot` verb, first character render.
 Slice 2: glTF character import — `shot-gltf` renders a skinned,
 animated, textured sample character; see `docs/GLTF.md`.
+Slice 3: bake — GLB → flat `.atrium-asset`, f32 SoA skinning,
+crowd yardstick, runtime-only binary; see `docs/BAKE.md`.
+Slice A (GPU): renderer seam + bgpu offscreen path — GPU
+skinning, GGX + wrap shading, shadow map, MSAA; `shot-gpu` /
+`bench-gpu`, backend selectable on `shot-studio`. Proven on
+llvmpipe (CPU adapter); R9 proof pending, see `docs/GPU.md`.
+Looks: procedural eyes, card hair, GGX specular, idle-pose
+studio shots (`shot-studio ... [anim] [index] [t] [hair]`).
+Terrain: stamp-stack documents baked to tiles, `shot-terrain`;
+see `docs/TERRAIN.md`.
 
 ## Principle
 

@@ -1,0 +1,232 @@
+// Rig + skinning. Reference path (gltf_skin, f64, allocates) is the
+// parity oracle; the fast path is f32 with SoA joint matrices and a
+// prepared SoA vertex stream, zero allocation per call beyond the
+// joint-matrix arrays. No image/JSON dependency: this file is part
+// of the runtime binary.
+namespace atrium
+
+// ---- 4x4 matrices, column-major like glTF ----
+
+pub struct Mat4 { m: Vec<f64> }
+
+pub fn mat_identity() -> Mat4 {
+    let m = Vec.filled<f64>(16u64, 0.0)
+    m[0u64] = 1.0; m[5u64] = 1.0; m[10u64] = 1.0; m[15u64] = 1.0
+    Mat4 { m: m }
+}
+
+pub fn mat_mul(a: Mat4, b: Mat4) -> Mat4 {
+    let m = Vec.filled<f64>(16u64, 0.0)
+    for c in 0..4u64 {
+        for r in 0..4u64 {
+            let s: f64 = 0.0
+            for k in 0..4u64 {
+                s = s + a.m[k * 4u64 + r] * b.m[c * 4u64 + k]
+            }
+            m[c * 4u64 + r] = s
+        }
+    }
+    Mat4 { m: m }
+}
+
+pub fn mat_point(a: Mat4, p: V3) -> V3 {
+    v3(a.m[0u64] * p.x + a.m[4u64] * p.y + a.m[8u64] * p.z + a.m[12u64],
+       a.m[1u64] * p.x + a.m[5u64] * p.y + a.m[9u64] * p.z + a.m[13u64],
+       a.m[2u64] * p.x + a.m[6u64] * p.y + a.m[10u64] * p.z + a.m[14u64])
+}
+
+pub fn mat_dir(a: Mat4, p: V3) -> V3 {
+    v3(a.m[0u64] * p.x + a.m[4u64] * p.y + a.m[8u64] * p.z,
+       a.m[1u64] * p.x + a.m[5u64] * p.y + a.m[9u64] * p.z,
+       a.m[2u64] * p.x + a.m[6u64] * p.y + a.m[10u64] * p.z)
+}
+
+// Translation * quaternion rotation * scale. q = (x, y, z, w).
+pub fn mat_trs(t: V3, q: Vec<f64>, s: V3) -> Mat4 {
+    let x = q[0u64]; let y = q[1u64]; let z = q[2u64]; let w = q[3u64]
+    let m = Vec.filled<f64>(16u64, 0.0)
+    m[0u64] = (1.0 - 2.0 * (y * y + z * z)) * s.x
+    m[1u64] = 2.0 * (x * y + z * w) * s.x
+    m[2u64] = 2.0 * (x * z - y * w) * s.x
+    m[4u64] = 2.0 * (x * y - z * w) * s.y
+    m[5u64] = (1.0 - 2.0 * (x * x + z * z)) * s.y
+    m[6u64] = 2.0 * (y * z + x * w) * s.y
+    m[8u64] = 2.0 * (x * z + y * w) * s.z
+    m[9u64] = 2.0 * (y * z - x * w) * s.z
+    m[10u64] = (1.0 - 2.0 * (x * x + y * y)) * s.z
+    m[12u64] = t.x; m[13u64] = t.y; m[14u64] = t.z; m[15u64] = 1.0
+    Mat4 { m: m }
+}
+
+fn quat_slerp(a: Vec<f64>, b: Vec<f64>, t: f64) -> Vec<f64> {
+    let dot = a[0u64] * b[0u64] + a[1u64] * b[1u64]
+        + a[2u64] * b[2u64] + a[3u64] * b[3u64]
+    let sign: f64 = 1.0
+    if dot < 0.0 { dot = -dot; sign = -1.0 }
+    let out = Vec.filled<f64>(4u64, 0.0)
+    if dot > 0.9995 {
+        for i in 0..4u64 {
+            out[i] = lerpf(a[i], sign * b[i], t)
+        }
+    } else {
+        let theta = dot.clamp(-1.0, 1.0).acos()
+        let s = theta.sin()
+        let wa = ((1.0 - t) * theta).sin() / s
+        let wb = (t * theta).sin() / s
+        for i in 0..4u64 {
+            out[i] = wa * a[i] + wb * sign * b[i]
+        }
+    }
+    let l = (out[0u64] * out[0u64] + out[1u64] * out[1u64]
+        + out[2u64] * out[2u64] + out[3u64] * out[3u64]).sqrt()
+    if l > 0.000001 {
+        for i in 0..4u64 { out[i] = out[i] / l }
+    }
+    out
+}
+
+// Sample one channel at time t into comps values.
+pub fn channel_sample(ch: GltfChannel, t: f64) -> Vec<f64> {
+    let n = ch.times.len()
+    let out = Vec.filled<f64>(ch.comps, 0.0)
+    if n == 0u64 { return out }
+    if t <= ch.times[0u64] {
+        for c in 0..ch.comps { out[c] = ch.values[c] }
+        return out
+    }
+    if t >= ch.times[n - 1u64] {
+        for c in 0..ch.comps {
+            out[c] = ch.values[(n - 1u64) * ch.comps + c]
+        }
+        return out
+    }
+    let i: u64 = 0
+    while i + 1u64 < n && ch.times[i + 1u64] < t { i = i + 1u64 }
+    let t0 = ch.times[i]
+    let t1 = ch.times[i + 1u64]
+    let f = if t1 > t0 { (t - t0) / (t1 - t0) } else { 0.0 }
+    if ch.comps == 4u64 {
+        let a = Vec.filled<f64>(4u64, 0.0)
+        let b = Vec.filled<f64>(4u64, 0.0)
+        for c in 0..4u64 {
+            a[c] = ch.values[i * 4u64 + c]
+            b[c] = ch.values[(i + 1u64) * 4u64 + c]
+        }
+        return quat_slerp(a, b, f)
+    }
+    for c in 0..ch.comps {
+        out[c] = lerpf(ch.values[i * ch.comps + c],
+            ch.values[(i + 1u64) * ch.comps + c], f)
+    }
+    out
+}
+
+// World matrices for every node at animation time t (looped).
+pub fn gltf_world_matrices(model: GltfModel, t: f64) -> Vec<Mat4> {
+    let n = model.nodes.len()
+    let local_t = Vec.new<V3>()
+    let local_q = Vec.new<Vec<f64>>()
+    let local_s = Vec.new<V3>()
+    for node in model.nodes {
+        local_t.push(node.rest_t)
+        local_q.push(node.rest_q.clone())
+        local_s.push(node.rest_s)
+    }
+    let looped = if model.duration > 0.0 {
+        t - (t / model.duration).floor() * model.duration
+    } else { 0.0 }
+    for ch in model.channels {
+        if ch.node >= n { continue }
+        let v = channel_sample(ch, looped)
+        if ch.path == "translation" {
+            local_t[ch.node] = v3(v[0u64], v[1u64], v[2u64])
+        } else if ch.path == "rotation" {
+            local_q[ch.node] = v
+        } else if ch.path == "scale" {
+            local_s[ch.node] = v3(v[0u64], v[1u64], v[2u64])
+        }
+    }
+    let world = Vec.new<Mat4>()
+    for _i in 0..n { world.push(mat_identity()) }
+    let done = Vec.filled<bool>(n, false)
+    let remaining = n
+    while remaining > 0u64 {
+        let progressed = false
+        for i in 0..n {
+            if done[i] { continue }
+            let node = model.nodes[i]
+            let local = if node.has_matrix {
+                node.rest_matrix.clone()
+            } else {
+                mat_trs(local_t[i], local_q[i].clone(), local_s[i])
+            }
+            if node.parent < 0i64 {
+                world[i] = local
+                done[i] = true
+                remaining = remaining - 1u64
+                progressed = true
+            } else if done[node.parent.to_u64()] {
+                world[i] = mat_mul(world[node.parent.to_u64()].clone(), local)
+                done[i] = true
+                remaining = remaining - 1u64
+                progressed = true
+            }
+        }
+        if !progressed { break }
+    }
+    world
+}
+
+// Reference CPU skinning (f64): world-space positions + normals at t.
+// Kept as the parity oracle for skin_fast; do not optimise this one.
+// Joint matrices at time t: world * inverse-bind per skin joint.
+// The GPU path uploads these and skins in the vertex shader; the
+// software reference path applies them on the CPU below.
+pub fn gltf_joint_matrices(model: GltfModel, t: f64) -> Vec<Mat4> {
+    let world = gltf_world_matrices(model, t)
+    let skin_mats = Vec.new<Mat4>()
+    for j in 0..model.skin_joints.len() {
+        let node_index = model.skin_joints[j]
+        skin_mats.push(mat_mul(world[node_index].clone(),
+            model.inverse_bind[j].clone()))
+    }
+    skin_mats
+}
+
+pub fn gltf_skin(model: GltfModel, t: f64) -> (Vec<V3>, Vec<V3>) {
+    let skin_mats = gltf_joint_matrices(model, t)
+    let out_pos = Vec.new<V3>()
+    let out_nrm = Vec.new<V3>()
+    for i in 0..model.positions.len() {
+        let p = model.positions[i]
+        let nrm = model.normals[i]
+        let acc_p = v3(0.0, 0.0, 0.0)
+        let acc_n = v3(0.0, 0.0, 0.0)
+        let wsum: f64 = 0.0
+        for c in 0..4u64 {
+            let w = model.weights[i * 4u64 + c]
+            if w <= 0.0 { continue }
+            let joint = model.joints[i * 4u64 + c]
+            if joint >= skin_mats.len() { continue }
+            acc_p = vadd(acc_p, vscale(mat_point(skin_mats[joint].clone(), p), w))
+            acc_n = vadd(acc_n, vscale(mat_dir(skin_mats[joint].clone(), nrm), w))
+            wsum = wsum + w
+        }
+        if wsum > 0.000001 {
+            out_pos.push(vscale(acc_p, 1.0 / wsum))
+            out_nrm.push(vnorm(acc_n))
+        } else {
+            out_pos.push(p)
+            out_nrm.push(nrm)
+        }
+    }
+    (out_pos, out_nrm)
+}
+
+test "mat_trs identity rotation translates" {
+    let m = mat_trs(v3(1.0, 2.0, 3.0), [0.0, 0.0, 0.0, 1.0], v3(1.0, 1.0, 1.0))
+    let p = mat_point(m, v3(0.5, 0.0, 0.0))
+    assert p.x == 1.5
+    assert p.y == 2.0
+    assert p.z == 3.0
+}

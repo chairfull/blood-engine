@@ -4,3 +4,7 @@ bin/
 .cache/
 /atrium
 /atrium-generic
+/atrium-runtime
+/shot-*-g9*.png
+/bench-gpu.png
+/*.atrium-asset

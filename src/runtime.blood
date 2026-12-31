@@ -1,0 +1,98 @@
+// Runtime entry: baked assets only. Nothing here references the
+// GLB parser, the image decoder, or the GPU backend, so `blood
+// build atrium.runtime.main` dead-strips all three (the bake tool
+// is the full `atrium` binary). Verbs mirror the runtime subset.
+namespace atrium.runtime
+
+pub fn main() fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let verb = if args.len() > 0u64 { args[0u64] } else { "help" }
+        if verb == "shot" {
+            let path = if args.len() > 1u64 { args[1u64] } else { "shot.png" }
+            let target = if args.len() > 2u64 {
+                atrium.parse_f64(args[2u64]) } else { 0.35 }
+            let sim = atrium.sim_new()
+            atrium.sim_run_to(mut sim, target)
+            let frame = atrium.render_frame(atrium.sim_time(sim),
+                960u64, 540u64)
+            let png = atrium.frame_png(frame)
+            std.sys.Fs.write_atomic(path, png.view_of())?
+            atrium.out("shot ${path} 960x540 t=${atrium.sim_time(sim)} ticks=${sim.tick}, ${png.len()} bytes\n")?
+        } else if verb == "shot-baked" {
+            // shot-baked [path] [asset.atrium-asset] [yaw] [mode] [w] [h]
+            let path = if args.len() > 1u64 { args[1u64] } else { "shot-baked.png" }
+            let asset = if args.len() > 2u64 { args[2u64] } else { "asset.atrium-asset" }
+            let yaw = if args.len() > 3u64 {
+                atrium.parse_f64(args[3u64]) } else { 0.35 }
+            let mode = if args.len() > 4u64 {
+                atrium.parse_u64(args[4u64]) } else { 0u64 }
+            let w = if args.len() > 5u64 {
+                atrium.parse_u64(args[5u64]) } else { 1920u64 }
+            let h = if args.len() > 6u64 {
+                atrium.parse_u64(args[6u64]) } else { 1080u64 }
+            let t0 = std.perf.now_ns()
+            let loaded = atrium.asset_load_file(asset)?
+            let load_ms = (std.perf.now_ns() - t0).to_f64() / 1000000.0
+            match loaded {
+                Option.Some(model) => {
+                    let frame = atrium.frame_new(w, h)
+                    let stats = (model.positions.len(),
+                        model.indices.len() / 3u64)
+                    let (skin_ms, render_ms) =
+                        atrium.render_studio_into(mut frame,
+                            move model, yaw, mode, 0.0, false)
+                    let png = atrium.frame_png(frame)
+                    std.sys.Fs.write_atomic(path, png.view_of())?
+                    atrium.out("shot-baked ${path} ${w}x${h} asset=${asset} verts=${stats.0} tris=${stats.1} load ${load_ms} ms skin ${skin_ms} ms char-render ${render_ms} ms, ${png.len()} bytes\n")?
+                },
+                Option.None => {
+                    atrium.out("shot-baked: ${asset} is not a valid .atrium-asset\n")?
+                },
+            }
+        } else if verb == "bench-crowd" {
+            // bench-crowd [asset.atrium-asset] [count] [frames] [w] [h] [shot|-]
+            let asset = if args.len() > 1u64 { args[1u64] } else { "asset.atrium-asset" }
+            let count = if args.len() > 2u64 {
+                atrium.parse_u64(args[2u64]) } else { 10u64 }
+            let frames = if args.len() > 3u64 {
+                atrium.parse_u64(args[3u64]) } else { 5u64 }
+            let w = if args.len() > 4u64 {
+                atrium.parse_u64(args[4u64]) } else { 1920u64 }
+            let h = if args.len() > 5u64 {
+                atrium.parse_u64(args[5u64]) } else { 1080u64 }
+            let shot = if args.len() > 6u64 { args[6u64] } else { "-" }
+            let n = if frames == 0u64 { 5u64 } else { frames }
+            let loaded = atrium.asset_load_file(asset)?
+            match loaded {
+                Option.Some(model) => {
+                    let prep = atrium.skin_prep(model)
+                    let frame = atrium.frame_new(w, h)
+                    atrium.render_crowd(mut frame, model, prep,
+                        count, 0.5)
+                    let skin_total: f64 = 0.0
+                    let raster_total: f64 = 0.0
+                    let checksum: f64 = 0.0
+                    for i in 0..n {
+                        let (skin_ms, raster_ms) =
+                            atrium.render_crowd(mut frame, model,
+                                prep, count, 0.5 + i.to_f64() / 60.0)
+                        skin_total = skin_total + skin_ms
+                        raster_total = raster_total + raster_ms
+                        checksum = checksum + frame.rgb[12345u64]
+                    }
+                    if shot != "-" {
+                        let png = atrium.frame_png(frame)
+                        std.sys.Fs.write_atomic(shot, png.view_of())?
+                    }
+                    atrium.out("bench-crowd ${asset} x${count} ${n} frames ${w}x${h} software verts/inst=${prep.count} tris/inst=${model.indices.len() / 3u64} | skin mean ${skin_total / n.to_f64()} ms raster mean ${raster_total / n.to_f64()} ms frame mean ${(skin_total + raster_total) / n.to_f64()} ms (checksum ${checksum})\n")?
+                },
+                Option.None => {
+                    atrium.out("bench-crowd: ${asset} is not a valid .atrium-asset\n")?
+                },
+            }
+        } else {
+            atrium.out("atrium-runtime — baked assets only:\n  shot [path] [time]\n  shot-baked [path] [asset.atrium-asset] [yaw] [mode] [w] [h]\n  bench-crowd [asset.atrium-asset] [count] [frames] [w] [h] [shot|-]\n")?
+        }
+    }
+}

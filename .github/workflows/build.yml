@@ -24,7 +24,7 @@ jobs:
       - name: Build generic (FX-6300 floor)
         run: |
           blood --version
-          BLOOD_CPU=generic timeout 600 blood build --release -o cannibal
+          BLOOD_CPU=generic timeout 900 blood build --release -o cannibal
           ls -la cannibal
           file cannibal
       - name: Smoke shot

@@ -2,6 +2,16 @@ Package {
     name: "atrium"
     version: "0.1.0"
     entry: "atrium.main"
-    toolchain: "0.0.26"
-    deps: [Dep { name: "image", source: .Blood }]
+    caps: [.Stdio, .Fs, .Env, .Clock, .Scheduler]
+    deps: [
+        Dep { name: "image", source: .Blood }
+        // bgpu 0.1.5 (MIT, Jose Garcia; wgpu/naga port), vendored
+        // workspace dependency -- bgpu's documented integration.
+        // A fetched package cannot be granted the Unsafe its HAL
+        // needs, so `blood pkg add` does not work for bgpu on
+        // Blood 0.0.26 (verified). See docs/GPU.md, ATTRIBUTION.md.
+        Dep { name: "bgpu", allow_ffi: true, caps: [.Env] }
+        Dep { name: "bgpu_types", caps: [.Env] }
+    ]
+    ffi: Ffi {}
 }

@@ -1,0 +1,107 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  BLOOD_VERSION: 0.0.26
+  BLOOD_SHA256: 48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6
+  WGPU_REV: 33b2d00cee3e58fe2b210d24bb84b57aae3c8036
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install Blood
+        run: sh tools/install-blood.sh "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+      - run: blood check
+      - run: blood lint
+      - run: node --experimental-default-type=module --test tools/web-queue.test.mjs
+      - run: blood test --release
+
+  minimum:
+    name: test bgpu with Blood 0.0.23
+    runs-on: ubuntu-24.04
+    env:
+      BLOOD_VERSION: 0.0.23
+      BLOOD_SHA256: 22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: sh tools/install-blood.sh "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+      - run: blood test --release
+
+  # bnaga says that it works with older versions of Blood. To look at one package, Blood reads all of them.
+  oldest-blood:
+    name: test bnaga with Blood 0.0.19
+    runs-on: ubuntu-24.04
+    env:
+      BLOOD_VERSION: 0.0.19
+      BLOOD_SHA256: 1ed9c1a22f26a5de04901a0cd2ac4e5dc86fc74dc1151231d30cc01f88a1b9c8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install Blood
+        run: sh tools/install-blood.sh "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+      - run: blood check pkg/bnaga
+      - run: blood test pkg/bnaga
+
+  compare:
+    name: compare ${{ matrix.part }} with wgpu
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [core, shaders]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install Blood
+        run: sh tools/install-blood.sh "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: gfx-rs/wgpu
+          ref: ${{ env.WGPU_REV }}
+          path: target/wgpu
+      - name: Compare
+        run: sh tools/parity.sh target/wgpu ${{ matrix.part }}
+
+  # These draw with the CPU. The names of the devices are in what they print.
+  gpu-linux:
+    name: run GPU tests on Vulkan and OpenGL
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install Blood
+        run: sh tools/install-blood.sh "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+      - name: Install Mesa and the validation layers
+        run: sudo apt-get update -q && sudo apt-get install -qy mesa-vulkan-drivers libegl1 libgl1-mesa-dri libgles2 vulkan-validationlayers
+      - run: blood build bgpu_gpu_tests.main -o gpu-tests --release
+      # With these validation layers, the one left out waits for too long.
+      - run: ./gpu-tests run --backend=vulkan --except=wait_on_failed_submission
+      - run: ./gpu-tests run --backend=gl
+
+  windows:
+    name: test on Windows, with Direct3D 12
+    runs-on: windows-2025
+    timeout-minutes: 30
+    env:
+      BLOOD_SHA256: 99ce754484151e748bb0a02d67c5e2889c25ba56f1b1a805a28bc4d96d3f3cbb
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install Blood
+        run: sh tools/install-blood.sh "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+      - run: blood test
+      - run: blood build bgpu_gpu_tests.main -o gpu-tests.exe --release
+      - run: ./gpu-tests.exe run --backend=dx12

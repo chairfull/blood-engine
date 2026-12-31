@@ -1,0 +1,115 @@
+// Crowd yardstick + asset loading dispatch. render_crowd is
+// runtime-safe (baked model in, no parser); load_any is the bake
+// tool's convenience and pulls the GLB parser + image decoder.
+namespace atrium
+
+// Load .atrium-asset (mmap) or .glb (+ optional external atlas).
+// Returns (model, load_ms). Empty model on baked-format mismatch.
+pub fn load_any(path: str, atlas: str) -> (GltfModel, f64)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let t0 = std.perf.now_ns()
+    if path.ends_with(".atrium-asset") {
+        let loaded = asset_load_file(path)?
+        let ms = (std.perf.now_ns() - t0).to_f64() / 1000000.0
+        match loaded {
+            Option.Some(model) => (model, ms),
+            Option.None => (model_empty(), ms),
+        }
+    } else {
+        let data = std.sys.Fs.read(path)?
+        let model = gltf_parse(data)
+        if atlas != "-" {
+            let atlas_data = std.sys.Fs.read(atlas)?
+            let _ok = gltf_set_external_texture(mut model, atlas_data)
+        }
+        let ms = (std.perf.now_ns() - t0).to_f64() / 1000000.0
+        (model, ms)
+    }
+}
+
+// N instances of one character tiled to fill the frame (grid cells,
+// each character scaled to its cell, phase/yaw varied per instance).
+// Covered pixels stay ~constant as N grows; triangle/vertex work
+// scales with N. That is the yardstick: skin vs raster breakdown.
+// Returns (skin_ms, raster_ms) for this frame.
+pub fn render_crowd(mut f: Frame, model: GltfModel, prep: SkinPrep,
+    count: u64, t: f64) -> (f64, f64) {
+    frame_reset(mut f, col(0.50, 0.57, 0.68), col(0.86, 0.88, 0.91))
+    let cam = camera_look(v3(0.0, 1.00, 2.85), v3(0.0, 0.87, 0.0),
+        36.0, f.h)
+    let aspect = f.w.to_f64() / f.h.to_f64()
+    let cols_f = (count.to_f64() * aspect).sqrt()
+    let cols = if cols_f < 1.0 { 1u64 }
+        else { cols_f.ceil().to_u64() }
+    let rows = (count + cols - 1u64) / cols
+    // Visible world extent at z=0 for this camera (fov 36, dist 2.85).
+    let vis_h: f64 = 2.0 * 0.3249196962329063 * 2.85
+    let vis_w = vis_h * aspect
+    let cell_w = vis_w / cols.to_f64()
+    let cell_h = vis_h / rows.to_f64()
+    // Bounds from a rest skin, once.
+    let pos = Vec.filled<V3>(prep.count, v3(0.0, 0.0, 0.0))
+    let nrm = Vec.filled<V3>(prep.count, v3(0.0, 0.0, 0.0))
+    skin_fast(model, prep, t, mut pos, mut nrm)
+    let min_y: f64 = 1000000.0
+    let max_y: f64 = -1000000.0
+    let min_x: f64 = 1000000.0
+    let max_x: f64 = -1000000.0
+    let min_z: f64 = 1000000.0
+    let max_z: f64 = -1000000.0
+    for p in pos {
+        if p.y < min_y { min_y = p.y }
+        if p.y > max_y { max_y = p.y }
+        if p.x < min_x { min_x = p.x }
+        if p.x > max_x { max_x = p.x }
+        if p.z < min_z { min_z = p.z }
+        if p.z > max_z { max_z = p.z }
+    }
+    let height = max_y - min_y
+    let width = max_x - min_x
+    let scale_h = if height > 0.01 { cell_h * 0.96 / height } else { 1.0 }
+    let scale_w = if width > 0.01 { cell_w * 0.92 / width } else { 1.0 }
+    let scale = std.num.min(scale_h, scale_w)
+    let centre_x = (min_x + max_x) * 0.5
+    let centre_z = (min_z + max_z) * 0.5
+    let lut = srgb_lut()
+    let eye_px = eye_texture()
+    let placed = Vec.filled<V3>(prep.count, v3(0.0, 0.0, 0.0))
+    let placed_n = Vec.filled<V3>(prep.count, v3(0.0, 0.0, 0.0))
+    let skin_ms: f64 = 0.0
+    let raster_ms: f64 = 0.0
+    for inst in 0..count {
+        let col_i = inst % cols
+        let row_i = inst / cols
+        let cell_cx = -vis_w * 0.5 + (col_i.to_f64() + 0.5) * cell_w
+        // Row 0 at the bottom of the frame.
+        let cell_bottom = 0.87 - vis_h * 0.5
+            + row_i.to_f64() * cell_h + cell_h * 0.02
+        let yaw = 0.35 + (inst % 5u64).to_f64() * 0.15
+        let t0 = std.perf.now_ns()
+        skin_fast(model, prep, t + inst.to_f64() * 0.37,
+            mut pos, mut nrm)
+        skin_ms = skin_ms
+            + (std.perf.now_ns() - t0).to_f64() / 1000000.0
+        let t1 = std.perf.now_ns()
+        let cy = yaw.cos()
+        let sy = yaw.sin()
+        for i in 0..prep.count {
+            let rel_x = pos[i].x - centre_x
+            let rel_z = pos[i].z - centre_z
+            placed[i] = v3(
+                cell_cx + (rel_x * cy + rel_z * sy) * scale,
+                cell_bottom + (pos[i].y - min_y) * scale,
+                (rel_z * cy - rel_x * sy) * scale)
+            placed_n[i] = v3(
+                nrm[i].x * cy + nrm[i].z * sy,
+                nrm[i].y,
+                nrm[i].z * cy - nrm[i].x * sy)
+        }
+        render_model_tris(mut f, cam, model, placed, placed_n, true, lut,
+            eye_px)
+        raster_ms = raster_ms
+            + (std.perf.now_ns() - t1).to_f64() / 1000000.0
+    }
+    (skin_ms, raster_ms)
+}

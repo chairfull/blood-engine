@@ -2,14 +2,18 @@
 // feature is a CLI verb, every visual claim is a rendered PNG.
 //
 //   atrium shot [path] [time]   one frame to PNG (default shot.png, t=0.35)
-//   atrium shot-gltf [path] [asset] [time]
-//                               glTF character in the same set
-//   atrium bench [frames]       headless frames, prints mean frame ms
-//   atrium bench-gltf [frames] [asset]
+//   atrium shot-gltf [path] [asset] [time] [sw|gpu]
+//   atrium shot-studio [path] [asset] [atlas|-] [yaw] [mode] [w] [h]
+//                               [anim|-] [anim_index] [t] [hair] [sw|gpu]
+//   atrium shot-gpu / bench-gpu GPU backend (docs/GPU.md)
+//   atrium bake / shot-baked / bench-load / bench-skin / bench-crowd
+//                               flat asset + crowd (docs/BAKE.md)
+//   atrium shot-terrain [path] [doc] [tile_n]
+//   atrium bench / bench-gltf   headless frames, prints mean frame ms
 //   atrium help
 //
 // Simulation runs on a fixed 60 Hz timestep behind an accumulator;
-// rendering (software rasteriser today, GPU path later) only reads
+// rendering (software rasteriser or GPU seam) only reads
 // the resulting animation time.
 namespace atrium
 
@@ -58,166 +62,88 @@ pub fn render_frame(t: f64, w: u64, h: u64) -> Frame {
 }
 
 
-// Render the glTF character into the plaza set at animation time t.
-// Returns (skin_ms, render_ms). Character is grounded, centred and
-// scaled to 1.72 m so any humanoid export frames like shot.png.
-pub fn render_gltf_into(mut f: Frame, model: GltfModel, t: f64)
+// Rasterise placed character triangles (shared by the seam's
+// software backend and the crowd path). Materials: eye-named
+// materials sample the procedural eye texture, everything gets
+// GGX specular by roughness/kind (looks.blood); plaza uses the
+// milder fixed spec. eye_px is built once by the caller.
+pub fn render_model_tris(mut f: Frame, cam: Camera, model: GltfModel,
+    placed: Vec<V3>, placed_n: Vec<V3>, studio: bool, lut: Vec<f64>,
+    eye_px: Vec<u8>) {
+    let key = if studio { vnorm(v3(0.45, 0.75, 0.65)) }
+        else { vnorm(v3(0.55, 0.8, 0.45)) }
+    let tri_count = model.indices.len() / 3u64
+    for tri in 0..tri_count {
+        let ia = model.indices[tri * 3u64]
+        let ib = model.indices[tri * 3u64 + 1u64]
+        let ic = model.indices[tri * 3u64 + 2u64]
+        let mat_i = if tri < model.tri_material.len() {
+            model.tri_material[tri] } else { 0u64 }
+        let textured = mat_i < model.mat_tex.len()
+            && model.mat_tex[mat_i] == 1u64
+        let is_eye = studio && mat_i < model.mat_names.len()
+            && str_contains_ci(model.mat_names[mat_i], "eye")
+        let rough = if mat_i < model.mat_rough.len() {
+            model.mat_rough[mat_i] } else { 0.6 }
+        let spec: f64 = if !studio { 1.2 }
+            else if is_eye { 1.1 }
+            else if textured { 3.2 }
+            else if rough < 0.75 { 1.0 }
+            else { 0.25 }
+        let use_rough: f64 = if !studio { 0.55 }
+            else if is_eye { 0.10 }
+            else if textured { clampf(rough, 0.38, 0.62) }
+            else { rough }
+        let albedo = if textured || is_eye { col(1.0, 1.0, 1.0) }
+            else if mat_i < model.mat_colors.len() {
+                model.mat_colors[mat_i] }
+            else { model.base_color }
+        let ca = if studio { shade_studio(placed_n[ia], albedo) }
+            else { shade(placed_n[ia], albedo) }
+        let cb = if studio { shade_studio(placed_n[ib], albedo) }
+            else { shade(placed_n[ib], albedo) }
+        let cc = if studio { shade_studio(placed_n[ic], albedo) }
+            else { shade(placed_n[ic], albedo) }
+        if is_eye {
+            frame_ttri(mut f, cam, TTri {
+                a: placed[ia], b: placed[ib], c: placed[ic],
+                ca: ca, cb: cb, cc: cc,
+                ua: model.uvs[ia * 2u64], va: model.uvs[ia * 2u64 + 1u64],
+                ub: model.uvs[ib * 2u64], vb: model.uvs[ib * 2u64 + 1u64],
+                uc: model.uvs[ic * 2u64], vc: model.uvs[ic * 2u64 + 1u64],
+                na: placed_n[ia], nb: placed_n[ib], nc: placed_n[ic],
+                rough: use_rough, spec: spec, light: key,
+            }, eye_px, 512u64, 256u64, 3u64, lut)
+        } else {
+            let tw = if textured { model.tex_w } else { 0u64 }
+            frame_ttri(mut f, cam, TTri {
+                a: placed[ia], b: placed[ib], c: placed[ic],
+                ca: ca, cb: cb, cc: cc,
+                ua: model.uvs[ia * 2u64], va: model.uvs[ia * 2u64 + 1u64],
+                ub: model.uvs[ib * 2u64], vb: model.uvs[ib * 2u64 + 1u64],
+                uc: model.uvs[ic * 2u64], vc: model.uvs[ic * 2u64 + 1u64],
+                na: placed_n[ia], nb: placed_n[ib], nc: placed_n[ic],
+                rough: use_rough, spec: spec, light: key,
+            }, model.tex_pixels, tw, model.tex_h,
+                model.tex_channels, lut)
+        }
+    }
+}
+
+// Plaza + studio character shots go through the renderer seam
+// (seam.blood): same SceneDraw for software and GPU backends.
+pub fn render_gltf_into(mut f: Frame, move model: GltfModel, t: f64)
     -> (f64, f64) {
-    frame_reset(mut f, col(0.045, 0.22, 0.80), col(0.98, 0.62, 0.30))
-    let cam = camera_look(v3(0.0, 1.42, 3.55), v3(0.0, 0.94, 0.0), 38.0, f.h)
-    frame_render(mut f, cam, build_set())
-    let t0 = std.perf.now_ns()
-    let (pos, nrm) = gltf_skin(model, t)
-    let skin_ms = (std.perf.now_ns() - t0).to_f64() / 1000000.0
-    let min_y: f64 = 1000000.0
-    let max_y: f64 = -1000000.0
-    let min_x: f64 = 1000000.0
-    let max_x: f64 = -1000000.0
-    let min_z: f64 = 1000000.0
-    let max_z: f64 = -1000000.0
-    for p in pos {
-        if p.y < min_y { min_y = p.y }
-        if p.y > max_y { max_y = p.y }
-        if p.x < min_x { min_x = p.x }
-        if p.x > max_x { max_x = p.x }
-        if p.z < min_z { min_z = p.z }
-        if p.z > max_z { max_z = p.z }
-    }
-    let height = max_y - min_y
-    let scale = if height > 0.01 { 1.72 / height } else { 1.0 }
-    let centre = v3((min_x + max_x) * 0.5, 0.0, (min_z + max_z) * 0.5)
-    let yaw: f64 = 2.75
-    let placed = Vec.new<V3>()
-    let placed_n = Vec.new<V3>()
-    for i in 0..pos.len() {
-        let rel = vsub(pos[i], centre)
-        let r = rot_y(rel, yaw)
-        placed.push(v3(r.x * scale, (pos[i].y - min_y) * scale, r.z * scale))
-        placed_n.push(rot_y(nrm[i], yaw))
-    }
-    let lut = srgb_lut()
-    let t1 = std.perf.now_ns()
-    let tri_count = model.indices.len() / 3u64
-    for tri in 0..tri_count {
-        let ia = model.indices[tri * 3u64]
-        let ib = model.indices[tri * 3u64 + 1u64]
-        let ic = model.indices[tri * 3u64 + 2u64]
-        let mat_i = if tri < model.tri_material.len() {
-            model.tri_material[tri] } else { 0u64 }
-        let textured = mat_i < model.mat_tex.len()
-            && model.mat_tex[mat_i] == 1u64
-        let albedo = if textured { col(1.0, 1.0, 1.0) }
-            else if mat_i < model.mat_colors.len() {
-                model.mat_colors[mat_i] }
-            else { model.base_color }
-        let tw = if textured { model.tex_w } else { 0u64 }
-        frame_ttri(mut f, cam, TTri {
-            a: placed[ia], b: placed[ib], c: placed[ic],
-            ca: shade(placed_n[ia], albedo),
-            cb: shade(placed_n[ib], albedo),
-            cc: shade(placed_n[ic], albedo),
-            ua: model.uvs[ia * 2u64], va: model.uvs[ia * 2u64 + 1u64],
-            ub: model.uvs[ib * 2u64], vb: model.uvs[ib * 2u64 + 1u64],
-            uc: model.uvs[ic * 2u64], vc: model.uvs[ic * 2u64 + 1u64],
-        }, model.tex_pixels, tw, model.tex_h,
-            model.tex_channels, lut)
-    }
-    let render_ms = (std.perf.now_ns() - t1).to_f64() / 1000000.0
-    (skin_ms, render_ms)
+    render_scene_sw(mut f, plaza_scene(move model, t), t, false)
 }
 
-
-// Studio character shot: bright whiter backdrop, neutral light,
-// ground disc + contact shadow. mode 0 = head-to-toe, 1 = close.
-// Returns (skin_ms, render_ms).
-pub fn render_studio_into(mut f: Frame, model: GltfModel,
-    yaw: f64, mode: u64) -> (f64, f64) {
-    frame_reset(mut f, col(0.50, 0.57, 0.68), col(0.86, 0.88, 0.91))
-    let cam = if mode == 1u64 {
-        camera_look(v3(0.42, 1.52, 1.05), v3(0.0, 1.38, 0.0), 34.0, f.h)
-    } else {
-        camera_look(v3(0.0, 1.00, 2.85), v3(0.0, 0.87, 0.0), 36.0, f.h)
-    }
-    // Ground + soft contact shadow (flat discs, no alpha path yet).
-    let ground = Vec.new<Tri>()
-    let seg: u64 = 40
-    for i in 0..seg {
-        let a0 = i.to_f64() / seg.to_f64() * 6.283185307
-        let a1 = (i + 1u64).to_f64() / seg.to_f64() * 6.283185307
-        ground.push(Tri {
-            a: v3(0.0, 0.0, 0.0),
-            b: v3(a0.cos() * 6.0, 0.0, a0.sin() * 6.0),
-            c: v3(a1.cos() * 6.0, 0.0, a1.sin() * 6.0),
-            ca: col(0.66, 0.69, 0.74), cb: col(0.58, 0.61, 0.67),
-            cc: col(0.58, 0.61, 0.67) })
-        ground.push(Tri {
-            a: v3(0.0, 0.004, 0.0),
-            b: v3(a0.cos() * 0.55, 0.004, a0.sin() * 0.34),
-            c: v3(a1.cos() * 0.55, 0.004, a1.sin() * 0.34),
-            ca: col(0.38, 0.40, 0.45), cb: col(0.62, 0.64, 0.69),
-            cc: col(0.62, 0.64, 0.69) })
-    }
-    frame_render(mut f, cam, ground)
-    let t0 = std.perf.now_ns()
-    let (pos, nrm) = gltf_skin(model, 0.0)
-    let skin_ms = (std.perf.now_ns() - t0).to_f64() / 1000000.0
-    let min_y: f64 = 1000000.0
-    let max_y: f64 = -1000000.0
-    let min_x: f64 = 1000000.0
-    let max_x: f64 = -1000000.0
-    let min_z: f64 = 1000000.0
-    let max_z: f64 = -1000000.0
-    for p in pos {
-        if p.y < min_y { min_y = p.y }
-        if p.y > max_y { max_y = p.y }
-        if p.x < min_x { min_x = p.x }
-        if p.x > max_x { max_x = p.x }
-        if p.z < min_z { min_z = p.z }
-        if p.z > max_z { max_z = p.z }
-    }
-    let height = max_y - min_y
-    let scale = if height > 0.01 { 1.72 / height } else { 1.0 }
-    let centre = v3((min_x + max_x) * 0.5, 0.0, (min_z + max_z) * 0.5)
-    let placed = Vec.new<V3>()
-    let placed_n = Vec.new<V3>()
-    for i in 0..pos.len() {
-        let rel = vsub(pos[i], centre)
-        let r = rot_y(rel, yaw)
-        placed.push(v3(r.x * scale, (pos[i].y - min_y) * scale, r.z * scale))
-        placed_n.push(rot_y(nrm[i], yaw))
-    }
-    let lut = srgb_lut()
-    let t1 = std.perf.now_ns()
-    let tri_count = model.indices.len() / 3u64
-    for tri in 0..tri_count {
-        let ia = model.indices[tri * 3u64]
-        let ib = model.indices[tri * 3u64 + 1u64]
-        let ic = model.indices[tri * 3u64 + 2u64]
-        let mat_i = if tri < model.tri_material.len() {
-            model.tri_material[tri] } else { 0u64 }
-        let textured = mat_i < model.mat_tex.len()
-            && model.mat_tex[mat_i] == 1u64
-        let albedo = if textured { col(1.0, 1.0, 1.0) }
-            else if mat_i < model.mat_colors.len() {
-                model.mat_colors[mat_i] }
-            else { model.base_color }
-        let tw = if textured { model.tex_w } else { 0u64 }
-        frame_ttri(mut f, cam, TTri {
-            a: placed[ia], b: placed[ib], c: placed[ic],
-            ca: shade_studio(placed_n[ia], albedo),
-            cb: shade_studio(placed_n[ib], albedo),
-            cc: shade_studio(placed_n[ic], albedo),
-            ua: model.uvs[ia * 2u64], va: model.uvs[ia * 2u64 + 1u64],
-            ub: model.uvs[ib * 2u64], vb: model.uvs[ib * 2u64 + 1u64],
-            uc: model.uvs[ic * 2u64], vc: model.uvs[ic * 2u64 + 1u64],
-        }, model.tex_pixels, tw, model.tex_h,
-            model.tex_channels, lut)
-    }
-    let render_ms = (std.perf.now_ns() - t1).to_f64() / 1000000.0
-    (skin_ms, render_ms)
+pub fn render_studio_into(mut f: Frame, move model: GltfModel,
+    yaw: f64, mode: u64, t: f64, hair_on: bool) -> (f64, f64) {
+    render_scene_sw(mut f,
+        studio_scene(move model, yaw, mode, t, hair_on), t, true)
 }
 
-fn parse_f64(s: str) -> f64 {
+pub fn parse_f64(s: str) -> f64 {
     let value: f64 = 0.0
     let frac: f64 = 0.0
     let scale: f64 = 1.0
@@ -241,7 +167,7 @@ fn parse_f64(s: str) -> f64 {
     if neg { -total } else { total }
 }
 
-fn parse_u64(s: str) -> u64 {
+pub fn parse_u64(s: str) -> u64 {
     let value: u64 = 0
     for i in 0..s.len() {
         let b = s.byte(i)
@@ -252,12 +178,48 @@ fn parse_u64(s: str) -> u64 {
     value
 }
 
-fn out(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+pub fn out(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_out(s)?
 }
 
+
+// GPU studio shot/bench through the seam. frames=1 is a shot;
+// more is a bench (joint matrices advance at 60 Hz, last frame
+// read back). Adapter name is printed with every number: a CPU
+// adapter (lavapipe) must never read as discrete-GPU performance.
+fn gpu_studio(path: str, move model: GltfModel, yaw: f64, mode: u64,
+    w: u64, h: u64, frames: u64, t: f64, hair_on: bool)
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.Unsafe, bgpu.Gpu, std.Log }
+    fails { std.sys.IoError } {
+    let joint_frames = Vec.new<Vec<Mat4>>()
+    for i in 0..frames {
+        joint_frames.push(gltf_joint_matrices(model,
+            t + i.to_f64() / 60.0))
+    }
+    let scene = studio_scene(move model, yaw, mode, t, hair_on)
+    gpu_scene(path, scene, joint_frames, w, h, frames)?
+}
+
+fn gpu_scene(path: str, scene: SceneDraw,
+    joint_frames: Vec<Vec<Mat4>>, w: u64, h: u64, frames: u64)
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.Unsafe, bgpu.Gpu, std.Log }
+    fails { std.sys.IoError } {
+    let result = try {
+                gpu_render(scene, w, h, joint_frames)?
+            } catch {
+                e => {
+                    out("gpu unavailable: ${e.message}\n")?
+                    return
+                }
+            }
+            std.sys.Fs.write_atomic(path, result.png.view_of())?
+    out("shot-gpu ${path} ${w}x${h} adapter=\"${result.adapter}\" msaa=${result.msaa} joints=${result.joints} tris=${result.tris} frames=${frames} setup ${result.setup_ms} ms frame-mean ${result.frame_ms} ms readback+png ${result.readback_ms} ms, ${result.png.len()} bytes\n")?
+}
+
 pub fn main() fails { std.sys.IoError } {
-    provide { std.sys.Host } {
+    provide { std.Unsafe } {
+     provide { std.sys.Host } {
+       provide { bgpu.Gpu, std.Log.Null } {
         let args = std.os.args()
         let verb = if args.len() > 0u64 { args[0u64] } else { "help" }
         if verb == "shot" {
@@ -276,17 +238,31 @@ pub fn main() fails { std.sys.IoError } {
             let path = if args.len() > 1u64 { args[1u64] } else { "shot-gltf.png" }
             let asset = if args.len() > 2u64 { args[2u64] } else { "assets/CesiumMan.glb" }
             let target = if args.len() > 3u64 { parse_f64(args[3u64]) } else { 0.5 }
+            let backend = if args.len() > 4u64 { args[4u64] } else { "sw" }
             let data = std.sys.Fs.read(asset)?
             let t0 = std.perf.now_ns()
             let model = gltf_parse(data)
             let parse_ms = (std.perf.now_ns() - t0).to_f64() / 1000000.0
+            if backend == "gpu" {
+                let joint_frames = Vec.new<Vec<Mat4>>()
+                joint_frames.push(gltf_joint_matrices(model, target))
+                let scene = plaza_scene(move model, target)
+                out("shot-gltf backend=gpu asset=${asset} t=${target} parse ${parse_ms} ms\n")?
+                gpu_scene(path, scene, joint_frames, 1920u64, 1080u64, 1u64)?
+            } else {
             let frame = frame_new(960u64, 540u64)
-            let (skin_ms, render_ms) = render_gltf_into(mut frame, model, target)
+            let stats = (model.positions.len(), model.indices.len() / 3u64,
+                model.skin_joints.len(), model.tex_w, model.tex_h,
+                model.tex_channels, model.duration)
+            let (skin_ms, render_ms) = render_gltf_into(mut frame, move model, target)
             let png = frame_png(frame)
             std.sys.Fs.write_atomic(path, png.view_of())?
-            out("shot-gltf ${path} 960x540 asset=${asset} t=${target} verts=${model.positions.len()} tris=${model.indices.len() / 3u64} joints=${model.skin_joints.len()} tex=${model.tex_w}x${model.tex_h}x${model.tex_channels} duration=${model.duration} parse ${parse_ms} ms skin ${skin_ms} ms char-render ${render_ms} ms, ${png.len()} bytes\n")?
+            out("shot-gltf ${path} 960x540 asset=${asset} t=${target} verts=${stats.0} tris=${stats.1} joints=${stats.2} tex=${stats.3}x${stats.4}x${stats.5} duration=${stats.6} parse ${parse_ms} ms skin ${skin_ms} ms char-render ${render_ms} ms, ${png.len()} bytes\n")?
+            }
         } else if verb == "shot-studio" {
             // shot-studio [path] [asset] [atlas|-] [yaw] [mode] [w] [h]
+            //   [anim|-] [anim_index] [t] [hair 0/1] [sw|gpu]
+            //   (arg8 may also be sw|gpu directly, GPU-slice form)
             let path = if args.len() > 1u64 { args[1u64] } else { "shot-studio.png" }
             let asset = if args.len() > 2u64 { args[2u64] } else { "assets/CesiumMan.glb" }
             let atlas = if args.len() > 3u64 { args[3u64] } else { "-" }
@@ -294,23 +270,86 @@ pub fn main() fails { std.sys.IoError } {
             let mode = if args.len() > 5u64 { parse_u64(args[5u64]) } else { 0u64 }
             let w = if args.len() > 6u64 { parse_u64(args[6u64]) } else { 1920u64 }
             let h = if args.len() > 7u64 { parse_u64(args[7u64]) } else { 1080u64 }
+            let arg8 = if args.len() > 8u64 { args[8u64] } else { "-" }
+            let backend = if arg8 == "gpu" || arg8 == "sw" { arg8 }
+                else if args.len() > 12u64 { args[12u64] } else { "sw" }
+            let anim_path = if arg8 == "gpu" || arg8 == "sw" { "-" }
+                else { arg8 }
+            let anim_index = if args.len() > 9u64 {
+                parse_u64(args[9u64]) } else { 0u64 }
+            let anim_t = if args.len() > 10u64 {
+                parse_f64(args[10u64]) } else { 0.0 }
+            let hair_on = args.len() > 11u64 && args[11u64] == "1"
             let data = std.sys.Fs.read(asset)?
             let t0 = std.perf.now_ns()
             let model = gltf_parse(data)
+            let anim_ok = false
+            if anim_path != "-" {
+                let anim_data = std.sys.Fs.read(anim_path)?
+                anim_ok = gltf_apply_animation(mut model, anim_data,
+                    anim_index)
+            }
             let tex_ok = false
             if atlas != "-" {
                 let atlas_data = std.sys.Fs.read(atlas)?
                 tex_ok = gltf_set_external_texture(mut model, atlas_data)
             }
             let parse_ms = (std.perf.now_ns() - t0).to_f64() / 1000000.0
+            if backend == "gpu" {
+                out("shot-studio backend=gpu asset=${asset} atlas=${atlas} tex_ok=${tex_ok} anim=${anim_path} anim_ok=${anim_ok} t=${anim_t} hair=${hair_on} yaw=${yaw} mode=${mode} verts=${model.positions.len()} joints=${model.skin_joints.len()} tex=${model.tex_w}x${model.tex_h}x${model.tex_channels} parse ${parse_ms} ms\n")?
+                gpu_studio(path, move model, yaw, mode, w, h, 1u64,
+                    anim_t, hair_on)?
+            } else {
             let frame = frame_new(w, h)
+            let stats = (model.positions.len(), model.indices.len() / 3u64,
+                model.prim_count, model.morph_count,
+                model.skin_joints.len(), model.tex_w, model.tex_h,
+                model.tex_channels)
             let (skin_ms, render_ms) = render_studio_into(mut frame,
-                model, yaw, mode)
+                move model, yaw, mode, anim_t, hair_on)
             let t2 = std.perf.now_ns()
             let png = frame_png(frame)
             let png_ms = (std.perf.now_ns() - t2).to_f64() / 1000000.0
             std.sys.Fs.write_atomic(path, png.view_of())?
-            out("shot-studio ${path} ${w}x${h} asset=${asset} atlas=${atlas} tex_ok=${tex_ok} yaw=${yaw} mode=${mode} verts=${model.positions.len()} tris=${model.indices.len() / 3u64} prims=${model.prim_count} morphs=${model.morph_count} joints=${model.skin_joints.len()} tex=${model.tex_w}x${model.tex_h}x${model.tex_channels} parse ${parse_ms} ms skin ${skin_ms} ms char-render ${render_ms} ms png ${png_ms} ms, ${png.len()} bytes\n")?
+            out("shot-studio ${path} ${w}x${h} asset=${asset} atlas=${atlas} tex_ok=${tex_ok} anim=${anim_path} anim_ok=${anim_ok} t=${anim_t} hair=${hair_on} yaw=${yaw} mode=${mode} verts=${stats.0} tris=${stats.1} prims=${stats.2} morphs=${stats.3} joints=${stats.4} tex=${stats.5}x${stats.6}x${stats.7} parse ${parse_ms} ms skin ${skin_ms} ms char-render ${render_ms} ms png ${png_ms} ms, ${png.len()} bytes\n")?
+            }
+        } else if verb == "shot-gpu" || verb == "bench-gpu" {
+            // shot-gpu [path] [asset] [atlas|-] [yaw] [mode] [w] [h]
+            //          [anim|-] [anim_index] [t] [hair 0/1]
+            // bench-gpu [frames] [asset] [atlas|-]
+            let benching = verb == "bench-gpu"
+            let frames = if benching && args.len() > 1u64 {
+                parse_u64(args[1u64]) } else if benching { 60u64 } else { 1u64 }
+            let path = if benching { "bench-gpu.png" }
+                else if args.len() > 1u64 { args[1u64] } else { "shot-gpu.png" }
+            let asset = if args.len() > 2u64 { args[2u64] } else { "assets/CesiumMan.glb" }
+            let atlas = if args.len() > 3u64 { args[3u64] } else { "-" }
+            let yaw = if !benching && args.len() > 4u64 { parse_f64(args[4u64]) } else { 0.35 }
+            let mode = if !benching && args.len() > 5u64 { parse_u64(args[5u64]) } else { 0u64 }
+            let w = if !benching && args.len() > 6u64 { parse_u64(args[6u64]) } else { 1920u64 }
+            let h = if !benching && args.len() > 7u64 { parse_u64(args[7u64]) } else { 1080u64 }
+            let anim_path = if !benching && args.len() > 8u64 {
+                args[8u64] } else { "-" }
+            let anim_index = if !benching && args.len() > 9u64 {
+                parse_u64(args[9u64]) } else { 0u64 }
+            let anim_t = if !benching && args.len() > 10u64 {
+                parse_f64(args[10u64]) } else { 0.0 }
+            let hair_on = !benching && args.len() > 11u64
+                && args[11u64] == "1"
+            let data = std.sys.Fs.read(asset)?
+            let model = gltf_parse(data)
+            if anim_path != "-" {
+                let anim_data = std.sys.Fs.read(anim_path)?
+                let _anim_ok = gltf_apply_animation(mut model,
+                    anim_data, anim_index)
+            }
+            if atlas != "-" {
+                let atlas_data = std.sys.Fs.read(atlas)?
+                let _tex_ok = gltf_set_external_texture(mut model, atlas_data)
+            }
+            gpu_studio(path, move model, yaw, mode, w, h,
+                if frames == 0u64 { 1u64 } else { frames },
+                anim_t, hair_on)?
         } else if verb == "bench-gltf" {
             let frames = if args.len() > 1u64 { parse_u64(args[1u64]) } else { 60u64 }
             let asset = if args.len() > 2u64 { args[2u64] } else { "assets/CesiumMan.glb" }
@@ -318,18 +357,168 @@ pub fn main() fails { std.sys.IoError } {
             let data = std.sys.Fs.read(asset)?
             let model = gltf_parse(data)
             let frame = frame_new(960u64, 540u64)
-            render_gltf_into(mut frame, model, 0.5)
+            let scene = plaza_scene(move model, 0.5)
+            render_scene_sw(mut frame, scene, 0.5, false)
             let skin_total: f64 = 0.0
             let render_total: f64 = 0.0
             let checksum = frame.rgb[0u64]
             for i in 0..n {
-                let (skin_ms, render_ms) = render_gltf_into(mut frame, model,
-                    0.5 + i.to_f64() / 60.0)
+                let (skin_ms, render_ms) = render_scene_sw(mut frame, scene,
+                    i.to_f64() / 60.0, false)
                 skin_total = skin_total + skin_ms
                 render_total = render_total + render_ms
                 checksum = checksum + frame.rgb[12345u64]
             }
             out("bench-gltf ${n} frames 960x540 software: skin mean ${skin_total / n.to_f64()} ms, char-render mean ${render_total / n.to_f64()} ms (checksum ${checksum})\n")?
+        } else if verb == "bake" {
+            // bake [in.glb] [atlas|-] [out.atrium-asset]
+            let asset = if args.len() > 1u64 { args[1u64] } else { "assets/CesiumMan.glb" }
+            let atlas = if args.len() > 2u64 { args[2u64] } else { "-" }
+            let out_path = if args.len() > 3u64 { args[3u64] } else { "asset.atrium-asset" }
+            let data = std.sys.Fs.read(asset)?
+            let src_bytes = data.len()
+            let t0 = std.perf.now_ns()
+            let model = gltf_parse(data)
+            let tex_ok = false
+            if atlas != "-" {
+                let atlas_data = std.sys.Fs.read(atlas)?
+                src_bytes = src_bytes + atlas_data.len()
+                tex_ok = gltf_set_external_texture(mut model, atlas_data)
+            }
+            let parse_ms = (std.perf.now_ns() - t0).to_f64() / 1000000.0
+            let t1 = std.perf.now_ns()
+            let bytes = asset_bake(model)
+            let bake_ms = (std.perf.now_ns() - t1).to_f64() / 1000000.0
+            std.sys.Fs.write_atomic(out_path, bytes.view_of())?
+            out("bake ${out_path} from ${asset} atlas=${atlas} tex_ok=${tex_ok} verts=${model.positions.len()} tris=${model.indices.len() / 3u64} joints=${model.skin_joints.len()} morphs=${model.morph_count} morph-entries=${model.morph_verts.len()} tex=${model.tex_w}x${model.tex_h} src ${src_bytes} bytes -> baked ${bytes.len()} bytes parse ${parse_ms} ms bake-write ${bake_ms} ms\n")?
+        } else if verb == "shot-baked" {
+            // shot-baked [path] [asset] [atlas|-] [yaw] [mode] [w] [h]
+            // Same framing as shot-studio; asset may be .glb or
+            // .atrium-asset (parity pair).
+            let path = if args.len() > 1u64 { args[1u64] } else { "shot-baked.png" }
+            let asset = if args.len() > 2u64 { args[2u64] } else { "assets/CesiumMan.glb" }
+            let atlas = if args.len() > 3u64 { args[3u64] } else { "-" }
+            let yaw = if args.len() > 4u64 { parse_f64(args[4u64]) } else { 0.35 }
+            let mode = if args.len() > 5u64 { parse_u64(args[5u64]) } else { 0u64 }
+            let w = if args.len() > 6u64 { parse_u64(args[6u64]) } else { 1920u64 }
+            let h = if args.len() > 7u64 { parse_u64(args[7u64]) } else { 1080u64 }
+            let (model, load_ms) = load_any(asset, atlas)?
+            let frame = frame_new(w, h)
+            let stats = (model.positions.len(),
+                model.indices.len() / 3u64, model.morph_count,
+                model.morph_verts.len(), model.skin_joints.len(),
+                model.tex_w, model.tex_h, model.tex_channels)
+            let (skin_ms, render_ms) = render_studio_into(mut frame,
+                move model, yaw, mode, 0.0, false)
+            let png = frame_png(frame)
+            std.sys.Fs.write_atomic(path, png.view_of())?
+            out("shot-baked ${path} ${w}x${h} asset=${asset} verts=${stats.0} tris=${stats.1} morphs=${stats.2} morph-entries=${stats.3} joints=${stats.4} tex=${stats.5}x${stats.6}x${stats.7} load ${load_ms} ms skin ${skin_ms} ms char-render ${render_ms} ms, ${png.len()} bytes\n")?
+        } else if verb == "bench-load" {
+            // bench-load [in.glb] [atlas|-] [baked.atrium-asset] [iters]
+            let asset = if args.len() > 1u64 { args[1u64] } else { "assets/CesiumMan.glb" }
+            let atlas = if args.len() > 2u64 { args[2u64] } else { "-" }
+            let baked = if args.len() > 3u64 { args[3u64] } else { "asset.atrium-asset" }
+            let iters = if args.len() > 4u64 { parse_u64(args[4u64]) } else { 10u64 }
+            let n = if iters == 0u64 { 10u64 } else { iters }
+            let data = std.sys.Fs.read(asset)?
+            let atlas_data = if atlas != "-" {
+                std.sys.Fs.read(atlas)? } else { Vec.new<u8>() }
+            let baked_data = std.sys.Fs.read(baked)?
+            let parse_total: f64 = 0.0
+            let verts: u64 = 0
+            for _i in 0..n {
+                let t0 = std.perf.now_ns()
+                let model = gltf_parse(data.clone())
+                if atlas != "-" {
+                    let _ok = gltf_set_external_texture(mut model,
+                        atlas_data.clone())
+                }
+                parse_total = parse_total
+                    + (std.perf.now_ns() - t0).to_f64() / 1000000.0
+                verts = model.positions.len()
+            }
+            let load_total: f64 = 0.0
+            for _i in 0..n {
+                let t0 = std.perf.now_ns()
+                let loaded = asset_load_file(baked)?
+                load_total = load_total
+                    + (std.perf.now_ns() - t0).to_f64() / 1000000.0
+                match loaded {
+                    Option.Some(m) => { verts = m.positions.len() },
+                    Option.None => { verts = 0u64 },
+                }
+            }
+            out("bench-load ${n} iters verts=${verts} glb+atlas ${data.len() + atlas_data.len()} bytes parse mean ${parse_total / n.to_f64()} ms | baked ${baked_data.len()} bytes mmap-load mean ${load_total / n.to_f64()} ms\n")?
+        } else if verb == "bench-skin" {
+            // bench-skin [asset] [atlas|-] [iters]
+            let asset = if args.len() > 1u64 { args[1u64] } else { "assets/CesiumMan.glb" }
+            let atlas = if args.len() > 2u64 { args[2u64] } else { "-" }
+            let iters = if args.len() > 3u64 { parse_u64(args[3u64]) } else { 50u64 }
+            let n = if iters == 0u64 { 50u64 } else { iters }
+            let (model, load_ms) = load_any(asset, atlas)?
+            let t_prep = std.perf.now_ns()
+            let prep = skin_prep(model)
+            let prep_ms = (std.perf.now_ns() - t_prep).to_f64() / 1000000.0
+            let (ref_pos, ref_nrm) = gltf_skin(model, 0.5)
+            let out_pos = Vec.filled<V3>(prep.count, v3(0.0, 0.0, 0.0))
+            let out_nrm = Vec.filled<V3>(prep.count, v3(0.0, 0.0, 0.0))
+            skin_fast(model, prep, 0.5, mut out_pos, mut out_nrm)
+            let max_dp: f64 = 0.0
+            let max_dn: f64 = 0.0
+            for i in 0..prep.count {
+                let dp = vlen(vsub(out_pos[i], ref_pos[i]))
+                let dn = vlen(vsub(out_nrm[i], ref_nrm[i]))
+                if dp > max_dp { max_dp = dp }
+                if dn > max_dn { max_dn = dn }
+            }
+            let ref_total: f64 = 0.0
+            let checksum: f64 = 0.0
+            for i in 0..n {
+                let t0 = std.perf.now_ns()
+                let (p, _nn) = gltf_skin(model, 0.5 + i.to_f64() * 0.01)
+                ref_total = ref_total
+                    + (std.perf.now_ns() - t0).to_f64() / 1000000.0
+                checksum = checksum + p[0u64].x
+            }
+            let fast_total: f64 = 0.0
+            for i in 0..n {
+                let t0 = std.perf.now_ns()
+                skin_fast(model, prep, 0.5 + i.to_f64() * 0.01,
+                    mut out_pos, mut out_nrm)
+                fast_total = fast_total
+                    + (std.perf.now_ns() - t0).to_f64() / 1000000.0
+                checksum = checksum + out_pos[0u64].x
+            }
+            out("bench-skin ${asset} verts=${prep.count} joints=${model.skin_joints.len()} load ${load_ms} ms prep ${prep_ms} ms | reference f64 skin mean ${ref_total / n.to_f64()} ms | fast f32 SoA skin mean ${fast_total / n.to_f64()} ms | max pos diff ${max_dp} max nrm diff ${max_dn} (checksum ${checksum})\n")?
+        } else if verb == "bench-crowd" {
+            // bench-crowd [asset] [atlas|-] [count] [frames] [w] [h] [shot|-]
+            let asset = if args.len() > 1u64 { args[1u64] } else { "assets/CesiumMan.glb" }
+            let atlas = if args.len() > 2u64 { args[2u64] } else { "-" }
+            let count = if args.len() > 3u64 { parse_u64(args[3u64]) } else { 10u64 }
+            let frames = if args.len() > 4u64 { parse_u64(args[4u64]) } else { 5u64 }
+            let w = if args.len() > 5u64 { parse_u64(args[5u64]) } else { 1920u64 }
+            let h = if args.len() > 6u64 { parse_u64(args[6u64]) } else { 1080u64 }
+            let shot = if args.len() > 7u64 { args[7u64] } else { "-" }
+            let n = if frames == 0u64 { 5u64 } else { frames }
+            let (model, load_ms) = load_any(asset, atlas)?
+            let prep = skin_prep(model)
+            let frame = frame_new(w, h)
+            render_crowd(mut frame, model, prep, count, 0.5)
+            let skin_total: f64 = 0.0
+            let raster_total: f64 = 0.0
+            let checksum: f64 = 0.0
+            for i in 0..n {
+                let (skin_ms, raster_ms) = render_crowd(mut frame,
+                    model, prep, count, 0.5 + i.to_f64() / 60.0)
+                skin_total = skin_total + skin_ms
+                raster_total = raster_total + raster_ms
+                checksum = checksum + frame.rgb[12345u64]
+            }
+            if shot != "-" {
+                let png = frame_png(frame)
+                std.sys.Fs.write_atomic(shot, png.view_of())?
+            }
+            out("bench-crowd ${asset} x${count} ${n} frames ${w}x${h} software verts/inst=${prep.count} tris/inst=${model.indices.len() / 3u64} load ${load_ms} ms | skin mean ${skin_total / n.to_f64()} ms raster mean ${raster_total / n.to_f64()} ms frame mean ${(skin_total + raster_total) / n.to_f64()} ms (checksum ${checksum})\n")?
         } else if verb == "shot-terrain" {
             // shot-terrain [path] [doc] [tile_n]
             let path = if args.len() > 1u64 { args[1u64] } else { "shot-terrain.png" }
@@ -380,8 +569,10 @@ pub fn main() fails { std.sys.IoError } {
             let worst_ms = worst_ns.to_f64() / 1000000.0
             out("bench ${n} frames 960x540 software: mean ${mean_ms} ms, worst ${worst_ms} ms (checksum ${checksum})\n")?
         } else {
-            out("atrium — headless engine verbs:\n  shot [path] [time]  render one frame to PNG (default shot.png, t=0.35)\n  shot-gltf [path] [asset] [time]\n  shot-studio [path] [asset] [atlas|-] [yaw] [mode] [w] [h]\n  bench [frames]      render N frames, print mean frame ms\n  bench-gltf [frames] [asset]\n")?
+            out("atrium — headless engine verbs:\n  shot [path] [time]  render one frame to PNG (default shot.png, t=0.35)\n  shot-gltf [path] [asset] [time] [sw|gpu]\n  shot-studio [path] [asset] [atlas|-] [yaw] [mode] [w] [h] [anim|-] [anim_index] [t] [hair] [sw|gpu]\n  shot-gpu [path] [asset] [atlas|-] [yaw] [mode] [w] [h] [anim|-] [anim_index] [t] [hair]\n  bench-gpu [frames] [asset] [atlas|-]  1920x1080 GPU frames\n  bake [in.glb] [atlas|-] [out.atrium-asset]\n  shot-baked [path] [asset] [atlas|-] [yaw] [mode] [w] [h]\n  bench-load [in.glb] [atlas|-] [baked] [iters]\n  bench-skin [asset] [atlas|-] [iters]\n  bench-crowd [asset] [atlas|-] [count] [frames] [w] [h] [shot|-]\n  shot-terrain [path] [doc] [tile_n]\n  bench [frames]      render N frames, print mean frame ms\n  bench-gltf [frames] [asset]\n")?
         }
+       }
+      }
     }
 }
 

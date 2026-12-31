@@ -23,9 +23,9 @@ pub fn shade_studio(normal: V3, albedo: Col) -> Col {
     let f = clampf(vdot(normal, fill_dir), 0.0, 1.0)
     let r = clampf(vdot(normal, rim_dir), 0.0, 1.0)
     // Wrapped diffuse softens the terminator (cheap skin feel).
-    let wrap = clampf((vdot(normal, key_dir) + 0.45) / 1.45, 0.0, 1.0)
-    let light = cadd(col(0.26, 0.28, 0.32),
-        cadd(cscale(col(0.95, 0.97, 1.00), wrap * 0.55 + k * 0.30),
+    let wrap = clampf((vdot(normal, key_dir) + 0.35) / 1.35, 0.0, 1.0)
+    let light = cadd(col(0.22, 0.24, 0.28),
+        cadd(cscale(col(0.98, 1.00, 1.02), wrap * 0.50 + k * 0.42),
         cadd(cscale(col(0.20, 0.23, 0.29), f),
              cscale(col(0.22, 0.24, 0.30), r))))
     cmul(albedo, light)

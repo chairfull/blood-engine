@@ -1,0 +1,294 @@
+// Renderer seam: one scene description, two backends.
+//
+// A SceneDraw is everything a frame needs and nothing about how it
+// is drawn: sky, camera, baked-colour set triangles, an optional
+// shadow-catching ground disc, and an optional skinned character
+// (bind-pose model + joint matrices + placement). The software
+// rasteriser (render.blood, always works) and the GPU path
+// (gpu.blood, bgpu/Vulkan) both consume exactly this. bgpu types
+// never leak past gpu.blood; engine code never sees a device.
+//
+// Character placement is computed once from CPU-skinned bounds
+// (grounded, centred, 1.72 m) so both backends frame identically.
+// Per frame only joint matrices change; skinning itself is CPU in
+// the software path and in the vertex shader in the GPU path.
+namespace atrium
+
+pub struct CharacterDraw {
+    model: GltfModel
+    joint_mats: Vec<Mat4>
+    place: Mat4
+    // Prepared f32 SoA skinning (software backend; GPU skins in
+    // the vertex shader from joint_mats).
+    prep: SkinPrep
+}
+
+pub struct SceneDraw {
+    sky_top: Col
+    sky_horizon: Col
+    eye: V3
+    target: V3
+    fov_deg: f64
+    // Baked-colour triangles (plaza set, studio discs). Software
+    // draws them as-is; GPU draws them unlit through the same
+    // tonemap, except the studio ground disc (see has_ground).
+    set: Vec<Tri>
+    // Studio only: GPU replaces the baked discs with a lit disc of
+    // this albedo that receives the real shadow map. Software
+    // keeps the baked contact shadow in `set`.
+    has_ground: bool
+    ground_albedo: Col
+    character: Option<CharacterDraw>
+    // Baked-colour hair cards in placed space (looks.blood),
+    // empty unless requested. Both backends draw them unlit
+    // after the character; they do not cast shadows yet.
+    hair: Vec<Tri>
+}
+
+// Placement matrix: yaw about the model's centre, uniform scale to
+// 1.72 m, feet on y=0. Same maths the software path always used.
+pub fn character_place(model: GltfModel, t: f64, yaw: f64) -> Mat4 {
+    let (pos, _nrm) = gltf_skin(model, t)
+    let min_y: f64 = 1000000.0
+    let max_y: f64 = -1000000.0
+    let min_x: f64 = 1000000.0
+    let max_x: f64 = -1000000.0
+    let min_z: f64 = 1000000.0
+    let max_z: f64 = -1000000.0
+    for p in pos {
+        if p.y < min_y { min_y = p.y }
+        if p.y > max_y { max_y = p.y }
+        if p.x < min_x { min_x = p.x }
+        if p.x > max_x { max_x = p.x }
+        if p.z < min_z { min_z = p.z }
+        if p.z > max_z { max_z = p.z }
+    }
+    let height = max_y - min_y
+    let scale = if height > 0.01 { 1.72 / height } else { 1.0 }
+    let cx = (min_x + max_x) * 0.5
+    let cz = (min_z + max_z) * 0.5
+    // p' = scale * rot_y(p - centre) with y re-based at min_y.
+    // rot_y columns: col0=(c,0,-s), col2=(s,0,c).
+    let c = yaw.cos()
+    let s = yaw.sin()
+    let m = Vec.filled<f64>(16u64, 0.0)
+    m[0u64] = c * scale
+    m[2u64] = -s * scale
+    m[5u64] = scale
+    m[8u64] = s * scale
+    m[10u64] = c * scale
+    m[12u64] = -scale * (c * cx + s * cz)
+    m[13u64] = -min_y * scale
+    m[14u64] = -scale * (-s * cx + c * cz)
+    m[15u64] = 1.0
+    Mat4 { m: m }
+}
+
+pub fn character_draw(move model: GltfModel, t: f64, yaw: f64) -> CharacterDraw {
+    let joint_mats = gltf_joint_matrices(model, t)
+    let place = character_place(model, t, yaw)
+    let prep = skin_prep(model)
+    CharacterDraw {
+        model: move model,
+        joint_mats: joint_mats,
+        place: place,
+        prep: prep,
+    }
+}
+
+// Hair cards for a placed character at time t (empty when off).
+fn character_hair(ch: CharacterDraw, t: f64, yaw: f64, eye: V3,
+    hair_on: bool) -> Vec<Tri> {
+    if !hair_on { return Vec.new<Tri>() }
+    let pos = Vec.filled<V3>(ch.prep.count, v3(0.0, 0.0, 0.0))
+    let nrm = Vec.filled<V3>(ch.prep.count, v3(0.0, 0.0, 0.0))
+    skin_fast(ch.model, ch.prep, t, mut pos, mut nrm)
+    let placed = Vec.new<V3>()
+    for i in 0..pos.len() {
+        placed.push(mat_point(ch.place.clone(), pos[i]))
+    }
+    build_hair(placed, yaw, eye)
+}
+
+// Studio character shot scene: bright whiter backdrop, ground disc
+// + contact shadow, neutral light. mode 0 = head-to-toe, 1 = close.
+pub fn studio_scene(move model: GltfModel, yaw: f64, mode: u64, t: f64,
+    hair_on: bool) -> SceneDraw {
+    let set = Vec.new<Tri>()
+    let seg: u64 = 40
+    for i in 0..seg {
+        let a0 = i.to_f64() / seg.to_f64() * 6.283185307
+        let a1 = (i + 1u64).to_f64() / seg.to_f64() * 6.283185307
+        set.push(Tri {
+            a: v3(0.0, 0.0, 0.0),
+            b: v3(a0.cos() * 6.0, 0.0, a0.sin() * 6.0),
+            c: v3(a1.cos() * 6.0, 0.0, a1.sin() * 6.0),
+            ca: col(0.66, 0.69, 0.74), cb: col(0.58, 0.61, 0.67),
+            cc: col(0.58, 0.61, 0.67) })
+        set.push(Tri {
+            a: v3(0.0, 0.004, 0.0),
+            b: v3(a0.cos() * 0.55, 0.004, a0.sin() * 0.34),
+            c: v3(a1.cos() * 0.55, 0.004, a1.sin() * 0.34),
+            ca: col(0.38, 0.40, 0.45), cb: col(0.62, 0.64, 0.69),
+            cc: col(0.62, 0.64, 0.69) })
+    }
+    let eye = if mode == 1u64 { v3(0.42, 1.52, 1.05) } else { v3(0.0, 1.00, 2.85) }
+    let target = if mode == 1u64 { v3(0.0, 1.38, 0.0) } else { v3(0.0, 0.87, 0.0) }
+    let fov = if mode == 1u64 { 34.0 } else { 36.0 }
+    let ch = character_draw(move model, t, yaw)
+    let hair = character_hair(ch, t, yaw, eye, hair_on)
+    SceneDraw {
+        sky_top: col(0.50, 0.57, 0.68),
+        sky_horizon: col(0.86, 0.88, 0.91),
+        eye: eye,
+        target: target,
+        fov_deg: fov,
+        set: set,
+        has_ground: true,
+        ground_albedo: col(0.62, 0.65, 0.70),
+        character: .Some(ch),
+        hair: hair,
+    }
+}
+
+// Plaza scene: glTF character in the procedural set (shot-gltf).
+pub fn plaza_scene(move model: GltfModel, t: f64) -> SceneDraw {
+    SceneDraw {
+        sky_top: col(0.045, 0.22, 0.80),
+        sky_horizon: col(0.98, 0.62, 0.30),
+        eye: v3(0.0, 1.42, 3.55),
+        target: v3(0.0, 0.94, 0.0),
+        fov_deg: 38.0,
+        set: build_set(),
+        has_ground: false,
+        ground_albedo: col(0.62, 0.65, 0.70),
+        character: .Some(character_draw(move model, t, 2.75)),
+        hair: Vec.new<Tri>(),
+    }
+}
+
+// ---- Matrices for the GPU path (column-major, depth 0..1) ----
+
+pub fn mat_perspective(fov_deg: f64, aspect: f64, near: f64, far: f64) -> Mat4 {
+    let half = fov_deg * 3.14159265358979 / 360.0
+    let h = half.cos() / half.sin()
+    let range = 1.0 / (far - near)
+    let m = Vec.filled<f64>(16u64, 0.0)
+    m[0u64] = h / aspect
+    m[5u64] = h
+    m[10u64] = -far * range
+    m[11u64] = -1.0
+    m[14u64] = -near * far * range
+    Mat4 { m: m }
+}
+
+pub fn mat_look_at(eye: V3, target: V3, up_hint: V3) -> Mat4 {
+    let fwd = vnorm(vsub(target, eye))
+    let right = vnorm(vcross(fwd, up_hint))
+    let up = vcross(right, fwd)
+    let m = Vec.filled<f64>(16u64, 0.0)
+    m[0u64] = right.x
+    m[1u64] = up.x
+    m[2u64] = -fwd.x
+    m[4u64] = right.y
+    m[5u64] = up.y
+    m[6u64] = -fwd.y
+    m[8u64] = right.z
+    m[9u64] = up.z
+    m[10u64] = -fwd.z
+    m[12u64] = -vdot(eye, right)
+    m[13u64] = -vdot(eye, up)
+    m[14u64] = vdot(eye, fwd)
+    m[15u64] = 1.0
+    Mat4 { m: m }
+}
+
+pub fn mat_ortho(left: f64, right: f64, bottom: f64, top: f64,
+    near: f64, far: f64) -> Mat4 {
+    let w = 1.0 / (right - left)
+    let h = 1.0 / (top - bottom)
+    let d = 1.0 / (far - near)
+    let m = Vec.filled<f64>(16u64, 0.0)
+    m[0u64] = w + w
+    m[5u64] = h + h
+    m[10u64] = -d
+    m[12u64] = -(left + right) * w
+    m[13u64] = -(top + bottom) * h
+    m[14u64] = -near * d
+    m[15u64] = 1.0
+    Mat4 { m: m }
+}
+
+pub fn scene_view_proj(scene: SceneDraw, w: u64, h: u64) -> Mat4 {
+    let aspect = w.to_f64() / h.to_f64()
+    mat_mul(mat_perspective(scene.fov_deg, aspect, 0.05, 60.0),
+        mat_look_at(scene.eye, scene.target, v3(0.0, 1.0, 0.0)))
+}
+
+// Directional shadow frustum: ortho box around the character,
+// key light direction shared with shade_studio (scene.blood).
+pub fn key_dir() -> V3 { vnorm(v3(0.45, 0.75, 0.65)) }
+
+pub fn shadow_view_proj() -> Mat4 {
+    let dir = key_dir()
+    let centre = v3(0.0, 0.85, 0.0)
+    let eye = vadd(centre, vscale(dir, 4.0))
+    mat_mul(mat_ortho(-1.6, 1.6, -1.6, 1.6, 0.5, 8.0),
+        mat_look_at(eye, centre, v3(0.0, 1.0, 0.0)))
+}
+
+// ---- Software backend over the seam ----
+
+// Returns (skin_ms, char_render_ms) like the old direct paths.
+// Skinning is the f32 SoA fast path; character triangles go
+// through render_model_tris (eyes/GGX materials, looks.blood).
+pub fn render_scene_sw(mut f: Frame, scene: SceneDraw, t: f64, studio: bool)
+    -> (f64, f64) {
+    frame_reset(mut f, scene.sky_top, scene.sky_horizon)
+    let cam = camera_look(scene.eye, scene.target, scene.fov_deg, f.h)
+    frame_render(mut f, cam, scene.set)
+    let .Some(ch) = scene.character else { return (0.0, 0.0) }
+    let model = ch.model
+    let pos = Vec.filled<V3>(ch.prep.count, v3(0.0, 0.0, 0.0))
+    let nrm = Vec.filled<V3>(ch.prep.count, v3(0.0, 0.0, 0.0))
+    let t0 = std.perf.now_ns()
+    skin_fast(model, ch.prep, t, mut pos, mut nrm)
+    let skin_ms = (std.perf.now_ns() - t0).to_f64() / 1000000.0
+    let placed = Vec.new<V3>()
+    let placed_n = Vec.new<V3>()
+    for i in 0..pos.len() {
+        placed.push(mat_point(ch.place.clone(), pos[i]))
+        placed_n.push(vnorm(mat_dir(ch.place.clone(), nrm[i])))
+    }
+    let t1 = std.perf.now_ns()
+    render_model_tris(mut f, cam, model, placed, placed_n, studio,
+        srgb_lut(), eye_texture())
+    if scene.hair.len() > 0u64 {
+        frame_render(mut f, cam, scene.hair)
+    }
+    let render_ms = (std.perf.now_ns() - t1).to_f64() / 1000000.0
+    (skin_ms, render_ms)
+}
+
+test "seam matrices project the target to centre" {
+    let vp = mat_mul(mat_perspective(36.0, 16.0 / 9.0, 0.05, 60.0),
+        mat_look_at(v3(0.0, 1.0, 2.85), v3(0.0, 0.87, 0.0), v3(0.0, 1.0, 0.0)))
+    // Homogeneous divide by hand: w = -view_z = row 3 of vp.
+    let p = v3(0.0, 0.87, 0.0)
+    let clip = mat_point(vp.clone(), p)
+    let w = vp.m[3u64] * p.x + vp.m[7u64] * p.y + vp.m[11u64] * p.z + vp.m[15u64]
+    assert w > 0.0
+    assert (clip.x / w) < 0.001 && (clip.x / w) > -0.001
+    assert (clip.y / w) < 0.001 && (clip.y / w) > -0.001
+    assert clip.z / w > 0.0 && clip.z / w < 1.0
+}
+
+test "shadow frustum contains the character volume" {
+    let vp = shadow_view_proj()
+    for p in [v3(0.0, 0.0, 0.0), v3(0.0, 1.72, 0.0), v3(0.5, 0.9, 0.3)] {
+        let clip = mat_point(vp.clone(), p)
+        assert clip.x > -1.0 && clip.x < 1.0
+        assert clip.y > -1.0 && clip.y < 1.0
+        assert clip.z > 0.0 && clip.z < 1.0
+    }
+}

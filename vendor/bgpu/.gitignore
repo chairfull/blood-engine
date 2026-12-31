@@ -1,0 +1,7 @@
+.blood/
+target/
+tools/naga-oracle/target/
+*.exe
+__pycache__/
+pkg/bgpu-vk-layout/
+pkg/bgpu-d3d12-layout/

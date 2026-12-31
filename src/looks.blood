@@ -1,0 +1,324 @@
+// Character looks: procedural eyes and card hair for the studio
+// shot. Generic humanoid conventions only (material names, head
+// proportions derived from the skinned verts) — no asset-specific
+// data. The GPU path will take the same shapes: an eye texture, a
+// hair-card triangle list, GGX specular in the rasteriser.
+namespace atrium
+
+pub fn str_contains_ci(s: str, needle: str) -> bool {
+    if needle.len() == 0u64 || s.len() < needle.len() { return false }
+    for start in 0..(s.len() - needle.len() + 1u64) {
+        let ok = true
+        for i in 0..needle.len() {
+            let a = s.byte(start + i)
+            let b = needle.byte(i)
+            let la = if a >= 65u8 && a <= 90u8 { a + 32u8 } else { a }
+            let lb = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+            if la != lb { ok = false }
+        }
+        if ok { return true }
+    }
+    false
+}
+
+fn hash01(i: u64) -> f64 {
+    let x = (i.to_f64() * 12.9898).sin() * 43758.5453
+    x - x.floor()
+}
+
+fn smoothstep(a: f64, b: f64, x: f64) -> f64 {
+    let t = clampf((x - a) / (b - a), 0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+// Procedural eye texture, 512x256 sRGB. Convention: two eye discs
+// centred at UV (0.25, 0.25) and (0.75, 0.25), iris radius 0.105 in
+// UV units (isotropic: du and dv cover the same world size on the
+// eyeball), v increasing upward. Sclera with pink corners and faint
+// veins, radial-fibre iris with limbal ring, soft pupil, upper-lid
+// shadow baked in; the catchlight itself is GGX specular.
+pub fn eye_texture() -> Vec<u8> {
+    let w: u64 = 512
+    let h: u64 = 256
+    let px = Vec.filled<u8>(w * h * 3u64, 0u8)
+    for y in 0..h {
+        let v = y.to_f64() / h.to_f64()
+        for x in 0..w {
+            let u = x.to_f64() / w.to_f64()
+            let cu = if u < 0.5 { 0.25 } else { 0.75 }
+            let dx = u - cu
+            let dy = v - 0.25
+            let d = (dx * dx + dy * dy).sqrt()
+            // Sclera: warm white, pinker and darker toward corners.
+            let corner = smoothstep(0.14, 0.34, d)
+            let r = lerpf(0.93, 0.82, corner)
+            let g = lerpf(0.90, 0.66, corner)
+            let b = lerpf(0.86, 0.60, corner)
+            let vein = (dx * 260.0 + (dy * 190.0).sin() * 4.0).sin()
+            if vein > 0.965 && d > 0.13 {
+                r = r * 0.92; g = g * 0.78; b = b * 0.78
+            }
+            if d < 0.100 {
+                // Iris: amber centre to dark brown rim, radial fibres.
+                let t = clampf(d / 0.097, 0.0, 1.0)
+                let ang = dy.atan2(dx)
+                let fibre = 0.82 + 0.30 * (0.5 + 0.5
+                    * (ang * 46.0 + (d * 90.0).sin() * 1.5).sin())
+                    * (0.5 + 0.5 * (ang * 13.0 + 2.0).sin())
+                r = lerpf(0.46, 0.16, t) * fibre
+                g = lerpf(0.27, 0.09, t) * fibre
+                b = lerpf(0.14, 0.06, t) * fibre
+                // Collarette ring.
+                let col_ring = 1.0 - clampf(
+                    (d - 0.058).abs() / 0.010, 0.0, 1.0)
+                r = r + col_ring * 0.10
+                g = g + col_ring * 0.06
+                // Limbal ring.
+                let limb = smoothstep(0.080, 0.097, d)
+                r = lerpf(r, 0.07, limb)
+                g = lerpf(g, 0.045, limb)
+                b = lerpf(b, 0.03, limb)
+            }
+            if d < 0.042 {
+                // Pupil, soft edge.
+                let t = smoothstep(0.032, 0.042, d)
+                r = lerpf(0.015, r, t)
+                g = lerpf(0.012, g, t)
+                b = lerpf(0.012, b, t)
+            }
+            // Upper-lid shadow.
+            let lid = 1.0 - 0.20 * smoothstep(0.03, 0.11, dy)
+            let i = (y * w + x) * 3u64
+            px[i] = (clampf(r * lid, 0.0, 1.0) * 255.0).to_u8()
+            px[i + 1u64] = (clampf(g * lid, 0.0, 1.0) * 255.0).to_u8()
+            px[i + 2u64] = (clampf(b * lid, 0.0, 1.0) * 255.0).to_u8()
+        }
+    }
+    px
+}
+
+// ---- Card hair (bob) ----
+// Head ellipsoid derived from the placed (skinned, yawed) verts:
+// top band extents, centre dropped from the crown. Cards are narrow
+// meridian strips from the hairline/crown down to a jagged bob hem,
+// over a darker scalp shell that fills the gaps. Strand sheen is
+// Kajiya-Kay anisotropic specular baked per vertex.
+
+fn hair_colour(base: Col, normal: V3, tangent: V3, pos: V3,
+    cam_eye: V3, root_t: f64) -> Col {
+    let lit = shade_studio(normal, base)
+    let view = vnorm(vsub(cam_eye, pos))
+    let key = vnorm(v3(0.45, 0.75, 0.65))
+    let half = vnorm(vadd(view, key))
+    let th = clampf(vdot(vnorm(tangent), half), -1.0, 1.0)
+    let sin_th = (1.0 - th * th).sqrt()
+    let ndl = clampf(vdot(normal, key), 0.0, 1.0)
+    // Primary sheen band + soft secondary, warm tint.
+    let band = if sin_th > 0.001 {
+        (40.0 * sin_th.ln()).exp() } else { 0.0 }
+    let soft = if sin_th > 0.001 {
+        (7.0 * sin_th.ln()).exp() } else { 0.0 }
+    let sp = (band * 0.85 + soft * 0.12) * (0.25 + 0.75 * ndl)
+    let ao = 0.62 + 0.38 * smoothstep(0.0, 0.35, root_t)
+    cadd(cscale(lit, ao),
+        col(sp * 0.95, sp * 0.82, sp * 0.66))
+}
+
+pub fn build_hair(placed: Vec<V3>, yaw: f64, cam_eye: V3) -> Vec<Tri> {
+    let tris = Vec.new<Tri>()
+    if placed.len() == 0u64 { return tris }
+    // Un-yaw into character-local space for head measurement.
+    let top: f64 = -1000000.0
+    for p in placed { if p.y > top { top = p.y } }
+    let min_x: f64 = 1000000.0
+    let max_x: f64 = -1000000.0
+    let min_z: f64 = 1000000.0
+    let max_z: f64 = -1000000.0
+    for p in placed {
+        if p.y < top - 0.20 { continue }
+        let l = rot_y(p, -yaw)
+        if l.x < min_x { min_x = l.x }
+        if l.x > max_x { max_x = l.x }
+        if l.z < min_z { min_z = l.z }
+        if l.z > max_z { max_z = l.z }
+    }
+    let height = top
+    let rx = (max_x - min_x) * 0.5 + 0.006
+    let rz = (max_z - min_z) * 0.5 * 0.90 + 0.007
+    let ry = height * 0.068
+    let centre = v3((min_x + max_x) * 0.5, top - ry + 0.012,
+        (min_z + max_z) * 0.5 - 0.012)
+    let base = col(0.055, 0.034, 0.022)
+
+    // Scalp shell: hairline at the front, wrapping down the back.
+    let shell_phi: u64 = 72
+    let shell_rows: u64 = 14
+    for i in 0..shell_phi {
+        let phi0 = i.to_f64() / shell_phi.to_f64() * 6.2831853
+        let phi1 = (i + 1u64).to_f64() / shell_phi.to_f64() * 6.2831853
+        for row in 0..shell_rows {
+            let (p00, n00) = hair_shell_point(centre, rx, ry, rz,
+                phi0, row, shell_rows, yaw)
+            let (p10, n10) = hair_shell_point(centre, rx, ry, rz,
+                phi1, row, shell_rows, yaw)
+            let (p11, n11) = hair_shell_point(centre, rx, ry, rz,
+                phi1, row + 1u64, shell_rows, yaw)
+            let (p01, n01) = hair_shell_point(centre, rx, ry, rz,
+                phi0, row + 1u64, shell_rows, yaw)
+            if p00.y < -100.0 || p11.y < -100.0 { continue }
+            let stripe = 0.45 + 0.75 * (0.5 + 0.5
+                * (phi0 * 110.0).sin())
+            let alb = cscale(base, stripe * 0.55)
+            let root_t = row.to_f64() / shell_rows.to_f64()
+            tris.push(Tri { a: p00, b: p10, c: p11,
+                ca: hair_colour(alb, n00, v3(0.0, -1.0, 0.0), p00,
+                    cam_eye, root_t),
+                cb: hair_colour(alb, n10, v3(0.0, -1.0, 0.0), p10,
+                    cam_eye, root_t),
+                cc: hair_colour(alb, n11, v3(0.0, -1.0, 0.0), p11,
+                    cam_eye, root_t) })
+            tris.push(Tri { a: p00, b: p11, c: p01,
+                ca: hair_colour(alb, n00, v3(0.0, -1.0, 0.0), p00,
+                    cam_eye, root_t),
+                cb: hair_colour(alb, n11, v3(0.0, -1.0, 0.0), p11,
+                    cam_eye, root_t),
+                cc: hair_colour(alb, n01, v3(0.0, -1.0, 0.0), p01,
+                    cam_eye, root_t) })
+        }
+    }
+
+    // Hanging cards.
+    let cards: u64 = 340
+    let segs: u64 = 11
+    for ci in 0..cards {
+        let phi = ci.to_f64() / cards.to_f64() * 6.2831853
+        // phi 0 = front (+z local). frontness 1 front, -1 back.
+        let front = phi.cos()
+        let side = phi.sin()
+        let h1 = hash01(ci)
+        let h2 = hash01(ci + 1000u64)
+        let h3 = hash01(ci + 2000u64)
+        // Start: fringe hairline at the front, crown elsewhere.
+        let fringe = front > 0.45
+        if fringe && h3 > 0.82 { continue }
+        let theta_start = if fringe {
+            0.80 + 0.12 * h1
+        } else { 0.05 + 0.22 * h1 }
+        // Hem height (local y): fringe above the brows, bob at the
+        // jaw sides, a touch longer at the back. Jagged per card.
+        let hem = if fringe {
+            centre.y + ry * 0.60 + side * 0.016 + (h2 - 0.5) * 0.020
+        } else {
+            top - height * (0.132 + 0.022 * (0.5 - 0.5 * front))
+                + (h2 - 0.5) * 0.045
+        }
+        let lift = 0.002 + 0.014 * h3
+        let width = 0.0021 + 0.0018 * h1
+        let shade_v = 0.45 + 1.05 * h2
+        let alb = cscale(base, shade_v)
+        let alb_edge = cscale(base, shade_v * 0.42)
+        // Tangential (card width) direction in local space.
+        let tang = v3(front, 0.0, -side)
+        let prev_l = v3(0.0, -1000.0, 0.0)
+        let prev_r = v3(0.0, -1000.0, 0.0)
+        let prev_cl = col(0.0, 0.0, 0.0)
+        let prev_cr = col(0.0, 0.0, 0.0)
+        for sgi in 0..=segs {
+            let t = sgi.to_f64() / segs.to_f64()
+            let (local, normal, tangent) = hair_card_point(centre,
+                rx, ry, rz, phi, theta_start, hem, lift, t)
+            let p = vadd(centre, rot_y(vsub(local, centre), yaw))
+            let n = rot_y(normal, yaw)
+            let tg = rot_y(tangent, yaw)
+            let tw = rot_y(tang, yaw)
+            let pl = vadd(p, vscale(tw, -width))
+            let pr = vadd(p, vscale(tw, width))
+            let cl = hair_colour(alb_edge, n, tg, pl, cam_eye, t)
+            let cr = hair_colour(alb, n, tg, pr, cam_eye, t)
+            if sgi > 0u64 {
+                tris.push(Tri { a: prev_l, b: prev_r, c: pr,
+                    ca: prev_cl, cb: prev_cr, cc: cr })
+                tris.push(Tri { a: prev_l, b: pr, c: pl,
+                    ca: prev_cl, cb: cr, cc: cl })
+            }
+            prev_l = pl; prev_r = pr; prev_cl = cl; prev_cr = cr
+        }
+    }
+    tris
+}
+
+// Shell point at azimuth phi, row of rows from hairline to hem.
+// Returns y=-1000 sentinel outside the hair region (face opening).
+fn hair_shell_point(centre: V3, rx: f64, ry: f64, rz: f64,
+    phi: f64, row: u64, rows: u64, yaw: f64) -> (V3, V3) {
+    let front = phi.cos()
+    let hairline = 0.86 + 0.55 * (0.5 - 0.5 * front)
+    let hem_theta = if front > 0.45 { 1.10 }
+        else { 1.82 + 0.28 * (0.5 - 0.5 * front) }
+    let t = row.to_f64() / rows.to_f64()
+    let theta = lerpf(hairline, hem_theta, t)
+    let local = v3(
+        centre.x + (rx - 0.004) * theta.sin() * phi.sin(),
+        centre.y + (ry + 0.004) * theta.cos(),
+        centre.z + (rz - 0.004) * theta.sin() * phi.cos())
+    let normal = vnorm(v3(theta.sin() * phi.sin() / rx,
+        theta.cos() / ry, theta.sin() * phi.cos() / rz))
+    (vadd(centre, rot_y(vsub(local, centre), yaw)), rot_y(normal, yaw))
+}
+
+// Card centreline point: ellipsoid meridian from theta_start to the
+// equator, then straight down (slight inward taper) to the hem.
+fn hair_card_point(centre: V3, rx: f64, ry: f64, rz: f64,
+    phi: f64, theta_start: f64, hem: f64, lift: f64, t: f64)
+    -> (V3, V3, V3) {
+    let equator_y = centre.y
+    let drop = equator_y - hem
+    // Arc length split: meridian part vs straight drop.
+    let meridian = (1.5708 - theta_start) * ry
+    let total = meridian + clampf(drop, 0.0, 0.4)
+    let dist = t * total
+    if dist <= meridian {
+        let theta = theta_start + dist / ry
+        let p = v3(
+            centre.x + (rx + lift) * theta.sin() * phi.sin(),
+            centre.y + (ry + lift) * theta.cos(),
+            centre.z + (rz + lift) * theta.sin() * phi.cos())
+        let n = vnorm(v3(theta.sin() * phi.sin() / rx,
+            theta.cos() / ry, theta.sin() * phi.cos() / rz))
+        let tangent = vnorm(v3(
+            (rx + lift) * theta.cos() * phi.sin(),
+            -(ry + lift) * theta.sin(),
+            (rz + lift) * theta.cos() * phi.cos()))
+        (p, n, tangent)
+    } else {
+        let below = dist - meridian
+        let taper = 1.0 - 0.17 * clampf(below / 0.16, 0.0, 1.0)
+        let p = v3(
+            centre.x + (rx + lift) * taper * phi.sin(),
+            equator_y - below,
+            centre.z + (rz + lift) * taper * phi.cos())
+        let n = vnorm(v3(phi.sin() / rx, 0.0, phi.cos() / rz))
+        (p, n, v3(0.0, -1.0, 0.0))
+    }
+}
+
+test "eye texture has dark pupil and iris at disc centres" {
+    let px = eye_texture()
+    assert px.len() == 512u64 * 256u64 * 3u64
+    // Pupil centre (0.25, 0.25) near black.
+    let i = (64u64 * 512u64 + 128u64) * 3u64
+    assert px[i] < 30u8
+    // Iris at d=0.07 right of centre: brown, r > b.
+    let j = (64u64 * 512u64 + 164u64) * 3u64
+    assert px[j] > px[j + 2u64]
+    assert px[j] < 200u8
+    // Sclera at d=0.18: bright.
+    let k = (64u64 * 512u64 + 220u64) * 3u64
+    assert px[k] > 180u8
+}
+
+test "material name match is case-insensitive" {
+    assert str_contains_ci("Eyes_spike", "eye")
+    assert str_contains_ci("eye_L", "eye")
+    assert !str_contains_ci("SkinAtlas", "eye")
+}

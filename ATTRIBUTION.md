@@ -4,9 +4,18 @@
 - bbox3d — MIT, © 2026 José García; derived from Box3D (MIT,
   © 2026 Erin Catto) and a rapidhash port (MIT, © 2025 Nicolas
   De Carli). Not yet vendored; keep THIRD-PARTY-NOTICES if it is.
-- bgpu — MIT, © 2026 José García; port of wgpu/naga (MIT/Apache-2.0,
-  gfx-rs developers) plus MIT components listed in its
-  THIRD-PARTY-NOTICES. Not yet vendored.
+- bgpu 0.1.5 — MIT, © 2026 José García; port of wgpu/naga
+  (MIT chosen from MIT/Apache-2.0, © 2026 The gfx-rs developers)
+  plus MIT components (ash, glow, khronos-egl, gpu-allocator,
+  range-alloc and Khronos registries) listed in bgpu's
+  THIRD-PARTY-NOTICES.md. Vendored at `vendor/bgpu` (tag
+  v0.1.5, commit 320d8dc0f6cac5428bd3a4b7a96ba4095af1cdbd,
+  pruned to the 9 linked packages) because a fetched package
+  cannot be granted the Unsafe its HAL needs on Blood 0.0.26;
+  its licence and notices are in the vendored tree. See
+  `docs/GPU.md`.
+  GPU seam/offscreen shape follows bgpu's own examples (MIT,
+  same author); no example code copied verbatim.
 - Systole — MIT, © 2026 Timur Turatbekov. Wiring/verbs studied;
   no code copied. Its IBM Plex font (OFL 1.1) not taken.
 - Bones — MIT, © 2026 spacemandev. Verbs/patterns studied;

@@ -1,0 +1,280 @@
+// Fast skinning: f32 everywhere, SoA joint matrices (12 component
+// arrays, 3x4 row-major), SoA prepared vertices, weights normalised
+// once at prep, caller-owned output buffers reused across frames.
+// The reference gltf_skin clones a Mat4 (heap Vec) per influence;
+// this path allocates only the joint arrays per call.
+namespace atrium
+
+pub struct SkinPrep {
+    px: Vec<f32>
+    py: Vec<f32>
+    pz: Vec<f32>
+    nx: Vec<f32>
+    ny: Vec<f32>
+    nz: Vec<f32>
+    joints: Vec<u64>
+    weights: Vec<f32>
+    count: u64
+}
+
+// One-time per model: f64 AoS -> f32 SoA, weights renormalised
+// (zero-sum verts keep zero weights = identity in skin_fast,
+// matching the reference fallback).
+pub fn skin_prep(model: GltfModel) -> SkinPrep {
+    let n = model.positions.len()
+    let prep = SkinPrep {
+        px: Vec.with_capacity<f32>(n),
+        py: Vec.with_capacity<f32>(n),
+        pz: Vec.with_capacity<f32>(n),
+        nx: Vec.with_capacity<f32>(n),
+        ny: Vec.with_capacity<f32>(n),
+        nz: Vec.with_capacity<f32>(n),
+        joints: Vec.with_capacity<u64>(n * 4u64),
+        weights: Vec.with_capacity<f32>(n * 4u64),
+        count: n,
+    }
+    let joint_count = model.skin_joints.len()
+    for i in 0..n {
+        prep.px.push(model.positions[i].x.to_f32())
+        prep.py.push(model.positions[i].y.to_f32())
+        prep.pz.push(model.positions[i].z.to_f32())
+        prep.nx.push(model.normals[i].x.to_f32())
+        prep.ny.push(model.normals[i].y.to_f32())
+        prep.nz.push(model.normals[i].z.to_f32())
+        let wsum: f64 = 0.0
+        for c in 0..4u64 {
+            let joint = model.joints[i * 4u64 + c]
+            let w = model.weights[i * 4u64 + c]
+            if w > 0.0 && joint < joint_count { wsum = wsum + w }
+        }
+        for c in 0..4u64 {
+            let joint = model.joints[i * 4u64 + c]
+            let w = model.weights[i * 4u64 + c]
+            prep.joints.push(joint)
+            if wsum > 0.000001 && w > 0.0 && joint < joint_count {
+                prep.weights.push((w / wsum).to_f32())
+            } else {
+                prep.weights.push(0.0f32)
+            }
+        }
+    }
+    prep
+}
+
+// f32 local TRS -> column-major 4x4 written into world[at..at+16].
+fn trs_f32(mut world: Vec<f32>, at: u64,
+    tx: f32, ty: f32, tz: f32,
+    qx: f32, qy: f32, qz: f32, qw: f32,
+    sx: f32, sy: f32, sz: f32) {
+    world[at] = (1.0f32 - 2.0f32 * (qy * qy + qz * qz)) * sx
+    world[at + 1u64] = 2.0f32 * (qx * qy + qz * qw) * sx
+    world[at + 2u64] = 2.0f32 * (qx * qz - qy * qw) * sx
+    world[at + 3u64] = 0.0f32
+    world[at + 4u64] = 2.0f32 * (qx * qy - qz * qw) * sy
+    world[at + 5u64] = (1.0f32 - 2.0f32 * (qx * qx + qz * qz)) * sy
+    world[at + 6u64] = 2.0f32 * (qy * qz + qx * qw) * sy
+    world[at + 7u64] = 0.0f32
+    world[at + 8u64] = 2.0f32 * (qx * qz + qy * qw) * sz
+    world[at + 9u64] = 2.0f32 * (qy * qz - qx * qw) * sz
+    world[at + 10u64] = (1.0f32 - 2.0f32 * (qx * qx + qy * qy)) * sz
+    world[at + 11u64] = 0.0f32
+    world[at + 12u64] = tx
+    world[at + 13u64] = ty
+    world[at + 14u64] = tz
+    world[at + 15u64] = 1.0f32
+}
+
+// out = a * b, column-major 4x4 slices at offsets.
+fn mul_f32(mut out: Vec<f32>, out_at: u64,
+    a: Vec<f32>, a_at: u64, b: Vec<f32>, b_at: u64) {
+    for c in 0..4u64 {
+        for r in 0..4u64 {
+            let s: f32 = 0.0f32
+            for k in 0..4u64 {
+                s = s + a[a_at + k * 4u64 + r] * b[b_at + c * 4u64 + k]
+            }
+            out[out_at + c * 4u64 + r] = s
+        }
+    }
+}
+
+// Skin into caller buffers (sized prep.count). Returns nothing;
+// out_pos/out_nrm are fully overwritten.
+pub fn skin_fast(model: GltfModel, prep: SkinPrep, t: f64,
+    mut out_pos: Vec<V3>, mut out_nrm: Vec<V3>) {
+    let n = model.nodes.len()
+    // Local TRS, f32 SoA.
+    let lt = Vec.filled<f32>(n * 3u64, 0.0f32)
+    let lq = Vec.filled<f32>(n * 4u64, 0.0f32)
+    let ls = Vec.filled<f32>(n * 3u64, 1.0f32)
+    for i in 0..n {
+        let node = model.nodes[i]
+        lt[i * 3u64] = node.rest_t.x.to_f32()
+        lt[i * 3u64 + 1u64] = node.rest_t.y.to_f32()
+        lt[i * 3u64 + 2u64] = node.rest_t.z.to_f32()
+        for c in 0..4u64 { lq[i * 4u64 + c] = node.rest_q[c].to_f32() }
+        ls[i * 3u64] = node.rest_s.x.to_f32()
+        ls[i * 3u64 + 1u64] = node.rest_s.y.to_f32()
+        ls[i * 3u64 + 2u64] = node.rest_s.z.to_f32()
+    }
+    let looped = if model.duration > 0.0 {
+        t - (t / model.duration).floor() * model.duration
+    } else { 0.0 }
+    for ch in model.channels {
+        if ch.node >= n { continue }
+        let v = channel_sample(ch, looped)
+        if ch.path == "translation" {
+            for c in 0..3u64 { lt[ch.node * 3u64 + c] = v[c].to_f32() }
+        } else if ch.path == "rotation" {
+            for c in 0..4u64 { lq[ch.node * 4u64 + c] = v[c].to_f32() }
+        } else if ch.path == "scale" {
+            for c in 0..3u64 { ls[ch.node * 3u64 + c] = v[c].to_f32() }
+        }
+    }
+    // World matrices flat f32, parent fixpoint (same order rules as
+    // the reference).
+    let world = Vec.filled<f32>(n * 16u64, 0.0f32)
+    let local = Vec.filled<f32>(16u64, 0.0f32)
+    let parent_mat = Vec.filled<f32>(16u64, 0.0f32)
+    let done = Vec.filled<bool>(n, false)
+    let remaining = n
+    while remaining > 0u64 {
+        let progressed = false
+        for i in 0..n {
+            if done[i] { continue }
+            let node = model.nodes[i]
+            if node.has_matrix {
+                for c in 0..16u64 { local[c] = node.rest_matrix.m[c].to_f32() }
+            } else {
+                trs_f32(mut local, 0u64,
+                    lt[i * 3u64], lt[i * 3u64 + 1u64], lt[i * 3u64 + 2u64],
+                    lq[i * 4u64], lq[i * 4u64 + 1u64],
+                    lq[i * 4u64 + 2u64], lq[i * 4u64 + 3u64],
+                    ls[i * 3u64], ls[i * 3u64 + 1u64], ls[i * 3u64 + 2u64])
+            }
+            if node.parent < 0i64 {
+                for c in 0..16u64 { world[i * 16u64 + c] = local[c] }
+                done[i] = true
+                remaining = remaining - 1u64
+                progressed = true
+            } else if done[node.parent.to_u64()] {
+                let parent_at = node.parent.to_u64() * 16u64
+                for c in 0..16u64 { parent_mat[c] = world[parent_at + c] }
+                mul_f32(mut world, i * 16u64,
+                    parent_mat, 0u64, local, 0u64)
+                done[i] = true
+                remaining = remaining - 1u64
+                progressed = true
+            }
+        }
+        if !progressed { break }
+    }
+    // Joint matrices SoA: 12 arrays, row-major 3x4.
+    let jc = model.skin_joints.len()
+    let m00 = Vec.filled<f32>(jc, 0.0f32)
+    let m01 = Vec.filled<f32>(jc, 0.0f32)
+    let m02 = Vec.filled<f32>(jc, 0.0f32)
+    let m03 = Vec.filled<f32>(jc, 0.0f32)
+    let m10 = Vec.filled<f32>(jc, 0.0f32)
+    let m11 = Vec.filled<f32>(jc, 0.0f32)
+    let m12 = Vec.filled<f32>(jc, 0.0f32)
+    let m13 = Vec.filled<f32>(jc, 0.0f32)
+    let m20 = Vec.filled<f32>(jc, 0.0f32)
+    let m21 = Vec.filled<f32>(jc, 0.0f32)
+    let m22 = Vec.filled<f32>(jc, 0.0f32)
+    let m23 = Vec.filled<f32>(jc, 0.0f32)
+    let ibm = Vec.filled<f32>(16u64, 0.0f32)
+    let skin = Vec.filled<f32>(16u64, 0.0f32)
+    for j in 0..jc {
+        for c in 0..16u64 {
+            ibm[c] = model.inverse_bind[j].m[c].to_f32()
+        }
+        mul_f32(mut skin, 0u64, world, model.skin_joints[j] * 16u64,
+            ibm, 0u64)
+        m00[j] = skin[0u64]; m01[j] = skin[4u64]
+        m02[j] = skin[8u64]; m03[j] = skin[12u64]
+        m10[j] = skin[1u64]; m11[j] = skin[5u64]
+        m12[j] = skin[9u64]; m13[j] = skin[13u64]
+        m20[j] = skin[2u64]; m21[j] = skin[6u64]
+        m22[j] = skin[10u64]; m23[j] = skin[14u64]
+    }
+    // Vertices.
+    for i in 0..prep.count {
+        let x = prep.px[i]; let y = prep.py[i]; let z = prep.pz[i]
+        let nx = prep.nx[i]; let ny = prep.ny[i]; let nz = prep.nz[i]
+        let ax: f32 = 0.0f32; let ay: f32 = 0.0f32; let az: f32 = 0.0f32
+        let bx: f32 = 0.0f32; let by: f32 = 0.0f32; let bz: f32 = 0.0f32
+        for c in 0..4u64 {
+            let w = prep.weights[i * 4u64 + c]
+            if w == 0.0f32 { continue }
+            let j = prep.joints[i * 4u64 + c]
+            ax = ax + w * (m00[j] * x + m01[j] * y + m02[j] * z + m03[j])
+            ay = ay + w * (m10[j] * x + m11[j] * y + m12[j] * z + m13[j])
+            az = az + w * (m20[j] * x + m21[j] * y + m22[j] * z + m23[j])
+            bx = bx + w * (m00[j] * nx + m01[j] * ny + m02[j] * nz)
+            by = by + w * (m10[j] * nx + m11[j] * ny + m12[j] * nz)
+            bz = bz + w * (m20[j] * nx + m21[j] * ny + m22[j] * nz)
+        }
+        if ax == 0.0f32 && ay == 0.0f32 && az == 0.0f32
+            && prep.weights[i * 4u64] == 0.0f32
+            && prep.weights[i * 4u64 + 1u64] == 0.0f32
+            && prep.weights[i * 4u64 + 2u64] == 0.0f32
+            && prep.weights[i * 4u64 + 3u64] == 0.0f32 {
+            out_pos[i] = v3(x.to_f64(), y.to_f64(), z.to_f64())
+            out_nrm[i] = v3(nx.to_f64(), ny.to_f64(), nz.to_f64())
+        } else {
+            out_pos[i] = v3(ax.to_f64(), ay.to_f64(), az.to_f64())
+            let l = (bx * bx + by * by + bz * bz).sqrt()
+            if l < 0.000001f32 {
+                out_nrm[i] = v3(0.0, 1.0, 0.0)
+            } else {
+                let inv = 1.0f32 / l
+                out_nrm[i] = v3((bx * inv).to_f64(), (by * inv).to_f64(),
+                    (bz * inv).to_f64())
+            }
+        }
+    }
+}
+
+test "skin_fast matches reference on a two-joint model" {
+    let model = model_empty()
+    model.positions.push(v3(1.0, 0.0, 0.0))
+    model.positions.push(v3(0.0, 2.0, 0.0))
+    model.normals.push(v3(0.0, 1.0, 0.0))
+    model.normals.push(v3(1.0, 0.0, 0.0))
+    model.uvs.push(0.0); model.uvs.push(0.0)
+    model.uvs.push(0.0); model.uvs.push(0.0)
+    // Vert 0: half joint0 (identity), half joint1 (+10 x).
+    // Vert 1: unweighted (identity fallback).
+    for j in [0u64, 1u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64] {
+        model.joints.push(j)
+    }
+    for w in [0.5f64, 0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0] {
+        model.weights.push(w)
+    }
+    model.nodes.push(GltfNode {
+        parent: -1i64, children: [1u64],
+        rest_t: v3(0.0, 0.0, 0.0), rest_q: [0.0, 0.0, 0.0, 1.0],
+        rest_s: v3(1.0, 1.0, 1.0), rest_matrix: mat_identity(),
+        has_matrix: false, mesh: -1i64, skin: -1i64,
+    })
+    model.nodes.push(GltfNode {
+        parent: 0i64, children: Vec.new<u64>(),
+        rest_t: v3(10.0, 0.0, 0.0), rest_q: [0.0, 0.0, 0.0, 1.0],
+        rest_s: v3(1.0, 1.0, 1.0), rest_matrix: mat_identity(),
+        has_matrix: false, mesh: -1i64, skin: -1i64,
+    })
+    model.skin_joints.push(0u64)
+    model.skin_joints.push(1u64)
+    model.inverse_bind.push(mat_identity())
+    model.inverse_bind.push(mat_identity())
+    let (ref_pos, _ref_nrm) = gltf_skin(model, 0.0)
+    let prep = skin_prep(model)
+    let out_pos = Vec.filled<V3>(2u64, v3(0.0, 0.0, 0.0))
+    let out_nrm = Vec.filled<V3>(2u64, v3(0.0, 0.0, 0.0))
+    skin_fast(model, prep, 0.0, mut out_pos, mut out_nrm)
+    assert ref_pos[0u64].x == 6.0
+    assert out_pos[0u64].x > 5.9999 && out_pos[0u64].x < 6.0001
+    assert out_pos[1u64].y == 2.0
+    assert out_nrm[0u64].y > 0.9999
+}

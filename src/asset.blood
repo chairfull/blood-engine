@@ -1,0 +1,417 @@
+// Baked runtime asset (.atrium-asset): flat, versioned, mmap-friendly.
+// Authoring glTF/GLB + external atlas -> `atrium bake` -> this format;
+// the runtime loads it blind: no JSON, no JPEG, no accessor logic.
+// Full spec: docs/BAKE.md. Summary:
+//
+//   header 64 B: magic "ATRMASST", version, flags, counts
+//   directory: 21 sections x 24 B {kind u32, pad u32, offset u64, len u64}
+//   sections 16 B-aligned, little-endian, SoA arrays:
+//     meta, positions f32[3V], normals f32[3V], uvs f32[2V],
+//     joints u16[4V], weights f32[4V], indices u32[I],
+//     tri_material u16[T], materials, nodes, children u32[],
+//     skin_joints u32[J], inverse_bind f32[16J], channel headers,
+//     channel data f32[], morph CSR (row_ptr u32[M+1],
+//     entry_vert u32[E], entry_dpos f32[3E], entry_dnrm i16[3E]
+//     at 1/16384), texture RGBA8[w*h*4], material names
+//     (u32 len + bytes per material; eye/roughness looks survive
+//     the bake, so a baked studio shot matches the GLB shot)
+//
+// Values that were f32 in the GLB stay bit-exact; node TRS/matrix and
+// material colours (JSON f64) are stored f64, so a baked shot is
+// byte-identical to the GLB shot. Morph normal deltas are the one
+// lossy field (i16, step 6.1e-5). Layout is mmap-ready: the loader
+// takes a [u8] view (mmap or read) and expands sections into the
+// in-memory model; a future zero-copy model can view sections in
+// place without a format change.
+namespace atrium
+
+pub struct GltfNode {
+    parent: i64
+    children: Vec<u64>
+    rest_t: V3
+    rest_q: Vec<f64>
+    rest_s: V3
+    rest_matrix: Mat4
+    has_matrix: bool
+    mesh: i64
+    skin: i64
+}
+
+pub struct GltfChannel {
+    node: u64
+    path: str
+    times: Vec<f64>
+    values: Vec<f64>
+    comps: u64
+}
+
+pub struct GltfModel {
+    positions: Vec<V3>
+    normals: Vec<V3>
+    uvs: Vec<f64>
+    joints: Vec<u64>
+    weights: Vec<f64>
+    indices: Vec<u64>
+    nodes: Vec<GltfNode>
+    skin_joints: Vec<u64>
+    inverse_bind: Vec<Mat4>
+    channels: Vec<GltfChannel>
+    duration: f64
+    base_color: Col
+    tri_material: Vec<u64>
+    mat_colors: Vec<Col>
+    mat_tex: Vec<u64>
+    mat_names: Vec<str>
+    mat_rough: Vec<f64>
+    tex_material: u64
+    prim_count: u64
+    morph_count: u64
+    // Sparse CSR morphs: morph m owns entries
+    // morph_row_ptr[m]..morph_row_ptr[m+1]; entry e moves vertex
+    // morph_verts[e] by morph_dpos[3e..3e+3] / morph_dnrm[3e..3e+3].
+    morph_row_ptr: Vec<u64>
+    morph_verts: Vec<u64>
+    morph_dpos: Vec<f32>
+    morph_dnrm: Vec<f32>
+    tex_w: u64
+    tex_h: u64
+    tex_pixels: Vec<u8>
+    tex_channels: u64
+}
+
+pub fn model_empty() -> GltfModel {
+    GltfModel {
+        positions: Vec.new<V3>(),
+        normals: Vec.new<V3>(),
+        uvs: Vec.new<f64>(),
+        joints: Vec.new<u64>(),
+        weights: Vec.new<f64>(),
+        indices: Vec.new<u64>(),
+        nodes: Vec.new<GltfNode>(),
+        skin_joints: Vec.new<u64>(),
+        inverse_bind: Vec.new<Mat4>(),
+        channels: Vec.new<GltfChannel>(),
+        duration: 0.0,
+        base_color: col(1.0, 1.0, 1.0),
+        tri_material: Vec.new<u64>(),
+        mat_colors: Vec.new<Col>(),
+        mat_tex: Vec.new<u64>(),
+        mat_names: Vec.new<str>(),
+        mat_rough: Vec.new<f64>(),
+        tex_material: 0u64,
+        prim_count: 0u64,
+        morph_count: 0u64,
+        morph_row_ptr: Vec.new<u64>(),
+        morph_verts: Vec.new<u64>(),
+        morph_dpos: Vec.new<f32>(),
+        morph_dnrm: Vec.new<f32>(),
+        tex_w: 0u64,
+        tex_h: 0u64,
+        tex_pixels: Vec.new<u8>(),
+        tex_channels: 0u64,
+    }
+}
+
+// ---- little-endian readers (shared with the GLB parser) ----
+
+pub fn read_u32le(data: [u8], at: u64) -> u32 {
+    data[at].to_u32() | (data[at + 1u64].to_u32() << 8u32)
+        | (data[at + 2u64].to_u32() << 16u32)
+        | (data[at + 3u64].to_u32() << 24u32)
+}
+
+pub fn read_u16le(data: [u8], at: u64) -> u64 {
+    data[at].to_u64() | (data[at + 1u64].to_u64() << 8u64)
+}
+
+pub fn read_i16le(data: [u8], at: u64) -> i64 {
+    let v = read_u16le(data, at)
+    if v >= 32768u64 { v.to_i64() - 65536i64 } else { v.to_i64() }
+}
+
+pub fn read_i32le(data: [u8], at: u64) -> i64 {
+    let v = read_u32le(data, at).to_u64()
+    if v >= 2147483648u64 { v.to_i64() - 4294967296i64 } else { v.to_i64() }
+}
+
+pub fn read_u64le(data: [u8], at: u64) -> u64 {
+    read_u32le(data, at).to_u64()
+        | (read_u32le(data, at + 4u64).to_u64() << 32u64)
+}
+
+pub fn read_f32le(data: [u8], at: u64) -> f64 {
+    f32.from_bits(read_u32le(data, at)).to_f64()
+}
+
+pub fn read_f64le(data: [u8], at: u64) -> f64 {
+    f64.from_bits(read_u64le(data, at))
+}
+
+// ---- format constants ----
+
+pub fn asset_version() -> u64 { 2u64 }
+pub fn asset_sections() -> u64 { 21u64 }
+pub fn asset_header_bytes() -> u64 { 64u64 + 21u64 * 24u64 }
+
+// Section kinds, in directory order.
+pub fn sec_meta() -> u64 { 0u64 }
+pub fn sec_positions() -> u64 { 1u64 }
+pub fn sec_normals() -> u64 { 2u64 }
+pub fn sec_uvs() -> u64 { 3u64 }
+pub fn sec_joints() -> u64 { 4u64 }
+pub fn sec_weights() -> u64 { 5u64 }
+pub fn sec_indices() -> u64 { 6u64 }
+pub fn sec_tri_material() -> u64 { 7u64 }
+pub fn sec_materials() -> u64 { 8u64 }
+pub fn sec_nodes() -> u64 { 9u64 }
+pub fn sec_children() -> u64 { 10u64 }
+pub fn sec_skin_joints() -> u64 { 11u64 }
+pub fn sec_inverse_bind() -> u64 { 12u64 }
+pub fn sec_channel_headers() -> u64 { 13u64 }
+pub fn sec_channel_data() -> u64 { 14u64 }
+pub fn sec_morph_row_ptr() -> u64 { 15u64 }
+pub fn sec_morph_verts() -> u64 { 16u64 }
+pub fn sec_morph_dpos() -> u64 { 17u64 }
+pub fn sec_morph_dnrm() -> u64 { 18u64 }
+pub fn sec_texture() -> u64 { 19u64 }
+pub fn sec_mat_names() -> u64 { 20u64 }
+
+fn push_f32(mut out: std.bytes.Bytes, v: f64) {
+    out.push_u32_le(v.to_f32().to_bits())
+}
+
+fn push_f64(mut out: std.bytes.Bytes, v: f64) {
+    out.push_u64_le(v.to_bits())
+}
+
+fn pad16(mut out: std.bytes.Bytes) {
+    while out.len() % 16u64 != 0u64 { out.push_byte(0u8) }
+}
+
+// Serialise a model. Texture is normalised to RGBA8 (alpha 255 when
+// the source had fewer channels); morphs included when present.
+pub fn asset_bake(model: GltfModel) -> Vec<u8> {
+    let verts = model.positions.len()
+    let morph_entries = model.morph_verts.len()
+    let child_total: u64 = 0
+    for node in model.nodes { child_total = child_total + node.children.len() }
+    let channel_data_len: u64 = 0
+    for ch in model.channels {
+        channel_data_len = channel_data_len + ch.times.len() + ch.values.len()
+    }
+    let est = asset_header_bytes() + verts * 64u64
+        + model.indices.len() * 6u64 + morph_entries * 22u64
+        + model.tex_w * model.tex_h * 4u64 + 65536u64
+    let out = std.bytes.Bytes.with_capacity(est)
+    // Header placeholder, patched at the end via a rebuild: Bytes has
+    // no random-access put for u64, so write header+directory first
+    // with computed section sizes/offsets.
+    let name_bytes: u64 = 0
+    for i in 0..model.mat_colors.len() {
+        let nm = if i < model.mat_names.len() { model.mat_names[i] } else { "" }
+        name_bytes = name_bytes + 4u64 + nm.len()
+    }
+    let sizes = Vec.filled<u64>(21u64, 0u64)
+    sizes[sec_meta()] = 64u64
+    sizes[sec_positions()] = verts * 12u64
+    sizes[sec_normals()] = verts * 12u64
+    sizes[sec_uvs()] = verts * 8u64
+    sizes[sec_joints()] = verts * 8u64
+    sizes[sec_weights()] = verts * 16u64
+    sizes[sec_indices()] = model.indices.len() * 4u64
+    sizes[sec_tri_material()] = model.tri_material.len() * 2u64
+    sizes[sec_materials()] = model.mat_colors.len() * 40u64
+    sizes[sec_nodes()] = model.nodes.len() * 240u64
+    sizes[sec_children()] = child_total * 4u64
+    sizes[sec_skin_joints()] = model.skin_joints.len() * 4u64
+    sizes[sec_inverse_bind()] = model.inverse_bind.len() * 64u64
+    sizes[sec_channel_headers()] = model.channels.len() * 32u64
+    sizes[sec_channel_data()] = channel_data_len * 4u64
+    sizes[sec_morph_row_ptr()] = (model.morph_count + 1u64) * 4u64
+    sizes[sec_morph_verts()] = morph_entries * 4u64
+    sizes[sec_morph_dpos()] = morph_entries * 12u64
+    sizes[sec_morph_dnrm()] = morph_entries * 6u64
+    sizes[sec_texture()] = model.tex_w * model.tex_h * 4u64
+    sizes[sec_mat_names()] = name_bytes
+    let offsets = Vec.filled<u64>(21u64, 0u64)
+    let cursor = asset_header_bytes()
+    for s in 0..21u64 {
+        if cursor % 16u64 != 0u64 { cursor = cursor + (16u64 - cursor % 16u64) }
+        offsets[s] = cursor
+        cursor = cursor + sizes[s]
+    }
+    // Header.
+    out.push_str("ATRMASST")
+    out.push_u32_le(asset_version().to_u32())
+    out.push_u32_le(asset_header_bytes().to_u32())
+    let flags: u64 = 0
+    if model.morph_count > 0u64 { flags = flags + 1u64 }
+    if model.tex_w > 0u64 { flags = flags + 2u64 }
+    out.push_u32_le(flags.to_u32())
+    out.push_u32_le(21u32)
+    out.push_u32_le(verts.to_u32())
+    out.push_u32_le(model.indices.len().to_u32())
+    out.push_u32_le(model.skin_joints.len().to_u32())
+    out.push_u32_le(model.nodes.len().to_u32())
+    out.push_u32_le(model.mat_colors.len().to_u32())
+    out.push_u32_le(model.channels.len().to_u32())
+    out.push_u32_le(model.morph_count.to_u32())
+    out.push_u32_le(morph_entries.to_u32())
+    out.push_u32_le(model.tex_w.to_u32())
+    out.push_u32_le(model.tex_h.to_u32())
+    // Directory.
+    for s in 0..21u64 {
+        out.push_u32_le(s.to_u32())
+        out.push_u32_le(0u32)
+        out.push_u64_le(offsets[s])
+        out.push_u64_le(sizes[s])
+    }
+    // Meta.
+    pad16(mut out)
+    push_f64(mut out, model.duration)
+    push_f64(mut out, model.base_color.r)
+    push_f64(mut out, model.base_color.g)
+    push_f64(mut out, model.base_color.b)
+    out.push_u32_le(model.tex_material.to_u32())
+    out.push_u32_le(model.prim_count.to_u32())
+    out.push_u32_le(4u32)
+    out.push_u32_le(0u32)
+    out.push_u64_le(0u64)
+    out.push_u64_le(0u64)
+    // Positions / normals / uvs.
+    pad16(mut out)
+    for p in model.positions {
+        push_f32(mut out, p.x); push_f32(mut out, p.y); push_f32(mut out, p.z)
+    }
+    pad16(mut out)
+    for p in model.normals {
+        push_f32(mut out, p.x); push_f32(mut out, p.y); push_f32(mut out, p.z)
+    }
+    pad16(mut out)
+    for i in 0..verts {
+        push_f32(mut out, model.uvs[i * 2u64])
+        push_f32(mut out, model.uvs[i * 2u64 + 1u64])
+    }
+    // Joints u16 / weights f32.
+    pad16(mut out)
+    for i in 0..(verts * 4u64) {
+        out.push_u16_le(std.num.min(model.joints[i], 65535u64).to_u16())
+    }
+    pad16(mut out)
+    for i in 0..(verts * 4u64) { push_f32(mut out, model.weights[i]) }
+    // Indices / tri material.
+    pad16(mut out)
+    for ix in model.indices { out.push_u32_le(ix.to_u32()) }
+    pad16(mut out)
+    for m in model.tri_material {
+        out.push_u16_le(std.num.min(m, 65535u64).to_u16())
+    }
+    // Materials: rgb f64 + roughness f64 + tex flag (40 B each).
+    pad16(mut out)
+    for i in 0..model.mat_colors.len() {
+        push_f64(mut out, model.mat_colors[i].r)
+        push_f64(mut out, model.mat_colors[i].g)
+        push_f64(mut out, model.mat_colors[i].b)
+        push_f64(mut out, if i < model.mat_rough.len() {
+            model.mat_rough[i] } else { 0.85 })
+        let t = if i < model.mat_tex.len() { model.mat_tex[i] } else { 0u64 }
+        out.push_u32_le(t.to_u32())
+        out.push_u32_le(0u32)
+    }
+    // Nodes: 240 B each (see docs/BAKE.md).
+    pad16(mut out)
+    let child_start: u64 = 0
+    for node in model.nodes {
+        out.push_u32_le(node.parent.to_u32())
+        out.push_u32_le(node.mesh.to_u32())
+        out.push_u32_le(node.skin.to_u32())
+        out.push_u32_le(if node.has_matrix { 1u32 } else { 0u32 })
+        out.push_u32_le(child_start.to_u32())
+        out.push_u32_le(node.children.len().to_u32())
+        out.push_u32_le(0u32)
+        out.push_u32_le(0u32)
+        push_f64(mut out, node.rest_t.x)
+        push_f64(mut out, node.rest_t.y)
+        push_f64(mut out, node.rest_t.z)
+        for c in 0..4u64 { push_f64(mut out, node.rest_q[c]) }
+        push_f64(mut out, node.rest_s.x)
+        push_f64(mut out, node.rest_s.y)
+        push_f64(mut out, node.rest_s.z)
+        for c in 0..16u64 { push_f64(mut out, node.rest_matrix.m[c]) }
+        child_start = child_start + node.children.len()
+    }
+    pad16(mut out)
+    for node in model.nodes {
+        for child in node.children { out.push_u32_le(child.to_u32()) }
+    }
+    // Skin.
+    pad16(mut out)
+    for j in model.skin_joints { out.push_u32_le(j.to_u32()) }
+    pad16(mut out)
+    for m in model.inverse_bind {
+        for c in 0..16u64 { push_f32(mut out, m.m[c]) }
+    }
+    // Channels: headers then f32 data (times, values per channel).
+    pad16(mut out)
+    let data_off: u64 = 0
+    for ch in model.channels {
+        let path_code = if ch.path == "translation" { 0u64 }
+            else if ch.path == "rotation" { 1u64 } else { 2u64 }
+        out.push_u32_le(ch.node.to_u32())
+        out.push_u32_le(path_code.to_u32())
+        out.push_u32_le(ch.comps.to_u32())
+        out.push_u32_le(ch.times.len().to_u32())
+        out.push_u32_le(data_off.to_u32())
+        out.push_u32_le((data_off + ch.times.len()).to_u32())
+        out.push_u32_le(0u32)
+        out.push_u32_le(0u32)
+        data_off = data_off + ch.times.len() + ch.values.len()
+    }
+    pad16(mut out)
+    for ch in model.channels {
+        for t in ch.times { push_f32(mut out, t) }
+        for v in ch.values { push_f32(mut out, v) }
+    }
+    // Morph CSR.
+    pad16(mut out)
+    for m in 0..(model.morph_count + 1u64) {
+        let v = if m < model.morph_row_ptr.len() {
+            model.morph_row_ptr[m] } else { morph_entries }
+        out.push_u32_le(v.to_u32())
+    }
+    pad16(mut out)
+    for v in model.morph_verts { out.push_u32_le(v.to_u32()) }
+    pad16(mut out)
+    for v in model.morph_dpos { out.push_u32_le(v.to_bits()) }
+    pad16(mut out)
+    for v in model.morph_dnrm {
+        let q = clampf(v.to_f64() * 16384.0, -32768.0, 32767.0)
+        out.push_u16_le(q.to_i64().to_u16())
+    }
+    // Texture RGBA8.
+    pad16(mut out)
+    let channels = model.tex_channels
+    if model.tex_w > 0u64 && channels > 0u64 {
+        if channels == 4u64 {
+            out.push_bytes(model.tex_pixels.view_of())
+        } else {
+            for i in 0..(model.tex_w * model.tex_h) {
+                let at = i * channels
+                out.push_byte(model.tex_pixels[at])
+                out.push_byte(if channels > 1u64 {
+                    model.tex_pixels[at + 1u64] } else { model.tex_pixels[at] })
+                out.push_byte(if channels > 2u64 {
+                    model.tex_pixels[at + 2u64] } else { model.tex_pixels[at] })
+                out.push_byte(255u8)
+            }
+        }
+    }
+    // Material names: u32 len + bytes, in material order.
+    pad16(mut out)
+    for i in 0..model.mat_colors.len() {
+        let nm = if i < model.mat_names.len() { model.mat_names[i] } else { "" }
+        out.push_u32_le(nm.len().to_u32())
+        out.push_str(nm)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}

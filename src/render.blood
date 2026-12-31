@@ -229,7 +229,28 @@ pub fn frame_png(f: Frame) -> Vec<u8> {
             raw.push_byte(lut[(clampf(f.rgb[i + 2u64], 0.0, 4.0) * 256.0).to_u64()])
         }
     }
-    // zlib stream of stored blocks (<= 65535 bytes each).
+    png_encode(f.w, f.h, raw)
+}
+
+// PNG from already-tonemapped RGBA bytes (GPU readback: the shader
+// did ACES + gamma, so no LUT here). Alpha is dropped.
+pub fn png_rgba(w: u64, h: u64, pixels: Vec<u8>) -> Vec<u8> {
+    let raw = std.bytes.Bytes.with_capacity((w * 3u64 + 1u64) * h)
+    for y in 0..h {
+        raw.push_byte(0u8)
+        for x in 0..w {
+            let i = (y * w + x) * 4u64
+            raw.push_byte(pixels[i])
+            raw.push_byte(pixels[i + 1u64])
+            raw.push_byte(pixels[i + 2u64])
+        }
+    }
+    png_encode(w, h, raw)
+}
+
+// zlib stream of stored blocks (<= 65535 bytes each) + chunks.
+// raw = filter-0 RGB scanlines.
+fn png_encode(w: u64, h: u64, raw: std.bytes.Bytes) -> Vec<u8> {
     let idat = std.bytes.Bytes.with_capacity(raw.len() + raw.len() / 65535u64 * 5u64 + 6u64)
     idat.push_byte(0x78u8)
     idat.push_byte(0x01u8)
@@ -250,8 +271,8 @@ pub fn frame_png(f: Frame) -> Vec<u8> {
     idat.push_u32_be(adler32(raw.view_of()))
 
     let ihdr = std.bytes.Bytes.new()
-    ihdr.push_u32_be(f.w.to_u32())
-    ihdr.push_u32_be(f.h.to_u32())
+    ihdr.push_u32_be(w.to_u32())
+    ihdr.push_u32_be(h.to_u32())
     ihdr.push_byte(8u8) // bit depth
     ihdr.push_byte(2u8) // colour type RGB
     ihdr.push_byte(0u8)
@@ -297,6 +318,36 @@ pub struct TTri {
     a: V3, b: V3, c: V3,
     ca: Col, cb: Col, cc: Col,
     ua: f64, va: f64, ub: f64, vb: f64, uc: f64, vc: f64,
+    // Per-vertex normals + GGX specular params (spec 0 = diffuse
+    // only). light points toward the key light.
+    na: V3, nb: V3, nc: V3,
+    rough: f64, spec: f64, light: V3,
+}
+
+// GGX specular (Trowbridge-Reitz D, Schlick-GGX G, Schlick F),
+// F0 0.04 dielectric. Returns scalar radiance multiplier; the
+// caller tints it. Capped so a near-mirror eye highlight saturates
+// as a small catchlight instead of fireflies.
+fn ggx_spec(n: V3, v: V3, l: V3, rough: f64) -> f64 {
+    ggx_spec_pre(n, v, l, clampf(rough * rough, 0.02, 1.0))
+}
+
+fn ggx_spec_pre(n: V3, v: V3, l: V3, alpha: f64) -> f64 {
+    let ndl = vdot(n, l)
+    let ndv = vdot(n, v)
+    if ndl <= 0.0 || ndv <= 0.0 { return 0.0 }
+    let h = vnorm(vadd(v, l))
+    let ndh = clampf(vdot(n, h), 0.0, 1.0)
+    let vdh = clampf(vdot(v, h), 0.0, 1.0)
+    let a2 = alpha * alpha
+    let denom = ndh * ndh * (a2 - 1.0) + 1.0
+    let d = a2 / (3.14159265 * denom * denom)
+    let k = alpha * 0.5
+    let g = (ndl / (ndl * (1.0 - k) + k))
+        * (ndv / (ndv * (1.0 - k) + k))
+    let om = 1.0 - vdh
+    let f = 0.04 + 0.96 * om * om * om * om * om
+    clampf(d * g * f / (4.0 * ndv), 0.0, 1.6)
 }
 
 pub fn srgb_lut() -> Vec<f64> {
@@ -363,6 +414,10 @@ pub fn frame_ttri(mut f: Frame, cam: Camera, t: TTri,
     let dw0dx = (y2 - y1) * inv_area
     let dw1dx = (y0 - y2) * inv_area
     let dw2dx = (y1 - y0) * inv_area
+    let alpha = clampf(t.rough * t.rough, 0.02, 1.0)
+    let va = vnorm(vsub(cam.eye, t.a))
+    let vb = vnorm(vsub(cam.eye, t.b))
+    let vc = vnorm(vsub(cam.eye, t.c))
     for py in miny..=maxy {
         let cy = py.to_f64() + 0.5
         let cx0 = minx.to_f64() + 0.5
@@ -391,9 +446,34 @@ pub fn frame_ttri(mut f: Frame, cam: Camera, t: TTri,
                     f.rgb[i] = c.r
                     f.rgb[i + 1u64] = c.g
                     f.rgb[i + 2u64] = c.b
+                    if t.spec > 0.0 {
+                        let n = vnorm(v3(
+                            a0 * t.na.x + a1 * t.nb.x + a2 * t.nc.x,
+                            a0 * t.na.y + a1 * t.nb.y + a2 * t.nc.y,
+                            a0 * t.na.z + a1 * t.nb.z + a2 * t.nc.z))
+                        let view = vnorm(v3(
+                            a0 * va.x + a1 * vb.x + a2 * vc.x,
+                            a0 * va.y + a1 * vb.y + a2 * vc.y,
+                            a0 * va.z + a1 * vb.z + a2 * vc.z))
+                        let sp = ggx_spec_pre(n, view, t.light, alpha)
+                            * t.spec
+                        f.rgb[i] = f.rgb[i] + sp
+                        f.rgb[i + 1u64] = f.rgb[i + 1u64] + sp * 0.98
+                        f.rgb[i + 2u64] = f.rgb[i + 2u64] + sp * 0.94
+                    }
                 }
             }
             continue(px + 1u64, a0 + dw0dx, a1 + dw1dx, a2 + dw2dx)
         }
     }
+}
+
+test "ggx peaks at mirror alignment and dies back-facing" {
+    let n = v3(0.0, 0.0, 1.0)
+    let aligned = ggx_spec(n, n, n, 0.2)
+    let off = ggx_spec(n, vnorm(v3(0.8, 0.0, 0.6)), n, 0.2)
+    assert aligned > off
+    assert aligned <= 1.6
+    assert ggx_spec(n, n, v3(0.0, 0.0, -1.0), 0.2) == 0.0
+    assert ggx_spec(n, n, n, 0.6) < aligned
 }

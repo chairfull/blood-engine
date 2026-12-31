@@ -1,0 +1,5 @@
+/// Atrium + vendored bgpu (see vendor/bgpu, docs/GPU.md).
+Workspace {
+    members: [".", "vendor/bgpu/pkg/*"]
+    toolchain: "0.0.26"
+}
