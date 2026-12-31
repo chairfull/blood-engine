@@ -37,8 +37,10 @@ jobs:
           name: blood-generic-compiler
           path: blood-0.0.26-generic-linux-x86_64.tar.gz
           retention-days: 30
-      - name: Publish to latest release
+      - name: Publish compiler release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-        run: gh release upload latest blood-0.0.26-generic-linux-x86_64.tar.gz --clobber || echo "latest release not ready yet"
+        run: |
+          gh release delete blood-generic --yes --cleanup-tag || true
+          gh release create blood-generic blood-0.0.26-generic-linux-x86_64.tar.gz --title "Blood 0.0.26 generic compiler" --notes "Self-built generic x86-64 Blood compiler, no AVX2 required." --prerelease
