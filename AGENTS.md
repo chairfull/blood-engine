@@ -15,3 +15,22 @@
   pin the version, expect breakage, keep our code small enough to port.
 - **Everything self-times-out.** Builds, runs, benches.
 - Generic engine only. No game-specific content or references.
+- **Build cache is per checkout path.** Blood's cache
+  (`~/.cache/blood`, override `BLOOD_CACHE_DIR`, absolute and
+  outside the checkout) is shared, but each checkout path gets
+  its own store under `v1/ws/<key>/`. A fresh copy of this tree
+  therefore builds cold (~130 s generic release at
+  `BLOOD_JOBS=2`, VM, Dec 31 2026) even though the object cache
+  is shared; rebuilding in the same copy is ~1 s. Reuse one
+  tree path for repeated builds; expect one cold build per new
+  slice copy. Do NOT point several copies at one `BLOOD_DB`:
+  it binds to a single workspace, other copies fail closed,
+  and `blood load .` rebinding rechecks everything (~123 s +
+  18 s build measured — no win). `build.sh` pins
+  `BLOOD_CACHE_DIR` so shells with different `XDG_CACHE_HOME`
+  still share. Stale stores pile up (~0.5–1.5 GB each):
+  `blood cache prune --dry-run` before pruning for real.
+- **`bin/cannibal` is built by CI, not locally.** The build
+  workflow commits the generic binary (LFS) on every main push
+  that touches compiled inputs. Pull and run it; only build
+  locally to test unpushed changes.

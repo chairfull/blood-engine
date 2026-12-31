@@ -1,0 +1,558 @@
+// Fast joint evaluation + shared quantised pose cache.
+//
+// The reference path (gltf_joint_matrices, skin.blood) is f64 and
+// allocates a heap Mat4 per node and per joint, clones rest
+// quaternions, linear-scans channel keys and slerps with trig --
+// per instance per frame. Measured on the R9 machine that was
+// joints-cpu 6.9 ms at crowd n=100 and 15.3 ms at n=500
+// (CesiumMan: 22 nodes, 19 joints, 57 channels x 48 keys, 2 s
+// clip), i.e. ~30 us per instance, most of it allocation and
+// channel sampling, not matrix maths.
+//
+// This path, in order of value:
+//  1. Shared pose cache. Every crowd/NPC instance plays the same
+//     clip, so phase is quantised into buckets (one bucket per
+//     1/60 s of clip, capped at 240 buckets) and each bucket's
+//     joint matrices are evaluated once, ever, into ready-to-
+//     upload little-endian bytes. A cache hit is one slice handed
+//     to write_buffer: no evaluation, no conversion, no alloc.
+//     Quantisation error: the pose is sampled at the bucket
+//     centre, so animation time is off by at most half a bucket
+//     -- <= 1/120 s (8.3 ms) for clips up to 4 s, growing as
+//     duration/(2*240) for longer clips. At 60 fps a bucket is
+//     one frame of phase, so motion does not step; each instance
+//     just carries a constant sub-frame phase offset (NPCs whose
+//     phase advances at non-60 Hz rates may repeat/skip a bucket,
+//     a <= half-frame timing jitter). Cache memory is
+//     buckets * joints * 64 B (CesiumMan 120*19*64 = 146 KiB;
+//     a 143-joint model at the 240 cap = 2.1 MiB). The cache is
+//     per-JointPrep and never invalidated: a new model or clip
+//     means a new joint_prep, which is what the GPU paths do at
+//     open/render start.
+//  2. Flat f32 evaluation for cache misses (and any uncached
+//     caller): rest pose, channels and inverse-binds flattened
+//     once at prep; scratch buffers reused, zero allocation per
+//     eval; channel keys binary-searched; parent order resolved
+//     once at prep (topological), not a fixpoint rescan per eval.
+//  3. Affine-only matrix multiply (3x4, bottom row assumed
+//     0,0,0,1 -- true for glTF node/inverse-bind matrices):
+//     36 multiplies instead of the generic 4x4's 64, unrolled
+//     over columns with locals.
+//
+// Correctness oracle is the reference path: joint_eval_f32 must
+// match gltf_joint_matrices within 1e-4 per element (f32 vs f64)
+// at the same time t; the cache adds only the documented
+// half-bucket time quantisation on top.
+namespace atrium
+
+// One bucket per 1/60 s of clip, at most this many buckets.
+const JOINT_MAX_BUCKETS: u64 = 240
+
+pub struct JointPrep {
+    node_count: u64
+    joint_count: u64
+    duration: f64
+    buckets: u64
+    // Topological node order (parents first); nodes in a parent
+    // cycle or under a missing parent are in `bad` and stay
+    // identity, matching the reference fixpoint.
+    order: Vec<u64>
+    bad: Vec<u64>
+    parent: Vec<i64>
+    has_matrix: Vec<bool>
+    rest_t: Vec<f32>
+    rest_q: Vec<f32>
+    rest_s: Vec<f32>
+    rest_matrix: Vec<f32>
+    // Flattened channels, original order preserved (a later
+    // channel on the same node/path wins, as in the reference).
+    // path: 0 translation, 1 rotation, 2 scale.
+    chan_node: Vec<u64>
+    chan_path: Vec<u64>
+    chan_start: Vec<u64>
+    chan_vstart: Vec<u64>
+    chan_keys: Vec<u64>
+    chan_times: Vec<f64>
+    chan_values: Vec<f32>
+    skin_node: Vec<u64>
+    inverse_bind: Vec<f32>
+    // Scratch, reused by every eval.
+    lt: Vec<f32>
+    lq: Vec<f32>
+    ls: Vec<f32>
+    world: Vec<f32>
+    local: Vec<f32>
+    parent_mat: Vec<f32>
+    // Pose cache: buckets * joint_count * 64 bytes, LE f32
+    // column-major matrices, ready for write_buffer.
+    cache_bytes: Vec<u8>
+    cache_valid: Vec<bool>
+    hits: u64
+    misses: u64
+}
+
+pub fn joint_prep_empty() -> JointPrep {
+    joint_prep(model_empty())
+}
+
+pub fn joint_prep(model: GltfModel) -> JointPrep {
+    let n = model.nodes.len()
+    let jc = model.skin_joints.len()
+    let buckets = if model.duration > 0.0 {
+        let want = (model.duration * 60.0).ceil().to_u64()
+        std.num.min(std.num.max(want, 1u64), JOINT_MAX_BUCKETS)
+    } else { 1u64 }
+    let prep = JointPrep {
+        node_count: n,
+        joint_count: jc,
+        duration: model.duration,
+        buckets: buckets,
+        order: Vec.new<u64>(),
+        bad: Vec.new<u64>(),
+        parent: Vec.with_capacity<i64>(n),
+        has_matrix: Vec.with_capacity<bool>(n),
+        rest_t: Vec.with_capacity<f32>(n * 3u64),
+        rest_q: Vec.with_capacity<f32>(n * 4u64),
+        rest_s: Vec.with_capacity<f32>(n * 3u64),
+        rest_matrix: Vec.with_capacity<f32>(n * 16u64),
+        chan_node: Vec.new<u64>(),
+        chan_path: Vec.new<u64>(),
+        chan_start: Vec.new<u64>(),
+        chan_vstart: Vec.new<u64>(),
+        chan_keys: Vec.new<u64>(),
+        chan_times: Vec.new<f64>(),
+        chan_values: Vec.new<f32>(),
+        skin_node: Vec.with_capacity<u64>(jc),
+        inverse_bind: Vec.with_capacity<f32>(jc * 16u64),
+        lt: Vec.filled<f32>(n * 3u64, 0.0f32),
+        lq: Vec.filled<f32>(n * 4u64, 0.0f32),
+        ls: Vec.filled<f32>(n * 3u64, 1.0f32),
+        world: Vec.filled<f32>(n * 16u64, 0.0f32),
+        local: Vec.filled<f32>(16u64, 0.0f32),
+        parent_mat: Vec.filled<f32>(16u64, 0.0f32),
+        cache_bytes: Vec.filled<u8>(buckets * jc * 64u64, 0u8),
+        cache_valid: Vec.filled<bool>(buckets, false),
+        hits: 0u64,
+        misses: 0u64,
+    }
+    for node in model.nodes {
+        prep.parent.push(node.parent)
+        prep.has_matrix.push(node.has_matrix)
+        prep.rest_t.push(node.rest_t.x.to_f32())
+        prep.rest_t.push(node.rest_t.y.to_f32())
+        prep.rest_t.push(node.rest_t.z.to_f32())
+        for c in 0..4u64 {
+            let q = if c < node.rest_q.len() {
+                node.rest_q[c] } else { 0.0 }
+            prep.rest_q.push(q.to_f32())
+        }
+        prep.rest_s.push(node.rest_s.x.to_f32())
+        prep.rest_s.push(node.rest_s.y.to_f32())
+        prep.rest_s.push(node.rest_s.z.to_f32())
+        for c in 0..16u64 {
+            let m = if c < node.rest_matrix.m.len() {
+                node.rest_matrix.m[c] } else { 0.0 }
+            prep.rest_matrix.push(m.to_f32())
+        }
+    }
+    // Topological order once (prep-time fixpoint, same result as
+    // the reference per-eval fixpoint).
+    let done = Vec.filled<bool>(n, false)
+    let remaining = n
+    while remaining > 0u64 {
+        let progressed = false
+        for i in 0..n {
+            if done[i] { continue }
+            let p = prep.parent[i]
+            if p < 0i64
+                || (p.to_u64() < n && done[p.to_u64()]) {
+                done[i] = true
+                prep.order.push(i)
+                remaining = remaining - 1u64
+                progressed = true
+            }
+        }
+        if !progressed { break }
+    }
+    for i in 0..n {
+        if !done[i] { prep.bad.push(i) }
+    }
+    for ch in model.channels {
+        let path = if ch.path == "translation" { 0u64 }
+            else if ch.path == "rotation" { 1u64 }
+            else if ch.path == "scale" { 2u64 }
+            else { 3u64 }
+        let comps = if path == 1u64 { 4u64 } else { 3u64 }
+        if path == 3u64 || ch.node >= n || ch.comps != comps
+            || ch.times.len() == 0u64
+            || ch.values.len() < ch.times.len() * comps {
+            continue
+        }
+        prep.chan_node.push(ch.node)
+        prep.chan_path.push(path)
+        prep.chan_start.push(prep.chan_times.len())
+        prep.chan_vstart.push(prep.chan_values.len())
+        prep.chan_keys.push(ch.times.len())
+        for t in ch.times { prep.chan_times.push(t) }
+        for v in ch.values { prep.chan_values.push(v.to_f32()) }
+    }
+    for j in 0..jc {
+        // Out-of-range skin node: identity world (the reference
+        // would index-panic; prep clamps instead).
+        prep.skin_node.push(std.num.min(model.skin_joints[j],
+            if n > 0u64 { n - 1u64 } else { 0u64 }))
+        for c in 0..16u64 {
+            let m = if j < model.inverse_bind.len()
+                && c < model.inverse_bind[j].m.len() {
+                model.inverse_bind[j].m[c]
+            } else if c == 0u64 || c == 5u64 || c == 10u64
+                || c == 15u64 { 1.0 } else { 0.0 }
+            prep.inverse_bind.push(m.to_f32())
+        }
+    }
+    prep
+}
+
+// Quantised phase bucket for time t (looped over the clip).
+pub fn joint_bucket(prep: JointPrep, t: f64) -> u64 {
+    if prep.duration <= 0.0 || prep.buckets <= 1u64 { return 0u64 }
+    let looped = t - (t / prep.duration).floor() * prep.duration
+    let b = (looped / prep.duration
+        * prep.buckets.to_f64()).floor().to_u64()
+    std.num.min(b, prep.buckets - 1u64)
+}
+
+// Centre time of a bucket: the time its cached pose is sampled at.
+pub fn joint_bucket_time(prep: JointPrep, bucket: u64) -> f64 {
+    if prep.duration <= 0.0 { return 0.0 }
+    (bucket.to_f64() + 0.5) / prep.buckets.to_f64() * prep.duration
+}
+
+// out = a * b for affine column-major 4x4 slices (bottom rows
+// assumed 0,0,0,1 and written as such). a and out may not alias;
+// b is read through locals column by column.
+fn mul_affine(mut out: Vec<f32>, out_at: u64,
+    a: Vec<f32>, a_at: u64, b: Vec<f32>, b_at: u64) {
+    let a0 = a[a_at]; let a1 = a[a_at + 1u64]; let a2 = a[a_at + 2u64]
+    let a4 = a[a_at + 4u64]; let a5 = a[a_at + 5u64]
+    let a6 = a[a_at + 6u64]
+    let a8 = a[a_at + 8u64]; let a9 = a[a_at + 9u64]
+    let a10 = a[a_at + 10u64]
+    let a12 = a[a_at + 12u64]; let a13 = a[a_at + 13u64]
+    let a14 = a[a_at + 14u64]
+    for c in 0..4u64 {
+        let bx = b[b_at + c * 4u64]
+        let by = b[b_at + c * 4u64 + 1u64]
+        let bz = b[b_at + c * 4u64 + 2u64]
+        out[out_at + c * 4u64] = a0 * bx + a4 * by + a8 * bz
+        out[out_at + c * 4u64 + 1u64] = a1 * bx + a5 * by + a9 * bz
+        out[out_at + c * 4u64 + 2u64] = a2 * bx + a6 * by + a10 * bz
+        out[out_at + c * 4u64 + 3u64] = 0.0f32
+    }
+    out[out_at + 12u64] = out[out_at + 12u64] + a12
+    out[out_at + 13u64] = out[out_at + 13u64] + a13
+    out[out_at + 14u64] = out[out_at + 14u64] + a14
+    out[out_at + 15u64] = 1.0f32
+}
+
+// Sample channel ci at looped time t into lt/lq/ls. Binary search
+// over keys; rotation slerps (nlerp when near-parallel, matching
+// the reference threshold), translation/scale lerp.
+fn joint_sample_channel(mut prep: JointPrep, ci: u64, t: f64) {
+    let start = prep.chan_start[ci]
+    let keys = prep.chan_keys[ci]
+    let path = prep.chan_path[ci]
+    let comps = if path == 1u64 { 4u64 } else { 3u64 }
+    let node = prep.chan_node[ci]
+    // Find key i with times[i] <= t < times[i+1], clamped.
+    let i: u64 = 0
+    let f: f64 = 0.0
+    if t <= prep.chan_times[start] {
+        i = 0u64
+    } else if t >= prep.chan_times[start + keys - 1u64] {
+        i = keys - 1u64
+    } else {
+        let lo: u64 = 0
+        let hi = keys - 1u64
+        while hi - lo > 1u64 {
+            let mid = (lo + hi) / 2u64
+            if prep.chan_times[start + mid] <= t {
+                lo = mid
+            } else {
+                hi = mid
+            }
+        }
+        i = lo
+        let t0 = prep.chan_times[start + i]
+        let t1 = prep.chan_times[start + i + 1u64]
+        f = if t1 > t0 { (t - t0) / (t1 - t0) } else { 0.0 }
+    }
+    let ebase = prep.chan_vstart[ci]
+    if path == 1u64 {
+        let ax = prep.chan_values[ebase + i * 4u64]
+        let ay = prep.chan_values[ebase + i * 4u64 + 1u64]
+        let az = prep.chan_values[ebase + i * 4u64 + 2u64]
+        let aw = prep.chan_values[ebase + i * 4u64 + 3u64]
+        let qx = ax; let qy = ay; let qz = az; let qw = aw
+        if f > 0.0 && i + 1u64 < keys {
+            let bx = prep.chan_values[ebase + (i + 1u64) * 4u64]
+            let by = prep.chan_values[ebase + (i + 1u64) * 4u64 + 1u64]
+            let bz = prep.chan_values[ebase + (i + 1u64) * 4u64 + 2u64]
+            let bw = prep.chan_values[ebase + (i + 1u64) * 4u64 + 3u64]
+            let dot = (ax * bx + ay * by + az * bz + aw * bw).to_f64()
+            let sign: f64 = if dot < 0.0 { -1.0 } else { 1.0 }
+            let ad = if dot < 0.0 { -dot } else { dot }
+            let wa: f64 = 1.0 - f
+            let wb: f64 = sign * f
+            if ad <= 0.9995 {
+                let theta = ad.clamp(-1.0, 1.0).acos()
+                let s = theta.sin()
+                if s > 0.000001 {
+                    wa = ((1.0 - f) * theta).sin() / s
+                    wb = sign * (f * theta).sin() / s
+                }
+            }
+            qx = (wa * ax.to_f64() + wb * bx.to_f64()).to_f32()
+            qy = (wa * ay.to_f64() + wb * by.to_f64()).to_f32()
+            qz = (wa * az.to_f64() + wb * bz.to_f64()).to_f32()
+            qw = (wa * aw.to_f64() + wb * bw.to_f64()).to_f32()
+            let l = (qx * qx + qy * qy + qz * qz + qw * qw).sqrt()
+            if l > 0.000001f32 {
+                let inv = 1.0f32 / l
+                qx = qx * inv; qy = qy * inv
+                qz = qz * inv; qw = qw * inv
+            }
+        }
+        prep.lq[node * 4u64] = qx
+        prep.lq[node * 4u64 + 1u64] = qy
+        prep.lq[node * 4u64 + 2u64] = qz
+        prep.lq[node * 4u64 + 3u64] = qw
+    } else {
+        for c in 0..comps {
+            let a = prep.chan_values[ebase + i * comps + c]
+            let v = if f > 0.0 && i + 1u64 < keys {
+                let b = prep.chan_values[ebase + (i + 1u64) * comps + c]
+                (a.to_f64() + (b.to_f64() - a.to_f64()) * f).to_f32()
+            } else { a }
+            if path == 0u64 {
+                prep.lt[node * 3u64 + c] = v
+            } else {
+                prep.ls[node * 3u64 + c] = v
+            }
+        }
+    }
+}
+
+// Evaluate joint matrices at exact time t (looped) into
+// out[0..joint_count*16], f32 column-major. Zero allocation;
+// scratch lives in prep. Matches gltf_joint_matrices to 1e-4.
+pub fn joint_eval_f32(mut prep: JointPrep, t: f64,
+    mut out: Vec<f32>) {
+    let n = prep.node_count
+    for i in 0..(n * 3u64) { prep.lt[i] = prep.rest_t[i] }
+    for i in 0..(n * 4u64) { prep.lq[i] = prep.rest_q[i] }
+    for i in 0..(n * 3u64) { prep.ls[i] = prep.rest_s[i] }
+    let looped = if prep.duration > 0.0 {
+        t - (t / prep.duration).floor() * prep.duration
+    } else { 0.0 }
+    for ci in 0..prep.chan_node.len() {
+        joint_sample_channel(mut prep, ci, looped)
+    }
+    // Bad nodes (parent cycle/missing) stay identity.
+    for i in prep.bad {
+        for c in 0..16u64 { prep.world[i * 16u64 + c] = 0.0f32 }
+        prep.world[i * 16u64] = 1.0f32
+        prep.world[i * 16u64 + 5u64] = 1.0f32
+        prep.world[i * 16u64 + 10u64] = 1.0f32
+        prep.world[i * 16u64 + 15u64] = 1.0f32
+    }
+    for i in prep.order {
+        if prep.has_matrix[i] {
+            for c in 0..16u64 {
+                prep.local[c] = prep.rest_matrix[i * 16u64 + c]
+            }
+        } else {
+            trs_f32(mut prep.local, 0u64,
+                prep.lt[i * 3u64], prep.lt[i * 3u64 + 1u64],
+                prep.lt[i * 3u64 + 2u64],
+                prep.lq[i * 4u64], prep.lq[i * 4u64 + 1u64],
+                prep.lq[i * 4u64 + 2u64], prep.lq[i * 4u64 + 3u64],
+                prep.ls[i * 3u64], prep.ls[i * 3u64 + 1u64],
+                prep.ls[i * 3u64 + 2u64])
+        }
+        let p = prep.parent[i]
+        if p < 0i64 {
+            for c in 0..16u64 {
+                prep.world[i * 16u64 + c] = prep.local[c]
+            }
+        } else {
+            for c in 0..16u64 {
+                prep.parent_mat[c] =
+                    prep.world[p.to_u64() * 16u64 + c]
+            }
+            mul_affine(mut prep.world, i * 16u64,
+                prep.parent_mat, 0u64, prep.local, 0u64)
+        }
+    }
+    for j in 0..prep.joint_count {
+        if n == 0u64 {
+            for c in 0..16u64 {
+                out[j * 16u64 + c] =
+                    prep.inverse_bind[j * 16u64 + c]
+            }
+        } else {
+            mul_affine(mut out, j * 16u64,
+                prep.world, prep.skin_node[j] * 16u64,
+                prep.inverse_bind, j * 16u64)
+        }
+    }
+}
+
+// Quantised pose for time t as (offset, len) into
+// prep.cache_bytes: joint_count * 64 bytes of LE f32 matrices,
+// ready to hand to write_buffer as a slice. Evaluates and fills
+// the bucket on a miss; a hit is pure bookkeeping.
+pub fn joint_pose_bytes(mut prep: JointPrep, t: f64) -> (u64, u64) {
+    let bucket = joint_bucket(prep, t)
+    let len = prep.joint_count * 64u64
+    let off = bucket * len
+    if prep.cache_valid[bucket] {
+        prep.hits = prep.hits + 1u64
+        return (off, len)
+    }
+    prep.misses = prep.misses + 1u64
+    let eval_out = Vec.filled<f32>(prep.joint_count * 16u64, 0.0f32)
+    joint_eval_f32(mut prep, joint_bucket_time(prep, bucket),
+        mut eval_out)
+    for k in 0..(prep.joint_count * 16u64) {
+        let bits = eval_out[k].to_bits()
+        let at = off + k * 4u64
+        prep.cache_bytes[at] = (bits & 255u32).to_u8()
+        prep.cache_bytes[at + 1u64] = ((bits >> 8u32) & 255u32).to_u8()
+        prep.cache_bytes[at + 2u64] = ((bits >> 16u32) & 255u32).to_u8()
+        prep.cache_bytes[at + 3u64] = ((bits >> 24u32) & 255u32).to_u8()
+    }
+    prep.cache_valid[bucket] = true
+    (off, len)
+}
+
+// ---- Tests -------------------------------------------------------
+
+fn joint_test_model() -> GltfModel {
+    let model = model_empty()
+    model.duration = 2.0
+    model.nodes.push(GltfNode {
+        parent: -1i64, children: [1u64],
+        rest_t: v3(0.0, 1.0, 0.0), rest_q: [0.0, 0.0, 0.0, 1.0],
+        rest_s: v3(1.0, 1.0, 1.0), rest_matrix: mat_identity(),
+        has_matrix: false, mesh: -1i64, skin: -1i64,
+    })
+    model.nodes.push(GltfNode {
+        parent: 0i64, children: [2u64],
+        rest_t: v3(0.5, 0.25, 0.0), rest_q: [0.0, 0.0, 0.0, 1.0],
+        rest_s: v3(1.0, 1.0, 1.0), rest_matrix: mat_identity(),
+        has_matrix: false, mesh: -1i64, skin: -1i64,
+    })
+    model.nodes.push(GltfNode {
+        parent: 1i64, children: Vec.new<u64>(),
+        rest_t: v3(0.0, 0.75, 0.1), rest_q: [0.0, 0.0, 0.0, 1.0],
+        rest_s: v3(1.0, 1.0, 1.0), rest_matrix: mat_identity(),
+        has_matrix: false, mesh: -1i64, skin: -1i64,
+    })
+    // Node 1 rotation: identity -> 90 deg about Z -> identity.
+    let s45 = 0.7071067811865476
+    model.channels.push(GltfChannel {
+        node: 1u64, path: "rotation",
+        times: [0.0, 1.0, 2.0],
+        values: [0.0, 0.0, 0.0, 1.0,
+            0.0, 0.0, s45, s45,
+            0.0, 0.0, 0.0, 1.0],
+        comps: 4u64,
+    })
+    // Node 2 translation swing, node 0 slight scale pulse.
+    model.channels.push(GltfChannel {
+        node: 2u64, path: "translation",
+        times: [0.0, 0.5, 1.5, 2.0],
+        values: [0.0, 0.75, 0.1,
+            0.3, 0.8, -0.2,
+            -0.3, 0.7, 0.2,
+            0.0, 0.75, 0.1],
+        comps: 3u64,
+    })
+    model.channels.push(GltfChannel {
+        node: 0u64, path: "scale",
+        times: [0.0, 2.0],
+        values: [1.0, 1.0, 1.0, 1.1, 0.95, 1.0],
+        comps: 3u64,
+    })
+    model.skin_joints.push(0u64)
+    model.skin_joints.push(1u64)
+    model.skin_joints.push(2u64)
+    model.inverse_bind.push(mat_identity())
+    model.inverse_bind.push(mat_trs(v3(-0.5, -1.25, 0.0),
+        [0.0, 0.0, 0.0, 1.0], v3(1.0, 1.0, 1.0)))
+    model.inverse_bind.push(mat_trs(v3(0.0, -2.0, -0.1),
+        [0.0, s45, 0.0, s45], v3(1.0, 1.0, 1.0)))
+    model
+}
+
+test "joint_eval_f32 matches reference joint matrices to 1e-4" {
+    let model = joint_test_model()
+    let prep = joint_prep(model)
+    let out = Vec.filled<f32>(48u64, 0.0f32)
+    for t in [0.0f64, 0.37, 0.5, 1.0, 1.83, 2.5, 5.25] {
+        let reference = gltf_joint_matrices(model, t)
+        joint_eval_f32(mut prep, t, mut out)
+        assert reference.len() == 3u64
+        for j in 0..3u64 {
+            for c in 0..16u64 {
+                let diff = (out[j * 16u64 + c].to_f64()
+                    - reference[j].m[c]).abs()
+                assert diff < 0.0001
+            }
+        }
+    }
+}
+
+test "pose cache quantises phase, hits, and wraps" {
+    let model = joint_test_model()
+    let prep = joint_prep(model)
+    // 2 s clip at one bucket per 1/60 s.
+    assert prep.buckets == 120u64
+    assert prep.joint_count == 3u64
+    let (off_a, len_a) = joint_pose_bytes(mut prep, 0.501)
+    assert len_a == 192u64
+    assert prep.misses == 1u64 && prep.hits == 0u64
+    // Same bucket (width 1/60 s): hit, identical slice.
+    let (off_b, _len_b) = joint_pose_bytes(mut prep, 0.509)
+    assert off_b == off_a
+    assert prep.misses == 1u64 && prep.hits == 1u64
+    // One clip later wraps to the same bucket: hit.
+    let (off_c, _len_c) = joint_pose_bytes(mut prep, 2.501)
+    assert off_c == off_a
+    assert prep.hits == 2u64
+    // A different phase is a miss with a different slice.
+    let (off_d, _len_d) = joint_pose_bytes(mut prep, 0.60)
+    assert off_d != off_a
+    assert prep.misses == 2u64
+    // Cached bytes are exactly the fast eval at the bucket centre.
+    let bucket = joint_bucket(prep, 0.501)
+    let centre = joint_bucket_time(prep, bucket)
+    let out = Vec.filled<f32>(48u64, 0.0f32)
+    joint_eval_f32(mut prep, centre, mut out)
+    for k in 0..48u64 {
+        let at = off_a + k * 4u64
+        let bits = prep.cache_bytes[at].to_u32()
+            | (prep.cache_bytes[at + 1u64].to_u32() << 8u32)
+            | (prep.cache_bytes[at + 2u64].to_u32() << 16u32)
+            | (prep.cache_bytes[at + 3u64].to_u32() << 24u32)
+        assert bits == out[k].to_bits()
+    }
+    // Quantisation time error is at most half a bucket.
+    for t in [0.0f64, 0.13, 0.501, 0.999, 1.5, 1.99] {
+        let err = (joint_bucket_time(prep, joint_bucket(prep, t))
+            - t).abs()
+        assert err <= prep.duration
+            / (2.0 * prep.buckets.to_f64()) + 0.0000001
+    }
+}

@@ -1,7 +1,9 @@
 # Play — window, input, fixed-step loop
 
 ```sh
-./bin/cannibal play                      # 1920x1080, terrain/demo.stamps
+./bin/cannibal play                      # 1920x1080, 20 NPCs, terrain/demo.stamps
+./bin/cannibal play --npcs 0             # old empty scene, no asset load
+./bin/cannibal play --npcs 50 --npc-asset asset.atrium-asset
 ./bin/cannibal play terrain/demo.stamps 1280 720
 ./bin/cannibal play --uncapped           # Immediate/Mailbox present, no pacing
 ./bin/cannibal replay                    # headless proof, no display
@@ -19,8 +21,43 @@ rendering presents every frame through a bgpu surface
 (Vulkan/GL, MSAA 4x when the surface format offers it, Fifo
 present preferred). Scene: stamp terrain (256 tile, stride 1,
 ~130k baked-colour tris) + plaza set x4 on the pad; eye height
-1.7 m over `tile_sample`. No character/collision yet — the
-player is a camera that follows terrain height.
+1.7 m over `tile_sample`. No player character/collision yet —
+the player is a camera that follows terrain height.
+
+## NPCs in play (`src/npc.blood`)
+
+`--npcs N` (default 20, `--npcs 0` = old behaviour) spawns
+CesiumMan characters (`--npc-asset`, `.glb` or baked
+`.atrium-asset` via `load_any`; default `assets/CesiumMan.glb`)
+walking nav paths over the play tile's walkable mask
+(docs/NAV.md). Groups, not solo wanderers: pairs by default,
+every third group a trio. The leader owns the goal; companions
+path to a formation offset of it (0.95 m right/behind, mirrored
+for the third), walk slightly faster to keep up, and follow the
+leader if they arrive early and it is still far off. On leader
+arrival the group picks a new goal. Steering is
+`nav_agent_next_velocity` + `nav_avoidance_velocity` neighbour
+repulsion; y grounds to `tile_sample`, yaw faces travel
+(model forward +Z), animation phase is per-NPC and advances
+with speed. Exit line adds `npcs=`/`npc-arrivals=`; frame
+stats format otherwise unchanged.
+
+Spawn/goal choice is reachability-checked, never assumed: the
+demo mask's town pad does not connect to the road component at
+256²/512² (NAV.md), so candidates are random walkable cells
+biased toward the player spawn and a goal is accepted only
+when `nav_find_path` returns cost >= 0 (45-220 m from the
+leader, at most 8 A* checks per pick, widening anchor radius).
+NPCs therefore live on the road/valley component near spawn,
+not on the pad — the bake threshold is the knob if that must
+change, not the pathfinder. One seeded LCG (seed 12345) drives
+spawn/goals/speed/phase: same tile + seed, same walk.
+
+GPU: NPCs draw through the crowd dynamic-offset windows
+(one globals slot + one 160-joint window per NPC, joints
+evaluated per frame from phase, real albedo/eye textures).
+No shadow pass in play yet — NPCs cast nothing. Software
+replay shots do not draw NPCs (sim + expects only).
 
 ## How the window works (no bgpu_window)
 
@@ -33,8 +70,8 @@ failure. XWayland serves KDE/Wayland sessions. Native Wayland,
 gamepad, and key rebinding are later slices behind the same
 `WinInput` shape. `src/gpu.blood` (`gpu_play_*`) is the only
 bgpu-naming present path; it reuses the shot shader/pipelines,
-set triangles only, non-sRGB surface format preferred (the
-shader already tonemaps).
+set triangles + NPC character draws, non-sRGB surface format
+preferred (the shader already tonemaps).
 
 ## Headless proof: replay
 
@@ -43,16 +80,23 @@ renders software shots from the player's eye — the proof that
 runs with no display:
 
 ```
+npcs 6 12345               # spawn NPC pairs/trios, seed
 shot play-start.png
 input W --ticks 240        # combos W+D, W+SHIFT; NONE
 expect dist ~ 24           # x z yaw pitch dist height ticks
 look 320 -20               # mouse pixels, one step
 expect yaw ~ 0.8           # ops > < ~  (~ = +-0.75)
-step 60
+step 3600                  # NPCs step every tick too
+expect npc-dist > 40       # npcs npc-dist npc-arrivals
+expect npc-arrivals > 0    # npc-pair-gap npc-goal-left
+expect npc-pair-gap < 12
 ```
 
-`./bin/cannibal replay` runs the built-in script
-(start/mid/end shots + expects, nonzero exit on failure);
+`./bin/cannibal replay` runs the built-in script (NPC spawn,
+start/mid/end shots, walk/look/run, 3600 NPC ticks, expects
+incl. leader arrival + pair gap; nonzero exit on failure).
+Replay's tile is 512², so NPC spawn/goal cells differ from
+play's 256² grid but are deterministic per seed;
 `./bin/cannibal replay script.txt [doc]` runs a file.
 
 `play [doc] [w] [h] [frames]` with frames > 0 is the
@@ -72,4 +116,9 @@ multiple 60 Hz ticks per presented frame). Replay: 4/4 expects
 PASS, start/mid/end shots inspected. Generic build: 0 AVX ymm.
 The R9 number that matters is the interactive `frame-mean`
 line from `./bin/cannibal play` on the FX-6300 + R9 200
-machine, plus whether WASD/mouse/Esc feel right.
+machine, plus whether WASD/mouse/Esc feel right. NPC slice:
+no VM render/bench by user call — R9 verdict owed on
+`./bin/cannibal play` (20 NPCs default), `--npcs 0` (old
+scene), and `--npcs 50`; check pairs walking together on the
+road/valley, facing, grounding, and the exit `frame-mean`
+against the `--npcs 0` line.

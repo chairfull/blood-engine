@@ -2,6 +2,21 @@ name: Build Cannibal (generic CPU)
 on:
   push:
     branches: [main]
+    # bin/** deliberately absent: the bot commit below touches only
+    # bin/cannibal, so it cannot retrigger this workflow. Belt and
+    # braces: the commit also says [skip ci], and pushes made with
+    # GITHUB_TOKEN never start new workflow runs anyway.
+    paths:
+      - "src/**"
+      - "vendor/**"
+      - "terrain/**"
+      - "assets/**"
+      - "package.blood"
+      - "package.lock"
+      - "workspace.blood"
+      - "build.sh"
+      - "README.md"
+      - ".github/workflows/build.yml"
   workflow_dispatch:
 permissions:
   contents: write
@@ -14,6 +29,17 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+        with:
+          lfs: true
+      # Blood's cache lives outside the checkout (~/.cache/blood).
+      # The workspace path is the same on every runner, so restoring
+      # the cache restores this checkout's warm store too. Keyed on
+      # the lockfile; restore-keys falls back to the last cache.
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/blood
+          key: blood-cache-${{ hashFiles('package.lock', 'workspace.blood') }}
+          restore-keys: blood-cache-
       - name: Install Blood 0.0.26
         run: |
           curl -fsSL -o blood.tar.gz https://github.com/anomalyco/blood/releases/download/v0.0.26/blood-0.0.26-linux-x86_64.tar.gz
@@ -27,6 +53,11 @@ jobs:
           BLOOD_CPU=generic timeout 900 blood build --release -o cannibal
           ls -la cannibal
           file cannibal
+          # Generic floor: no AVX (ymm) instructions.
+          if objdump -d cannibal | grep -qw ymm; then
+            echo "FAIL: ymm instructions in generic build" >&2
+            exit 1
+          fi
       - name: Smoke shot
         run: timeout 120 ./cannibal shot-terrain smoke.png
       - name: Package
@@ -45,3 +76,30 @@ jobs:
             --title "Cannibal latest (generic CPU)" \
             --notes "Rolling build from main ${{ github.sha }}. Generic x86-64, no AVX2 required." \
             --prerelease
+      # Commit the same binary to bin/cannibal (LFS) so a plain
+      # `git pull` gets a runnable generic build; nobody builds it
+      # locally. Runs last: a push failure here must not block the
+      # release above, but it still fails the job loudly.
+      # Auth is the checkout's GITHUB_TOKEN (contents: write above,
+      # persist-credentials default). No deploy key: a deploy-key
+      # push WOULD retrigger workflows and needs a stored secret.
+      - name: Commit bin/cannibal
+        run: |
+          git lfs install --local
+          git fetch origin main
+          if [ "$(git rev-parse origin/main)" != "${{ github.sha }}" ]; then
+            echo "main moved during build; newer run owns bin/cannibal"
+            exit 0
+          fi
+          mkdir -p bin
+          cp cannibal bin/cannibal
+          chmod +x bin/cannibal
+          git add bin/cannibal
+          if git diff --cached --quiet; then
+            echo "bin/cannibal already current (bit-identical build)"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "bin: cannibal generic from ${{ github.sha }} [skip ci]"
+          git push origin "HEAD:main"

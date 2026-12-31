@@ -155,9 +155,9 @@ one shadow draw + one main draw, model matrix in a globals
 dynamic-offset slot, joint matrices in their own 160-matrix
 uniform window selected by dynamic offset (one shared window
 rewritten between draws in a submit would show the last write
-everywhere). Per frame the CPU evaluates every instance's joint
-matrices and uploads only the model's real joints
-(CesiumMan 19 joints = 1216 B/instance); that cost is inside
+everywhere). Per frame the CPU uploads only the model's real joints
+(CesiumMan 19 joints = 1216 B/instance) from a shared quantised
+pose cache (`src/joints.blood`, below); that cost is inside
 the frame timing and printed separately (`joints-cpu`), next to
 `encode` (command encode + submit) and `wait` (poll to GPU
 completion), so the scaling split — CPU joints vs draw-call
@@ -198,3 +198,57 @@ polling, retest Esc/Q. Crowd first
 run failed validation: joints bound whole-buffer (n*10240 B)
 exceeding 16 KiB uniform limit; binding is now window-sized,
 dynamic offsets select instances. Retest crowd scaling on R9.
+
+## Joints-CPU optimisation (pose cache + flat f32 eval)
+
+R9 crowd numbers that motivated it: n=100 frame 13.7 ms
+(joints-cpu 6.9), n=500 frame 32.3 ms (joints-cpu 15.3,
+encode 0.7, wait 16.4). The old path evaluated
+`gltf_joint_matrices` per instance per frame: f64, a heap matrix
+per node/joint, linear channel-key scans, trig slerp -- ~30 us
+per CesiumMan instance (22 nodes, 19 joints, 57 channels).
+
+Now (`src/joints.blood`, used by both `bench-gpu-crowd` and NPC
+play; bench output format and the joints-cpu/encode/wait split
+unchanged):
+
+- Shared pose cache: all instances play one clip, so phase is
+  quantised to one bucket per 1/60 s of clip (cap 240 buckets;
+  CesiumMan's 2 s clip = 120 buckets, 146 KiB). Each bucket is
+  evaluated once ever into ready-to-upload bytes; the warmup
+  frame fills the buckets the crowd spans, timed frames are
+  cache hits plus the 1216 B/instance upload. Error: pose is
+  sampled at the bucket centre, so animation time is off by at
+  most half a bucket (<= 8.3 ms for clips up to 4 s; longer
+  clips `duration/(2*240)`). A bucket is one 60 fps frame of
+  phase, so no visible stepping -- a constant sub-frame phase
+  offset per instance. No other visual change intended.
+- Cache misses use a flat f32 evaluator: rest pose/channels/
+  inverse-binds flattened at prep, scratch reused (zero alloc
+  per eval), binary-search channel keys, parent order resolved
+  once at prep, affine-only (3x4) matrix multiplies. Unit tests
+  pin it to the f64 reference within 1e-4 per matrix element at
+  equal time, plus cache hit/wrap/quantisation behaviour.
+- Expected effect (**estimate, not measured** -- VM renders/
+  benches are not R9 data): joints-cpu at n=500 should fall
+  from 15.3 ms to the cost of 500 small `write_buffer` uploads
+  of 1216 B, plausibly ~0.5-2 ms; frame then dominated by
+  `wait` (16.4 ms GPU vertex/fragment at 500x2 draws), which is
+  the LOD/instancing question, not joints. NPC play
+  (`--npcs 50`) gets the same cache; its per-frame joint cost
+  was 50 reference evals (~1.5 ms at the crowd rate), now hits
+  plus uploads.
+
+Retest on the R9:
+
+```sh
+./bin/cannibal bench-gpu-crowd 100
+./bin/cannibal bench-gpu-crowd 500
+./bin/cannibal play --npcs 50
+```
+
+Compare joints-cpu against 6.9 / 15.3 ms above; encode/wait
+should be unchanged within noise. If joints-cpu is still
+multi-ms at 500, the remaining cost is `write_buffer` itself
+(500 calls) and the next slice is one assembled upload or a
+joint storage buffer, not evaluation.

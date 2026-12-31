@@ -41,6 +41,14 @@ Play: `play` window (X11 + bgpu surface, WASD/mouse, fixed
 60 Hz) walking terrain/plaza; `replay` headless proof;
 see `docs/PLAY.md`.
 
+## Build
+
+`bin/cannibal` is the generic x86-64 build, committed by CI on
+every relevant push to main — pull and run it, no local build
+needed. To build yourself: `./build.sh` (Blood 0.0.26). First
+build in a fresh checkout is cold (~2 min; Blood's store is
+per checkout path, see `AGENTS.md`), rebuilds are seconds.
+
 ## Principle
 
 Engine, game, world, and characters stay separate: engine is generic,

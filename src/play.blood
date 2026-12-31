@@ -4,7 +4,9 @@
 // loop, scripted input in the replay driver (headless proof), and
 // unit tests. Rendering is the existing seam: terrain + plaza set
 // triangles, GPU surface present in the window, software
-// rasteriser for replay shots. See docs/PLAY.md.
+// rasteriser for replay shots. NPCs (src/npc.blood) walk nav
+// paths in pairs/trios; GPU draws them through the crowd
+// dynamic-offset joint windows. See docs/PLAY.md.
 namespace atrium
 
 pub struct Player {
@@ -87,7 +89,8 @@ pub fn play_step(mut p: Player, input: WinInput,
 // trivial for the GPU, the software replay shot pays once) plus
 // the plaza set scaled x4 on the pad as the landmark town front.
 pub fn play_scene(doc: StampDoc, tile: TerrainTile,
-    spawn: Player) -> SceneDraw {
+    spawn: Player, move model: GltfModel,
+    npc_count: u64) -> SceneDraw {
     let eye = play_eye(spawn, tile)
     let tris = terrain_tris(doc, tile, eye, 1u64)
     let pad_x = spawn.x
@@ -115,7 +118,12 @@ pub fn play_scene(doc: StampDoc, tile: TerrainTile,
         ground_albedo: col(0.62, 0.65, 0.70),
         ground_radius: 6.0,
         ground_centre: v3(0.0, 0.0, 0.0),
-        character: .None,
+        // Character mesh/texture shared by every NPC instance;
+        // per-NPC placement/phase arrive per frame. Absent when
+        // --npcs 0 (old behaviour, no asset load).
+        character: if npc_count > 0u64 {
+            .Some(character_draw(move model, 0.5, 0.0))
+        } else { .None },
         hair: Vec.new<Tri>(),
     }
 }
@@ -135,7 +143,10 @@ pub fn play_shot_sw(mut f: Frame, scene: SceneDraw, p: Player,
 //   input W --ticks 180        (combos: W+D, W+SHIFT; NONE)
 //   look 240 -30               (mouse pixels, one step)
 //   step 60                    (no input)
-//   expect dist > 15           (x z yaw pitch dist height ticks)
+//   npcs 6 12345               (spawn NPC pairs/trios, seed)
+//   expect dist > 15           (x z yaw pitch dist height ticks
+//                               npcs npc-dist npc-arrivals
+//                               npc-pair-gap npc-goal-left)
 //   expect z < 150             (ops: > < ~, ~ is +-0.75)
 //
 // Returns (passed, failed). Shots are 960x540 software renders.
@@ -143,7 +154,12 @@ pub fn replay_run(script: str, doc: StampDoc, tile: TerrainTile)
     -> (u64, u64)
     needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
     let player = play_spawn(doc)
-    let scene = play_scene(doc, tile, player)
+    let scene = play_scene(doc, tile, player, model_empty(), 0u64)
+    // NPC world starts empty; `npcs N [seed]` spawns it. Grid
+    // from the replay tile (512), so spawn/goal cells differ
+    // from play's 256 grid but are deterministic per seed.
+    let world = npc_world_from_tile(tile, 0u64,
+        NPC_DEFAULT_SEED, v3(player.x, 0.0, player.z))
     let passed: u64 = 0
     let failed: u64 = 0
     let lines = split_lines(script)
@@ -171,6 +187,7 @@ pub fn replay_run(script: str, doc: StampDoc, tile: TerrainTile)
             input.shift = has_key(keys, "SHIFT")
             for _i in 0..ticks {
                 play_step(mut player, input, tile)
+                npc_world_step(mut world, tile)
             }
             out("replay input ${keys} ticks=${ticks} pos=(${player.x},${player.z}) dist=${player.dist}\n")?
         } else if verb == "look" && words.len() > 2u64 {
@@ -178,14 +195,26 @@ pub fn replay_run(script: str, doc: StampDoc, tile: TerrainTile)
             input.mouse_dx = parse_f64(words[1u64])
             input.mouse_dy = parse_f64(words[2u64])
             play_step(mut player, input, tile)
+            npc_world_step(mut world, tile)
             out("replay look ${words[1u64]} ${words[2u64]} yaw=${player.yaw} pitch=${player.pitch}\n")?
         } else if verb == "step" && words.len() > 1u64 {
             let ticks = parse_u64(words[1u64])
             let input = win_input_new()
             for _i in 0..ticks {
                 play_step(mut player, input, tile)
+                npc_world_step(mut world, tile)
             }
             out("replay step ${ticks} ticks=${player.ticks}\n")?
+        } else if verb == "npcs" && words.len() > 1u64 {
+            let count = parse_u64(words[1u64])
+            let seed = if words.len() > 2u64 {
+                parse_u64(words[2u64]) } else { NPC_DEFAULT_SEED }
+            world = npc_world_from_tile(tile, count, seed,
+                v3(player.x, 0.0, player.z))
+            let first = if world.npcs.is_empty() {
+                "none" } else {
+                "(${world.npcs[0u64].pos.x},${world.npcs[0u64].pos.z})->(${world.npcs[0u64].goal.x},${world.npcs[0u64].goal.z})" }
+            out("replay npcs count=${world.npcs.len()} seed=${seed} goals=${world.goals_picked} npc0=${first}\n")?
         } else if verb == "expect" && words.len() > 3u64 {
             let field = words[1u64]
             let op = words[2u64]
@@ -199,6 +228,21 @@ pub fn replay_run(script: str, doc: StampDoc, tile: TerrainTile)
                     tile_sample(tile, player.x, player.z) }
                 else if field == "ticks" {
                     player.ticks.to_f64() }
+                else if field == "npcs" {
+                    world.npcs.len().to_f64() }
+                else if field == "npc-dist" {
+                    if world.npcs.is_empty() { 0.0 }
+                    else { world.npcs[0u64].dist } }
+                else if field == "npc-arrivals" {
+                    world.arrivals.to_f64() }
+                else if field == "npc-pair-gap" {
+                    npc_pair_gap(world) }
+                else if field == "npc-goal-left" {
+                    if world.npcs.is_empty() { 0.0 }
+                    else {
+                        let a = world.npcs[0u64].agent
+                        nav_agent_distance_left(a,
+                            world.npcs[0u64].pos) } }
                 else { 0.0 }
             let ok = if op == ">" { got > want }
                 else if op == "<" { got < want }
@@ -214,7 +258,7 @@ pub fn replay_run(script: str, doc: StampDoc, tile: TerrainTile)
             out("replay unknown line: ${line} FAIL\n")?
         }
     }
-    out("replay done ticks=${player.ticks} pos=(${player.x},${player.z}) yaw=${player.yaw} dist=${player.dist} expect pass=${passed} fail=${failed}\n")?
+    out("replay done ticks=${player.ticks} pos=(${player.x},${player.z}) yaw=${player.yaw} dist=${player.dist} npcs=${world.npcs.len()} npc-arrivals=${world.arrivals} expect pass=${passed} fail=${failed}\n")?
     (passed, failed)
 }
 
@@ -275,7 +319,7 @@ pub fn split_words(line: str) -> Vec<str> {
 
 // Built-in proof script: walk to the plaza, look right, run on.
 pub fn replay_default_script() -> str {
-    "shot play-start.png\ninput W --ticks 240\nexpect dist ~ 24\nshot play-mid.png\nlook 320 -20\nexpect yaw ~ 0.8\ninput W+SHIFT --ticks 120\nexpect dist ~ 60\nshot play-end.png\nexpect ticks ~ 361\n"
+    "npcs 6 12345\nexpect npcs ~ 6\nshot play-start.png\ninput W --ticks 240\nexpect dist ~ 24\nshot play-mid.png\nlook 320 -20\nexpect yaw ~ 0.8\ninput W+SHIFT --ticks 120\nexpect dist ~ 60\nstep 3600\nexpect npc-dist > 40\nexpect npc-arrivals > 0\nexpect npc-pair-gap < 12\nshot play-end.png\nexpect ticks ~ 3961\n"
 }
 
 // ---- Window loop -------------------------------------------------
@@ -295,7 +339,8 @@ pub fn frame_percentile(times: Vec<f64>, q: f64) -> f64 {
 }
 
 pub fn play_loop(doc: StampDoc, tile: TerrainTile, w: u64,
-    h: u64, max_frames: u64, uncapped: bool)
+    h: u64, max_frames: u64, uncapped: bool,
+    npc_count: u64, move model: GltfModel)
     needs { std.sys.Stdio, std.sys.Env, X11Lib, bgpu.Gpu, std.Log }
     fails { std.sys.IoError } {
     let (opened, why) = window_open(w, h, "Cannibal")
@@ -305,10 +350,19 @@ pub fn play_loop(doc: StampDoc, tile: TerrainTile, w: u64,
         return
     }
     let player = play_spawn(doc)
-    let scene = play_scene(doc, tile, player)
+    // NPC base placement (centred, feet y=0) computed before
+    // the model moves into the scene. World grid from the play
+    // tile (256); anchor is the player spawn.
+    let npc_base = if npc_count > 0u64 {
+        character_place(model, 0.5, 0.0)
+    } else { mat_identity() }
+    let world = npc_world_from_tile(tile, npc_count,
+        NPC_DEFAULT_SEED, v3(player.x, 0.0, player.z))
+    let scene = play_scene(doc, tile, player, move model,
+        npc_count)
     let tris = scene.set.len()
     let opened_gpu = try {
-        gpu_play_open(move scene, win.dpy, win.win, win.w, win.h, uncapped)?
+        gpu_play_open(move scene, win.dpy, win.win, win.w, win.h, uncapped, npc_count)?
     } catch {
         e => {
             out("play gpu unavailable: ${e.message}\n")?
@@ -318,7 +372,7 @@ pub fn play_loop(doc: StampDoc, tile: TerrainTile, w: u64,
     }
     let gpu = opened_gpu
     errdefer gpu_play_close(move gpu)
-    out("play ${win.w}x${win.h} adapter=\"${gpu.adapter_label}\" msaa=${gpu.msaa_count} present=${gpu.present_label} tris=${tris} WASD + mouse, Shift run, Esc quit\n")?
+    out("play ${win.w}x${win.h} adapter=\"${gpu.adapter_label}\" msaa=${gpu.msaa_count} present=${gpu.present_label} tris=${tris} npcs=${world.npcs.len()} WASD + mouse, Shift run, Esc quit\n")?
     let input = win_input_new()
     let sim = sim_new()
     let frames: u64 = 0
@@ -352,6 +406,7 @@ pub fn play_loop(doc: StampDoc, tile: TerrainTile, w: u64,
                 step_input.mouse_dy = 0.0
             }
             play_step(mut player, step_input, tile)
+            npc_world_step(mut world, tile)
         }
         if steps == 0u64 && (input.mouse_dx != 0.0
             || input.mouse_dy != 0.0) {
@@ -369,7 +424,8 @@ pub fn play_loop(doc: StampDoc, tile: TerrainTile, w: u64,
             recent.push(frame_times[i])
         }
         gpu_play_frame(mut gpu, play_eye(player, tile),
-            play_target(player, tile), hud_ms, recent)
+            play_target(player, tile), hud_ms, recent,
+            npc_instances(world, npc_base.clone()))
         frames = frames + 1u64
         let frame_ms = (std.perf.now_ns() - frame_t0).to_f64()
             / 1000000.0
@@ -392,7 +448,7 @@ pub fn play_loop(doc: StampDoc, tile: TerrainTile, w: u64,
         frame_total_ms / frames.to_f64() } else { 0.0 }
     let mode = if max_frames > 0u64 {
         "proof(synthetic-input)" } else { "interactive" }
-    out("play exit mode=${mode} frames=${frames} ticks=${player.ticks} pos=(${player.x},${player.z}) yaw=${player.yaw} dist=${player.dist} frame-mean ${mean} ms p50 ${frame_percentile(frame_times, 0.50)} p95 ${frame_percentile(frame_times, 0.95)} p99 ${frame_percentile(frame_times, 0.99)} frame-worst ${frame_worst_ms} ms present=${gpu.present_label} adapter=\"${gpu.adapter_label}\"\n")?
+    out("play exit mode=${mode} frames=${frames} ticks=${player.ticks} pos=(${player.x},${player.z}) yaw=${player.yaw} dist=${player.dist} npcs=${world.npcs.len()} npc-arrivals=${world.arrivals} frame-mean ${mean} ms p50 ${frame_percentile(frame_times, 0.50)} p95 ${frame_percentile(frame_times, 0.95)} p99 ${frame_percentile(frame_times, 0.99)} frame-worst ${frame_worst_ms} ms present=${gpu.present_label} adapter=\"${gpu.adapter_label}\"\n")?
     gpu_play_close(move gpu)
     window_close(move win)
 }

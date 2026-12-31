@@ -20,6 +20,14 @@
   no code copied. Its IBM Plex font (OFL 1.1) not taken.
 - Bones — MIT, © 2026 spacemandev. Verbs/patterns studied;
   no code copied.
+- bloodengine navigation — MIT, © 2026 Viraj Shoor
+  (virajshoor/bloodengine, `engine/scene/src/navigation.blood`
+  + tests). Adapted into `src/nav.blood`: generation-stamped
+  A* scratch/heap, corner-cut prevention, DDA segment test,
+  string-pulling, agent following, avoidance, dynamic
+  obstacles. Changed: implicit grid neighbours (no edge
+  list), f64/V3 types, dynamic layers over the terrain mask.
+  See docs/NAV.md.
 
 - CesiumMan sample character (`assets/CesiumMan.glb`) — CC-BY 4.0,
   © 2017 Cesium, via Khronos glTF Sample Assets

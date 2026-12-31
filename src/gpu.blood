@@ -606,6 +606,14 @@ pub fn gpu_render(scene: SceneDraw, w: u64, h: u64, frames: u64,
     let depth_view = device.create_view(depth_tex)
     device.drop(depth_tex)
 
+    // Shared quantised pose cache for the crowd clip (joints.blood):
+    // buckets fill during the warmup frame, timed frames are hits
+    // plus the per-instance uniform upload.
+    let crowd_prep = if crowd_n > 0u64 {
+        if scene.character is .Some(ch) {
+            joint_prep(ch.model)
+        } else { joint_prep_empty() }
+    } else { joint_prep_empty() }
     let setup_ms = (std.perf.now_ns() - t_setup).to_f64() / 1000000.0
     // Crowd gets one untimed warmup frame (first-frame pipeline/
     // upload effects out of the mean); single path is unchanged.
@@ -619,15 +627,15 @@ pub fn gpu_render(scene: SceneDraw, w: u64, h: u64, frames: u64,
     for frame_i in 0..(warmup + timed_frames) {
         let t_frame = std.perf.now_ns()
         if crowd_n > 0u64 {
-            if scene.character is .Some(ch) {
-                let model = ch.model
+            if scene.character is .Some(_ch) {
                 let t_anim = 0.5
                     + frame_i.to_f64() / 60.0
                 for i in 0..crowd_n {
-                    let mats = gltf_joint_matrices(model,
-                        t_anim + crowd[i].phase)
+                    let (off, len) = joint_pose_bytes(
+                        mut crowd_prep, t_anim + crowd[i].phase)
                     device.write_buffer(joints,
-                        i * GPU_MAX_JOINTS * 64u64, joints_bytes(mats))
+                        i * GPU_MAX_JOINTS * 64u64,
+                        crowd_prep.cache_bytes[off..off + len])
                 }
             }
         } else if frame_i < joint_frames.len() {
@@ -1276,11 +1284,14 @@ test "gpu mesh builder ranges add up" {
 //
 // Same shader/pipelines as the offscreen shot, but the colour
 // target is a bgpu surface texture acquired per frame and
-// presented. Set triangles only (terrain/plaza, baked colour,
-// unlit mode); character/shadow draws stay with the shot path
-// until a character joins the play scene. The surface is made
-// from raw Xlib handles (window.blood owns the window; bgpu has
-// no window package vendored). Non-sRGB surface format preferred:
+// presented. Set triangles (terrain/plaza, baked colour,
+// unlit mode) plus NPC characters: same crowd dynamic-offset
+// windows as bench-gpu-crowd (one globals slot + one 160-joint
+// window per NPC, selected per draw), joints evaluated per
+// frame from each NPC's phase. No shadow pass in play yet
+// (1x1 stand-in shadow texture; NPCs cast nothing). The
+// surface is made from raw Xlib handles (window.blood owns the
+// window; bgpu has no window package vendored). Non-sRGB surface format preferred:
 // the shader already tonemaps+gammas like the software path.
 pub linear struct GpuPlay {
     instance: bgpu.Instance
@@ -1305,8 +1316,13 @@ pub linear struct GpuPlay {
     pub present_label: str
     msaa_view: Option<bgpu.TextureView>
     depth_view: bgpu.TextureView
+    joints: bgpu.Buffer
+    joint_prep: JointPrep
     set_first: u64
     set_count: u64
+    char_first: u64
+    char_count: u64
+    npc_count: u64
     pub adapter_label: str
     pub msaa_count: u64
 }
@@ -1337,7 +1353,7 @@ fn gpu_play_targets(device: bgpu.Device,
 }
 
 pub fn gpu_play_open(move scene: SceneDraw, display: u64, window: u64,
-    w: u64, h: u64, uncapped: bool) -> GpuPlay
+    w: u64, h: u64, uncapped: bool, npc_count: u64) -> GpuPlay
     needs { bgpu.Gpu, std.Log, std.sys.Env } fails { bgpu.Error } {
     let instance = bgpu.Instance.from_env(
         .Some(bgpu_types.RawDisplayHandle.Xlib {
@@ -1419,30 +1435,63 @@ pub fn gpu_play_open(move scene: SceneDraw, display: u64, window: u64,
     let index_buffer = device.create_buffer_init(
         label: "play indices", contents: mesh.indices,
         usage: bgpu_types.BufferUsages.INDEX)
-    let globals = device.create_buffer(size: GLOBALS_STRIDE,
+    // Globals: slot 0 set/sky, slot 1+i NPC i (model matrix per
+    // NPC, rewritten per frame as they walk). Joints: one
+    // 160-matrix window per NPC, dynamic-offset selected, same
+    // as the crowd bench; pre-filled identity so per-frame
+    // writes cover only real joints. npc_count 0 keeps the old
+    // single-slot shape.
+    let globals = device.create_buffer(
+        size: GLOBALS_STRIDE * (npc_count + 1u64),
         usage: bgpu_types.BufferUsages.UNIFORM
             | bgpu_types.BufferUsages.COPY_DST)
+    let joints_slots = std.num.max(npc_count, 1u64)
     let joints = device.create_buffer(
-        size: GPU_MAX_JOINTS * 64u64,
+        size: GPU_MAX_JOINTS * 64u64 * joints_slots,
         usage: bgpu_types.BufferUsages.UNIFORM
             | bgpu_types.BufferUsages.COPY_DST)
     device.write_buffer(joints, 0u64,
-        joints_bytes(Vec.new<Mat4>()))
-    // 1x1 stand-ins: set triangles never sample albedo/eye, but
-    // the shared shader layout binds them.
-    let white = device.create_texture(
-        size: bgpu_types.Extent3d { width: 1, height: 1,
-            depth_or_array_layers: 1 },
+        identity_joints_bytes(joints_slots))
+    // Albedo: the character texture when NPCs are in scene
+    // (gpu_texture_rgba falls back to 1x1 white without one;
+    // set triangles never sample it either way).
+    let (tex_pixels, tex_w, tex_h) = gpu_texture_rgba(scene)
+    let albedo = device.create_texture(
+        size: bgpu_types.Extent3d { width: tex_w.to_u32(),
+            height: tex_h.to_u32(), depth_or_array_layers: 1 },
         format: bgpu_types.TextureFormat.Rgba8UnormSrgb,
         usage: bgpu_types.TextureUsages.TEXTURE_BINDING
             | bgpu_types.TextureUsages.COPY_DST)
     device.write_texture(
-        bgpu_types.TexelCopyTextureInfo { texture: white },
-        [255u8, 255u8, 255u8, 255u8],
+        bgpu_types.TexelCopyTextureInfo { texture: albedo },
+        tex_pixels,
         bgpu_types.TexelCopyBufferLayout {
-            bytes_per_row: .Some(4u32) },
-        bgpu_types.Extent3d { width: 1, height: 1,
-            depth_or_array_layers: 1 })
+            bytes_per_row: .Some((tex_w * 4u64).to_u32()) },
+        bgpu_types.Extent3d { width: tex_w.to_u32(),
+            height: tex_h.to_u32(), depth_or_array_layers: 1 })
+    // Procedural eye texture (looks.blood), as in gpu_render.
+    let eye_rgb = eye_texture()
+    let eye_rgba = Vec.with_capacity<u8>(512u64 * 256u64 * 4u64)
+    for i in 0..(512u64 * 256u64) {
+        eye_rgba.push(eye_rgb[i * 3u64])
+        eye_rgba.push(eye_rgb[i * 3u64 + 1u64])
+        eye_rgba.push(eye_rgb[i * 3u64 + 2u64])
+        eye_rgba.push(255u8)
+    }
+    let eye_tex = device.create_texture(
+        label: "play eye",
+        size: bgpu_types.Extent3d { width: 512u32,
+            height: 256u32, depth_or_array_layers: 1 },
+        format: bgpu_types.TextureFormat.Rgba8UnormSrgb,
+        usage: bgpu_types.TextureUsages.TEXTURE_BINDING
+            | bgpu_types.TextureUsages.COPY_DST)
+    device.write_texture(
+        bgpu_types.TexelCopyTextureInfo { texture: eye_tex },
+        eye_rgba,
+        bgpu_types.TexelCopyBufferLayout {
+            bytes_per_row: .Some(2048u32) },
+        bgpu_types.Extent3d { width: 512u32,
+            height: 256u32, depth_or_array_layers: 1 })
     let sampler = device.create_sampler(
         label: "play sampler", mag_filter: .Linear,
         min_filter: .Linear, address_mode_u: .Repeat,
@@ -1457,7 +1506,7 @@ pub fn gpu_play_open(move scene: SceneDraw, display: u64, window: u64,
         bgpu_types.BindGroupLayoutEntry { binding: 1,
             visibility: vertex_stage,
             ty: .Buffer { ty: .Uniform,
-                has_dynamic_offset: false,
+                has_dynamic_offset: true,
                 min_binding_size: .Some(GPU_MAX_JOINTS * 64u64) } },
         bgpu_types.BindGroupLayoutEntry { binding: 2,
             visibility: fragment_stage,
@@ -1482,11 +1531,11 @@ pub fn gpu_play_open(move scene: SceneDraw, display: u64, window: u64,
                     buffer: joints,
                     size: .Some(GPU_MAX_JOINTS * 64u64) }) },
             bgpu.BindGroupEntry { binding: 2,
-                resource: .TextureView(device.create_view(white)) },
+                resource: .TextureView(device.create_view(albedo)) },
             bgpu.BindGroupEntry { binding: 3,
                 resource: .Sampler(sampler) },
             bgpu.BindGroupEntry { binding: 4,
-                resource: .TextureView(device.create_view(white)) },
+                resource: .TextureView(device.create_view(eye_tex)) },
         ])
     let shadow_tex = device.create_texture(label: "play shadow",
         size: bgpu_types.Extent3d { width: 1, height: 1,
@@ -1603,6 +1652,11 @@ pub fn gpu_play_open(move scene: SceneDraw, display: u64, window: u64,
         multisample: bgpu_types.MultisampleState { count: msaa })
     let (msaa_view, depth_view) = gpu_play_targets(device, format,
         msaa, w, h)
+    // Shared quantised pose cache for the NPC clip (joints.blood),
+    // same path as bench-gpu-crowd.
+    let joint_prep = if scene.character is .Some(ch) {
+        joint_prep(ch.model)
+    } else { joint_prep_empty() }
     GpuPlay {
         instance: move instance, adapter: move adapter,
         device: move device, surface: move surface,
@@ -1613,7 +1667,11 @@ pub fn gpu_play_open(move scene: SceneDraw, display: u64, window: u64,
         sky_pipeline: sky_pipeline, hud_buffer: hud_buffer,
         hud_group: hud_group, hud_pipeline: hud_pipeline,
         present_label: present_label, msaa_view: msaa_view,
-        depth_view: depth_view, set_first: mesh.set_first,
+        depth_view: depth_view, joints: joints,
+        joint_prep: joint_prep,
+        set_first: mesh.set_first,
+        char_first: mesh.char_first,
+        char_count: mesh.char_count, npc_count: npc_count,
         set_count: mesh.set_count, adapter_label: label,
         msaa_count: msaa.to_u64(),
     }
@@ -1643,7 +1701,8 @@ pub fn gpu_play_resize(mut g: GpuPlay, w: u64, h: u64)
 // One presented frame. Surface hiccups (timeout/occluded/
 // outdated) skip or reconfigure; they never kill the loop.
 pub fn gpu_play_frame(mut g: GpuPlay, eye: V3, target: V3,
-    frame_ms: f64, times: Vec<f64>)
+    frame_ms: f64, times: Vec<f64>,
+    instances: Vec<CrowdInstance>)
     needs { bgpu.Gpu, std.Log } {
     let acquired = try {
         g.surface.get_current_texture(g.device)?
@@ -1661,6 +1720,25 @@ pub fn gpu_play_frame(mut g: GpuPlay, eye: V3, target: V3,
         globals_bytes_eye(g.scene, g.w, g.h, shadow_view_proj(),
             mat_identity(), 0.0,
             eye, target))
+    // NPC slots: placement globals + joint window per instance.
+    let npc_n = std.num.min(instances.len(), g.npc_count)
+    if npc_n > 0u64 {
+        if g.scene.character is .Some(_ch) {
+            for i in 0..npc_n {
+                g.device.write_buffer(g.globals,
+                    GLOBALS_STRIDE * (i + 1u64),
+                    globals_bytes_eye(g.scene, g.w, g.h,
+                        shadow_view_proj(),
+                        instances[i].place.clone(), 1.0,
+                        eye, target))
+                let (off, len) = joint_pose_bytes(
+                    mut g.joint_prep, instances[i].phase)
+                g.device.write_buffer(g.joints,
+                    i * GPU_MAX_JOINTS * 64u64,
+                    g.joint_prep.cache_bytes[off..off + len])
+            }
+        }
+    }
     let surface_view = g.device.create_view(frame.texture())
     let colour = if g.msaa_view is .Some(view) {
         bgpu.RenderPassColorAttachment { view: view,
@@ -1683,7 +1761,7 @@ pub fn gpu_play_frame(mut g: GpuPlay, eye: V3, target: V3,
                 view: g.depth_view,
                 depth_ops: .Some(bgpu_types.Operations {
                     load: .Clear(1.0), store: .Discard }) }))
-    pass.set_bind_group(0u32, g.group, [0u32])
+    pass.set_bind_group(0u32, g.group, [0u32, 0u32])
     pass.set_bind_group(1u32, g.shadow_group)
     pass.set_pipeline(g.sky_pipeline)
     pass.draw(0..3)
@@ -1692,6 +1770,15 @@ pub fn gpu_play_frame(mut g: GpuPlay, eye: V3, target: V3,
     pass.set_index_buffer(g.index_buffer, .Uint32)
     if g.set_count > 0u64 {
         pass.draw_indexed(g.set_first..g.set_first + g.set_count)
+    }
+    if g.char_count > 0u64 {
+        for i in 0..npc_n {
+            pass.set_bind_group(0u32, g.group,
+                [(GLOBALS_STRIDE * (i + 1u64)).to_u32(),
+                 (i * GPU_MAX_JOINTS * 64u64).to_u32()])
+            pass.draw_indexed(
+                g.char_first..g.char_first + g.char_count)
+        }
     }
     // HUD uniform: ms, fps, w, h + last 64 frame times.
     let hud_bytes = std.bytes.Bytes.with_capacity(272u64)

@@ -11,9 +11,22 @@ shading; shadows; tonemap. Judged on the character scene, weak GPU.
 ## 3. Characters
 Flat binary assets, SoA rig evaluation, sparse blendshapes, strand
 hair tiers. Hero / near / far from one asset format.
+Joint evaluation landed: shared quantised pose cache (1 bucket per
+1/60 s of clip, cap 240) + flat f32 zero-alloc evaluator for crowd
+and NPC play, reference-pinned to 1e-4 (src/joints.blood,
+docs/GPU.md). R9 joints-cpu retest owed (was 15.3 ms at crowd 500;
+estimate now upload-bound, well under that).
 
 ## 4. World
 Physics (bbox3d), streaming, audio, input, save. Each with a bench.
+Navigation landed: grid A* over the terrain walkable mask
+(bloodengine organ, adapted), dynamic obstacles/cost,
+string-pulling, agent following + avoidance, `nav-test` verb.
+See docs/NAV.md. NPC in play landed: `--npcs N` (default 20)
+CesiumMan pairs/trios walking nav paths with avoidance,
+reachability-checked goals, crowd joint-window GPU draws,
+replay NPC expects. See docs/PLAY.md. Next: NPC shadows in
+play, interiors/buildings on the grid, player collision.
 
 ## Kill criteria
 - Generic-CPU or old-GPU path impossible → stop, keep the lessons.

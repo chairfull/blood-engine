@@ -1,0 +1,530 @@
+// NPCs in play: characters walking nav paths (docs/PLAY.md).
+//
+// Groups, not solo wanderers (standing clustering preference):
+// pairs by default, every third group a trio, a lone remainder
+// only when the count forces it. The leader owns the goal;
+// companions path to a formation offset of the same goal
+// (right-and-slightly-behind, mirrored for the third), so the
+// group walks together instead of single-file. On leader arrival
+// the whole group picks a new goal.
+//
+// Spawn/goal choice is reachability-checked, never assumed: the
+// demo mask's town pad does not connect to the road component
+// (docs/NAV.md), so candidates are random walkable cells biased
+// toward the anchor (player spawn) and a goal is accepted only
+// when nav_find_path returns cost >= 0. Bake thresholds are not
+// touched here; NPCs live on whatever component they spawn on.
+//
+// Deterministic: one seeded LCG drives spawn, goals, speed and
+// phase, so replay with the same seed/tile reproduces exactly.
+// Steering is nav_agent waypoint following plus
+// nav_avoidance_velocity neighbour repulsion; the mover grounds
+// y from tile_sample (nav is XZ truth, not a floor).
+namespace atrium
+
+pub const NPC_DEFAULT_COUNT: u64 = 20
+pub const NPC_DEFAULT_SEED: u64 = 12345
+// Formation offsets in metres, in goal-direction space:
+// slot 1 right/behind, slot 2 left/further behind.
+pub const NPC_SLOT1_RIGHT: f64 = 0.95
+pub const NPC_SLOT1_BACK: f64 = 0.45
+pub const NPC_SLOT2_RIGHT: f64 = -0.95
+pub const NPC_SLOT2_BACK: f64 = 0.95
+
+pub struct Npc {
+    pos: V3
+    yaw: f64      // model forward is +Z at yaw 0 (glTF convention)
+    phase: f64    // animation time, seconds, varied per NPC
+    speed: f64
+    group: u64
+    slot: u64     // 0 leader, 1/2 companions
+    agent: NavAgent
+    goal: V3      // this NPC's own (offset) goal
+    dist: f64     // metres travelled
+    arrivals: u64
+    retarget_tick: u64
+}
+
+pub struct NpcWorld {
+    grid: NavGrid
+    scratch: NavScratch
+    raw: Vec<V3>
+    walkable: Vec<u64>  // walkable cell indices, for sampling
+    npcs: Vec<Npc>
+    rng: u64
+    anchor: V3
+    ticks: u64
+    arrivals: u64       // leader arrivals (group goal completions)
+    goals_picked: u64
+}
+
+// Group size for the next group: pairs, every third group a
+// trio, trio also when exactly 3 remain; solo only for 1.
+pub fn npc_group_size(remaining: u64, group_index: u64) -> u64 {
+    if remaining <= 1u64 { return remaining }
+    if remaining == 3u64 { return 3u64 }
+    if group_index % 3u64 == 2u64 && remaining >= 5u64 {
+        return 3u64
+    }
+    2u64
+}
+
+fn npc_rand(mut w: NpcWorld) -> f64 {
+    // LCG mod 2^31; products stay well inside u64.
+    w.rng = (w.rng * 1103515245u64 + 12345u64) % 2147483648u64
+    w.rng.to_f64() / 2147483648.0
+}
+
+fn npc_rand_cell(mut w: NpcWorld) -> V3 {
+    if w.walkable.is_empty() { return w.anchor }
+    let pick = (npc_rand(mut w)
+        * w.walkable.len().to_f64()).to_u64()
+    let idx = w.walkable[std.num.min(pick,
+        w.walkable.len() - 1u64)]
+    nav_cell_centre(w.grid, idx % w.grid.cols, idx / w.grid.cols)
+}
+
+fn npc_dist_xz(a: V3, b: V3) -> f64 {
+    let dx = a.x - b.x
+    let dz = a.z - b.z
+    (dx * dx + dz * dz).sqrt()
+}
+
+// Formation offset of `goal` for a slot, rotated into the
+// from->goal direction. Slot 0 gets the goal itself.
+pub fn npc_slot_goal(goal: V3, from: V3, slot: u64) -> V3 {
+    if slot == 0u64 { return goal }
+    let dx = goal.x - from.x
+    let dz = goal.z - from.z
+    let d = (dx * dx + dz * dz).sqrt()
+    let fx = if d > 0.001 { dx / d } else { 0.0 }
+    let fz = if d > 0.001 { dz / d } else { -1.0 }
+    // Right of travel (forward +Z convention): (fz, -fx) is
+    // right when facing (fx, fz) in XZ with y up... check:
+    // facing -Z (0,-1) -> right is +X: (fz,-fx)=(-1,0) wrong,
+    // so right = (-fz, fx): facing -Z -> (1,0) correct,
+    // facing +X (1,0) -> (0,1) = +Z, correct (right hand).
+    let rx = -fz
+    let rz = fx
+    let right = if slot == 1u64 { NPC_SLOT1_RIGHT }
+        else { NPC_SLOT2_RIGHT }
+    let back = if slot == 1u64 { NPC_SLOT1_BACK }
+        else { NPC_SLOT2_BACK }
+    v3(goal.x + rx * right - fx * back, goal.y,
+        goal.z + rz * right - fz * back)
+}
+
+// Pick a reachable goal for a leader at `from`: random walkable
+// cells, biased to stay near the anchor so NPCs remain in the
+// played area, 45-220 m away, accepted only on a real path.
+// Returns (goal, ok). Tries widen the anchor radius, then drop
+// it, so a disconnected anchor component still yields goals on
+// the leader's own component.
+fn npc_pick_goal(mut w: NpcWorld, from: V3) -> (V3, bool) {
+    let checked: u64 = 0
+    for attempt in 0..40u64 {
+        // Cap real A* queries per pick: unreachable candidates
+        // each explore the whole component.
+        if checked >= 8u64 { break }
+        let cand = npc_rand_cell(mut w)
+        let away = npc_dist_xz(from, cand)
+        if away < 45.0 || away > 220.0 { continue }
+        let anchor_r = if attempt < 20u64 { 320.0 }
+            else if attempt < 32u64 { 520.0 } else { 100000.0 }
+        if npc_dist_xz(w.anchor, cand) > anchor_r { continue }
+        checked = checked + 1u64
+        let scratch = w.scratch
+        let raw = w.raw
+        let cost = nav_find_path(w.grid, mut scratch, from, cand,
+            mut raw)
+        w.scratch = scratch
+        w.raw = raw
+        if cost >= 0.0 { return (cand, true) }
+    }
+    (from, false)
+}
+
+// Retarget one NPC; companions fall back to the leader goal
+// when their offset cell is unreachable.
+fn npc_retarget(mut w: NpcWorld, i: u64, goal: V3,
+    fallback: V3) -> bool {
+    let npc = w.npcs[i].clone()
+    let agent = npc.agent.clone()
+    let scratch = w.scratch
+    let raw = w.raw
+    let ok = nav_agent_set_target(mut agent, w.grid,
+        mut scratch, npc.pos, goal, mut raw)
+    w.scratch = scratch
+    w.raw = raw
+    if ok {
+        npc.agent = agent
+        npc.goal = goal
+        npc.retarget_tick = w.ticks
+        w.npcs[i] = npc
+        return true
+    }
+    let agent2 = npc.agent.clone()
+    let scratch2 = w.scratch
+    let raw2 = w.raw
+    let ok2 = nav_agent_set_target(mut agent2, w.grid,
+        mut scratch2, npc.pos, fallback, mut raw2)
+    w.scratch = scratch2
+    w.raw = raw2
+    npc.agent = agent2
+    npc.goal = fallback
+    npc.retarget_tick = w.ticks
+    w.npcs[i] = npc
+    ok2
+}
+
+// New goal for a whole group (leader index li). False when no
+// reachable goal exists (isolated cell); group then idles and
+// retries on a later tick via the finished-agent path.
+fn npc_group_new_goal(mut w: NpcWorld, li: u64) -> bool {
+    let leader_pos = w.npcs[li].pos
+    let leader_group = w.npcs[li].group
+    let (goal, ok) = npc_pick_goal(mut w, leader_pos)
+    if !ok { return false }
+    w.goals_picked = w.goals_picked + 1u64
+    for i in 0..w.npcs.len() {
+        if w.npcs[i].group != leader_group { continue }
+        let slot_goal = npc_slot_goal(goal, leader_pos,
+            w.npcs[i].slot)
+        npc_retarget(mut w, i, slot_goal, goal)
+    }
+    true
+}
+
+pub fn npc_world_new(move grid: NavGrid, count: u64, seed: u64,
+    anchor: V3) -> NpcWorld {
+    let walkable = Vec.new<u64>()
+    for i in 0..grid.base.len() {
+        if grid.base[i] == 1u64 && grid.blocked[i] == 0u64 {
+            walkable.push(i)
+        }
+    }
+    let w = NpcWorld {
+        grid: grid,
+        scratch: nav_scratch_new(),
+        raw: Vec.new<V3>(),
+        walkable: walkable,
+        npcs: Vec.new<Npc>(),
+        rng: if seed % 2147483648u64 == 0u64 { 1u64 }
+            else { seed % 2147483648u64 },
+        anchor: anchor,
+        ticks: 0u64,
+        arrivals: 0u64,
+        goals_picked: 0u64,
+    }
+    let placed: u64 = 0
+    let group_index: u64 = 0
+    while placed < count {
+        let size = npc_group_size(count - placed, group_index)
+        // Leader spawn: walkable, biased near the anchor, with a
+        // reachable goal (checked by npc_group_new_goal below;
+        // a spawn with no reachable goal is re-rolled).
+        let spawn = w.anchor
+        let found = false
+        for attempt in 0..40u64 {
+            let cand = npc_rand_cell(mut w)
+            let anchor_r = if attempt < 24u64 { 280.0 }
+                else if attempt < 34u64 { 480.0 }
+                else { 100000.0 }
+            if npc_dist_xz(w.anchor, cand) > anchor_r {
+                continue
+            }
+            spawn = cand
+            found = true
+            break
+        }
+        if !found && !w.walkable.is_empty() {
+            spawn = npc_rand_cell(mut w)
+        }
+        let leader_speed = 1.30 + npc_rand(mut w) * 0.35
+        let leader_i = w.npcs.len()
+        for slot in 0..size {
+            // Companion spawn offset beside the leader (goal
+            // direction unknown yet; use +X right, goal offsets
+            // take over once walking), snapped to walkable.
+            let off = if slot == 1u64 {
+                v3(NPC_SLOT1_RIGHT, 0.0, NPC_SLOT1_BACK)
+            } else if slot == 2u64 {
+                v3(NPC_SLOT2_RIGHT, 0.0, NPC_SLOT2_BACK)
+            } else { v3(0.0, 0.0, 0.0) }
+            let want = v3(spawn.x + off.x, spawn.y,
+                spawn.z + off.z)
+            let near = nav_nearest_walkable(w.grid, want)
+            let pos = if near != nav_invalid() {
+                nav_cell_centre(w.grid, near % w.grid.cols,
+                    near / w.grid.cols)
+            } else { spawn }
+            let speed = leader_speed
+                * (1.0 + 0.04 * slot.to_f64())
+            w.npcs.push(Npc {
+                pos: pos,
+                yaw: npc_rand(mut w) * 6.283185307,
+                phase: (placed + slot).to_f64() * 0.37
+                    + npc_rand(mut w) * 0.2,
+                speed: speed,
+                group: group_index,
+                slot: slot,
+                agent: nav_agent_new(speed, 1.2, 0.35),
+                goal: pos,
+                dist: 0.0,
+                arrivals: 0u64,
+                retarget_tick: 0u64,
+            })
+        }
+        // First goal; if the spawn component has no reachable
+        // goal in range, the group idles and the step loop
+        // retries (finished agent) instead of crashing spawn.
+        npc_group_new_goal(mut w, leader_i)
+        placed = placed + size
+        group_index = group_index + 1u64
+    }
+    w
+}
+
+pub fn npc_world_from_tile(tile: TerrainTile, count: u64,
+    seed: u64, anchor: V3) -> NpcWorld {
+    npc_world_new(move nav_from_tile(tile), count, seed, anchor)
+}
+
+// One fixed 60 Hz step for every NPC: agent velocity, avoidance
+// against all other NPCs, integrate XZ, ground y, face travel.
+pub fn npc_world_step(mut w: NpcWorld, tile: TerrainTile) {
+    if w.npcs.is_empty() { return }
+    w.ticks = w.ticks + 1u64
+    let dt = sim_step_dt()
+    // Leader arrivals first: a finished leader (or one whose
+    // goal pick failed at spawn) takes the group to a new goal.
+    for i in 0..w.npcs.len() {
+        if w.npcs[i].slot != 0u64 { continue }
+        let agent = w.npcs[i].agent
+        // Arrived: path exhausted, or standing on the goal
+        // (avoidance can orbit the final waypoint). Empty path
+        // means no goal yet (spawn pick failed): retry, but on
+        // a cooldown so an isolated component cannot stall a
+        // frame with repeated A* queries.
+        let arrived = !agent.path.is_empty()
+            && (nav_agent_finished(agent)
+                || npc_dist_xz(w.npcs[i].pos, w.npcs[i].goal)
+                    <= 1.5)
+        let need_goal = agent.path.is_empty()
+            && w.ticks - w.npcs[i].retarget_tick >= 240u64
+        if arrived {
+            w.arrivals = w.arrivals + 1u64
+            let npc = w.npcs[i].clone()
+            npc.arrivals = npc.arrivals + 1u64
+            w.npcs[i] = npc
+            if !npc_group_new_goal(mut w, i) {
+                let npc2 = w.npcs[i].clone()
+                npc2.retarget_tick = w.ticks
+                w.npcs[i] = npc2
+            }
+        } else if need_goal {
+            if !npc_group_new_goal(mut w, i) {
+                let npc = w.npcs[i].clone()
+                npc.retarget_tick = w.ticks
+                w.npcs[i] = npc
+            }
+        }
+    }
+    // Companions that arrived early but whose leader is still
+    // far off follow the leader instead of standing alone.
+    for i in 0..w.npcs.len() {
+        if w.npcs[i].slot == 0u64 { continue }
+        let agent = w.npcs[i].agent
+        if !nav_agent_finished(agent) { continue }
+        if w.ticks - w.npcs[i].retarget_tick < 240u64 {
+            continue
+        }
+        // Find this group's leader.
+        for j in 0..w.npcs.len() {
+            if w.npcs[j].group == w.npcs[i].group
+                && w.npcs[j].slot == 0u64 {
+                if npc_dist_xz(w.npcs[i].pos, w.npcs[j].pos)
+                    > 6.0 {
+                    let leader_pos = w.npcs[j].pos
+                    let target = npc_slot_goal(leader_pos,
+                        w.npcs[i].pos, w.npcs[i].slot)
+                    npc_retarget(mut w, i, target, leader_pos)
+                }
+                break
+            }
+        }
+    }
+    // Desired velocities from agents (snapshot positions so
+    // avoidance sees one consistent frame).
+    let positions = Vec.new<V3>()
+    for i in 0..w.npcs.len() { positions.push(w.npcs[i].pos) }
+    for i in 0..w.npcs.len() {
+        let npc = w.npcs[i].clone()
+        let agent = npc.agent.clone()
+        let desired = nav_agent_next_velocity(mut agent, npc.pos)
+        npc.agent = agent
+        let neighbours = Vec.new<V3>()
+        for j in 0..positions.len() {
+            if j != i { neighbours.push(positions[j]) }
+        }
+        let vel = nav_avoidance_velocity(npc.pos, desired,
+            neighbours, 0.35)
+        let step_x = vel.x * dt
+        let step_z = vel.z * dt
+        npc.pos = v3(npc.pos.x + step_x,
+            tile_sample(tile, npc.pos.x + step_x,
+                npc.pos.z + step_z),
+            npc.pos.z + step_z)
+        let moved = (step_x * step_x + step_z * step_z).sqrt()
+        npc.dist = npc.dist + moved
+        if moved > 0.0001 {
+            // Face travel; model forward is +Z at yaw 0.
+            npc.yaw = vel.x.atan2(vel.z)
+            npc.phase = npc.phase
+                + dt * (npc.speed / 1.45)
+        }
+        w.npcs[i] = npc
+    }
+}
+
+// Placement for the GPU crowd windows: translate(grounded pos)
+// * rot_y(yaw) * base_place (character_place at yaw 0: centred,
+// feet on y=0, 1.72 m). Phase rides in CrowdInstance.phase.
+pub fn npc_instances(w: NpcWorld, base_place: Mat4)
+    -> Vec<CrowdInstance> {
+    let out = Vec.new<CrowdInstance>()
+    for i in 0..w.npcs.len() {
+        let npc_pos = w.npcs[i].pos
+        let npc_yaw = w.npcs[i].yaw
+        let npc_phase = w.npcs[i].phase
+        let c = npc_yaw.cos()
+        let s = npc_yaw.sin()
+        let rot = mat_identity()
+        rot.m[0u64] = c
+        rot.m[2u64] = -s
+        rot.m[8u64] = s
+        rot.m[10u64] = c
+        let place = mat_mul(rot, base_place.clone())
+        place.m[12u64] = place.m[12u64] + npc_pos.x
+        place.m[13u64] = place.m[13u64] + npc_pos.y
+        place.m[14u64] = place.m[14u64] + npc_pos.z
+        out.push(CrowdInstance { place: place,
+            phase: npc_phase })
+    }
+    out
+}
+
+pub fn npc_pair_gap(w: NpcWorld) -> f64 {
+    if w.npcs.len() < 2u64 { return 0.0 }
+    npc_dist_xz(w.npcs[0u64].pos, w.npcs[1u64].pos)
+}
+
+test "npc group sizes pair up with occasional trios" {
+    assert npc_group_size(20u64, 0u64) == 2u64
+    assert npc_group_size(18u64, 1u64) == 2u64
+    assert npc_group_size(16u64, 2u64) == 3u64
+    assert npc_group_size(3u64, 0u64) == 3u64
+    assert npc_group_size(2u64, 2u64) == 2u64
+    assert npc_group_size(1u64, 0u64) == 1u64
+    assert npc_group_size(0u64, 0u64) == 0u64
+    // 20 = 2+2+3+2+2+3+2+2, no solo.
+    let remaining: u64 = 20
+    let groups: u64 = 0
+    let trios: u64 = 0
+    while remaining > 0u64 {
+        let size = npc_group_size(remaining, groups)
+        assert size >= 2u64
+        if size == 3u64 { trios = trios + 1u64 }
+        remaining = remaining - size
+        groups = groups + 1u64
+    }
+    assert trios == 2u64
+}
+
+test "npc slot goals offset right and behind travel" {
+    // Travelling -Z: right is +X, behind is +Z.
+    let g1 = npc_slot_goal(v3(0.0, 0.0, -100.0),
+        v3(0.0, 0.0, 0.0), 1u64)
+    assert g1.x > 0.9 && g1.x < 1.0
+    assert g1.z > -99.6 && g1.z < -99.5
+    let g2 = npc_slot_goal(v3(0.0, 0.0, -100.0),
+        v3(0.0, 0.0, 0.0), 2u64)
+    assert g2.x < -0.9 && g2.x > -1.0
+    assert g2.z > -99.1 && g2.z < -99.0
+    // Travelling +X: right is +Z, behind is -X.
+    let g3 = npc_slot_goal(v3(100.0, 0.0, 0.0),
+        v3(0.0, 0.0, 0.0), 1u64)
+    assert g3.z > 0.9 && g3.z < 1.0
+    assert g3.x > 99.5 && g3.x < 99.6
+    let g0 = npc_slot_goal(v3(5.0, 0.0, 5.0),
+        v3(0.0, 0.0, 0.0), 0u64)
+    assert g0.x == 5.0 && g0.z == 5.0
+}
+
+test "npc world spawns pairs, walks, reseeds deterministically" {
+    let doc = stamp_doc_parse(move std.bytes.of_str(
+        "seed 1\nsize 400\nwater -10\npad 5 20 0 0 4 -40 -40 40 -40 40 40 -40 40\n"))
+    let tile = terrain_bake(doc, 65u64)
+    let grid = nav_grid_new(100u64, 100u64, 4.0, -200.0, -200.0)
+    let w = npc_world_new(move grid, 6u64, 777u64, v3(0.0, 0.0, 0.0))
+    assert w.npcs.len() == 6u64
+    // Three pairs, companions beside leaders.
+    for g in 0..3u64 {
+        assert w.npcs[g * 2u64].slot == 0u64
+        assert w.npcs[g * 2u64 + 1u64].slot == 1u64
+        assert w.npcs[g * 2u64].group == g
+        assert w.npcs[g * 2u64 + 1u64].group == g
+    }
+    assert npc_pair_gap(w) < 8.0
+    assert w.goals_picked == 3u64
+    // Varied phase.
+    assert w.npcs[0u64].phase != w.npcs[1u64].phase
+    let start = w.npcs[0u64].pos
+    for _i in 0..600u64 { npc_world_step(mut w, tile) }
+    // Leader travelled ~10 s at ~1.3-1.65 m/s, grounded.
+    assert w.npcs[0u64].dist > 8.0
+    assert npc_dist_xz(start, w.npcs[0u64].pos) > 5.0
+    assert w.npcs[0u64].pos.y
+        == tile_sample(tile, w.npcs[0u64].pos.x,
+            w.npcs[0u64].pos.z)
+    // Pair still together after 10 s of walking.
+    assert npc_pair_gap(w) < 10.0
+    // Same seed + grid = same spawn/goal (determinism).
+    let grid2 = nav_grid_new(100u64, 100u64, 4.0, -200.0, -200.0)
+    let w2 = npc_world_new(move grid2, 6u64, 777u64, v3(0.0, 0.0, 0.0))
+    assert w2.npcs[0u64].pos.x == start.x
+    assert w2.npcs[0u64].pos.z == start.z
+    assert w2.npcs[0u64].goal.x == w.npcs[0u64].goal.x
+}
+
+test "npc leader arrival picks a new reachable goal" {
+    let doc = stamp_doc_parse(move std.bytes.of_str(
+        "seed 1\nsize 400\nwater -10\npad 5 20 0 0 4 -40 -40 40 -40 40 40 -40 40\n"))
+    let tile = terrain_bake(doc, 65u64)
+    let grid = nav_grid_new(100u64, 100u64, 4.0, -200.0, -200.0)
+    let w = npc_world_new(move grid, 2u64, 42u64, v3(0.0, 0.0, 0.0))
+    assert w.npcs.len() == 2u64
+    // Teleport leader onto its goal: next step must count the
+    // arrival and retarget the pair, not idle forever.
+    let npc = w.npcs[0u64].clone()
+    npc.pos = npc.goal
+    w.npcs[0u64] = npc
+    let goals_before = w.goals_picked
+    for _i in 0..120u64 { npc_world_step(mut w, tile) }
+    assert w.arrivals >= 1u64
+    assert w.goals_picked > goals_before
+    assert w.npcs[0u64].dist > 0.5
+}
+
+test "npc zero count is an empty no-op world" {
+    let doc = stamp_doc_parse(move std.bytes.of_str(
+        "seed 1\nsize 400\nwater -10\npad 5 20 0 0 4 -40 -40 40 -40 40 40 -40 40\n"))
+    let tile = terrain_bake(doc, 65u64)
+    let grid = nav_grid_new(10u64, 10u64, 4.0, -20.0, -20.0)
+    let w = npc_world_new(move grid, 0u64, 1u64, v3(0.0, 0.0, 0.0))
+    assert w.npcs.is_empty()
+    npc_world_step(mut w, tile)
+    assert w.ticks == 0u64
+    assert npc_pair_gap(w) == 0.0
+    assert npc_instances(w, mat_identity()).is_empty()
+}

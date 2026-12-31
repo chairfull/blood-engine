@@ -1,0 +1,1014 @@
+// Navigation: grid A* over the terrain bake's walkable mask.
+//
+// Adapted from virajshoor/bloodengine `engine/scene/src/
+// navigation.blood` (MIT, (c) 2026 Viraj Shoor; see ATTRIBUTION.md
+// and docs/NAV.md). Taken: generation-stamped reusable query
+// scratch + binary heap, diagonal corner-cut prevention, DDA
+// segment-walkable, string-pulling smoothing, agent waypoint
+// following, neighbour-repulsion avoidance, dynamic obstacles.
+// Changed for Cannibal: implicit grid neighbours instead of an
+// edge list (a 512x512 tile would carry ~2M edges; the mask is
+// the graph), f64/V3/u64 types, and obstacles/cost are dynamic
+// layers over the terrain base, so clearing a prop can never
+// unblock water or a cliff. No arbitrary-graph / multi-map
+// server: one grid per tile is the v1 shape (docs/NAV.md).
+namespace atrium
+
+pub struct NavGrid {
+    cols: u64
+    rows: u64
+    cell: f64        // metres per cell
+    origin_x: f64    // world x of cell (0,0)'s min corner
+    origin_z: f64
+    base: Vec<u64>     // terrain walkable mask, 1 = walkable
+    blocked: Vec<u64>  // dynamic obstacles, 1 = blocked
+    base_cost: Vec<f64>  // per-cell cost multiplier (roads < 1)
+    cost_mult: Vec<f64>  // dynamic multiplier over base_cost
+    height: Vec<f64>     // waypoint y per cell
+    min_cost: f64        // min effective multiplier, heuristic scale
+}
+
+pub struct NavScratch {
+    g: Vec<f64>
+    came: Vec<u64>
+    closed: Vec<u64>
+    stamp: Vec<u64>
+    gen: u64
+    open_nodes: Vec<u64>
+    open_f: Vec<f64>
+}
+
+pub struct NavAgent {
+    target: V3
+    path: Vec<V3>
+    idx: u64
+    arrival: f64
+    speed: f64
+    radius: f64
+}
+
+pub fn nav_invalid() -> u64 { 18446744073709551615u64 }
+
+fn nav_finite(x: f64) -> bool { x == x && x < 1.0e300 && x > -1.0e300 }
+fn nav_finite3(p: V3) -> bool {
+    nav_finite(p.x) && nav_finite(p.y) && nav_finite(p.z)
+}
+fn nav_sanitize_cost(x: f64) -> f64 {
+    if !nav_finite(x) { 1.0 } else if x < 0.0 { 0.0 } else { x }
+}
+
+// Empty all-walkable grid (tests, interiors, hand-built areas).
+pub fn nav_grid_new(cols: u64, rows: u64, cell: f64,
+    origin_x: f64, origin_z: f64) -> NavGrid {
+    let n = cols * rows
+    NavGrid {
+        cols: cols, rows: rows, cell: cell,
+        origin_x: origin_x, origin_z: origin_z,
+        base: Vec.filled<u64>(n, 1u64),
+        blocked: Vec.filled<u64>(n, 0u64),
+        base_cost: Vec.filled<f64>(n, 1.0),
+        cost_mult: Vec.filled<f64>(n, 1.0),
+        height: Vec.filled<f64>(n, 0.0),
+        min_cost: 1.0,
+    }
+}
+
+// Grid from a baked terrain tile: each bake sample is a cell
+// centre, roads get a cost discount so paths prefer them, and
+// waypoint height comes from the same bake. Render/collision/
+// nav read one bake and cannot disagree (docs/TERRAIN.md).
+pub fn nav_from_tile(tile: TerrainTile) -> NavGrid {
+    let n = tile.n
+    let step = if n > 1u64 { tile.size / (n - 1u64).to_f64() }
+        else { tile.size }
+    let half = tile.size * 0.5
+    let grid = nav_grid_new(n, n, step,
+        -half - step * 0.5, -half - step * 0.5)
+    for i in 0..(n * n) {
+        grid.base[i] = tile.walkable[i]
+        grid.height[i] = tile.height[i]
+        grid.base_cost[i] = if tile.road_mask[i] > 0.3 { 0.6 }
+            else { 1.0 }
+    }
+    nav_recompute_min_cost(mut grid)
+    grid
+}
+
+pub fn nav_from_doc(doc: StampDoc, tile_n: u64) -> NavGrid {
+    nav_from_tile(terrain_bake(doc, tile_n))
+}
+
+fn nav_recompute_min_cost(mut grid: NavGrid) {
+    let m: f64 = 1.0e300
+    for i in 0..grid.base.len() {
+        if grid.base[i] == 1u64 && grid.blocked[i] == 0u64 {
+            let c = grid.base_cost[i] * grid.cost_mult[i]
+            if c < m { m = c }
+        }
+    }
+    grid.min_cost = if m > 1.0e299 { 1.0 } else { m }
+}
+
+pub fn nav_cell_count(grid: NavGrid) -> u64 { grid.cols * grid.rows }
+
+pub fn nav_walkable_count(grid: NavGrid) -> u64 {
+    let c: u64 = 0
+    for i in 0..grid.base.len() {
+        if grid.base[i] == 1u64 && grid.blocked[i] == 0u64 {
+            c = c + 1u64
+        }
+    }
+    c
+}
+
+fn nav_in(grid: NavGrid, ix: i64, iz: i64) -> bool {
+    ix >= 0i64 && iz >= 0i64
+        && ix < grid.cols.to_i64() && iz < grid.rows.to_i64()
+}
+
+pub fn nav_cell_walkable(grid: NavGrid, ix: u64, iz: u64) -> bool {
+    if ix >= grid.cols || iz >= grid.rows { return false }
+    let i = iz * grid.cols + ix
+    grid.base[i] == 1u64 && grid.blocked[i] == 0u64
+}
+
+fn nav_idx_walkable(grid: NavGrid, i: u64) -> bool {
+    grid.base[i] == 1u64 && grid.blocked[i] == 0u64
+}
+
+pub fn nav_cell_centre(grid: NavGrid, ix: u64, iz: u64) -> V3 {
+    let i = iz * grid.cols + ix
+    v3(grid.origin_x + (ix.to_f64() + 0.5) * grid.cell,
+        grid.height[i],
+        grid.origin_z + (iz.to_f64() + 0.5) * grid.cell)
+}
+
+// World position -> cell, clamped into the grid. False only for
+// degenerate grids / non-finite input.
+pub fn nav_cell_at(grid: NavGrid, p: V3) -> (bool, u64, u64) {
+    if grid.cols == 0u64 || grid.rows == 0u64 || grid.cell <= 0.0
+        || !nav_finite3(p) {
+        return (false, 0u64, 0u64)
+    }
+    let fx = (p.x - grid.origin_x) / grid.cell
+    let fz = (p.z - grid.origin_z) / grid.cell
+    let ix = clampf(fx.floor(), 0.0, (grid.cols - 1u64).to_f64())
+    let iz = clampf(fz.floor(), 0.0, (grid.rows - 1u64).to_f64())
+    (true, ix.to_u64(), iz.to_u64())
+}
+
+pub fn nav_walkable_at(grid: NavGrid, p: V3) -> bool {
+    let (ok, ix, iz) = nav_cell_at(grid, p)
+    ok && nav_cell_walkable(grid, ix, iz)
+}
+
+// ---- dynamic obstacles / cost -----------------------------------
+// set_walkable touches only the dynamic layer: false blocks a
+// cell, true unblocks it; terrain-blocked cells stay blocked.
+
+pub fn nav_set_walkable(mut grid: NavGrid, ix: u64, iz: u64,
+    walkable: bool) -> bool {
+    if ix >= grid.cols || iz >= grid.rows { return false }
+    grid.blocked[iz * grid.cols + ix] = if walkable { 0u64 }
+        else { 1u64 }
+    true
+}
+
+pub fn nav_set_walkable_at(mut grid: NavGrid, p: V3,
+    walkable: bool) -> bool {
+    let (ok, ix, iz) = nav_cell_at(grid, p)
+    if !ok { return false }
+    nav_set_walkable(mut grid, ix, iz, walkable)
+}
+
+// Block/unblock every cell whose centre lies in the XZ box
+// (inclusive). Returns cells changed. Y is ignored: props and
+// doors are footprint obstacles on a heightfield.
+pub fn nav_set_box_obstacle(mut grid: NavGrid,
+    min_x: f64, min_z: f64, max_x: f64, max_z: f64,
+    walkable: bool) -> u64 {
+    if !nav_finite(min_x) || !nav_finite(min_z)
+        || !nav_finite(max_x) || !nav_finite(max_z)
+        || max_x < min_x || max_z < min_z {
+        return 0u64
+    }
+    let want: u64 = if walkable { 0u64 } else { 1u64 }
+    let changed: u64 = 0
+    for iz in 0..grid.rows {
+        let cz = grid.origin_z + (iz.to_f64() + 0.5) * grid.cell
+        if cz < min_z || cz > max_z { continue }
+        for ix in 0..grid.cols {
+            let cx = grid.origin_x
+                + (ix.to_f64() + 0.5) * grid.cell
+            if cx < min_x || cx > max_x { continue }
+            let i = iz * grid.cols + ix
+            if grid.blocked[i] != want {
+                grid.blocked[i] = want
+                changed = changed + 1u64
+            }
+        }
+    }
+    changed
+}
+
+pub fn nav_clear_obstacles(mut grid: NavGrid) {
+    for i in 0..grid.blocked.len() { grid.blocked[i] = 0u64 }
+}
+
+pub fn nav_set_cost(mut grid: NavGrid, ix: u64, iz: u64,
+    mult: f64) -> bool {
+    if ix >= grid.cols || iz >= grid.rows { return false }
+    let i = iz * grid.cols + ix
+    let old = grid.base_cost[i] * grid.cost_mult[i]
+    grid.cost_mult[i] = nav_sanitize_cost(mult)
+    let new = grid.base_cost[i] * grid.cost_mult[i]
+    if new < grid.min_cost { grid.min_cost = new }
+    else if old <= grid.min_cost && new > old {
+        nav_recompute_min_cost(mut grid)
+    }
+    true
+}
+
+pub fn nav_set_cost_at(mut grid: NavGrid, p: V3,
+    mult: f64) -> bool {
+    let (ok, ix, iz) = nav_cell_at(grid, p)
+    if !ok { return false }
+    nav_set_cost(mut grid, ix, iz, mult)
+}
+
+pub fn nav_set_cost_box(mut grid: NavGrid,
+    min_x: f64, min_z: f64, max_x: f64, max_z: f64,
+    mult: f64) -> u64 {
+    let changed: u64 = 0
+    for iz in 0..grid.rows {
+        let cz = grid.origin_z + (iz.to_f64() + 0.5) * grid.cell
+        if cz < min_z || cz > max_z { continue }
+        for ix in 0..grid.cols {
+            let cx = grid.origin_x
+                + (ix.to_f64() + 0.5) * grid.cell
+            if cx < min_x || cx > max_x { continue }
+            if nav_set_cost(mut grid, ix, iz, mult) {
+                changed = changed + 1u64
+            }
+        }
+    }
+    changed
+}
+
+// ---- nearest walkable (expanding ring) --------------------------
+
+pub fn nav_nearest_walkable(grid: NavGrid, p: V3) -> u64 {
+    let (ok, cx, cz) = nav_cell_at(grid, p)
+    if !ok { return nav_invalid() }
+    if nav_cell_walkable(grid, cx, cz) {
+        return cz * grid.cols + cx
+    }
+    let max_r = if grid.cols > grid.rows { grid.cols }
+        else { grid.rows }
+    let r: u64 = 1
+    while r <= max_r {
+        let best = nav_invalid()
+        let best_d: f64 = 1.0e300
+        let x0 = cx.to_i64() - r.to_i64()
+        let x1 = cx.to_i64() + r.to_i64()
+        let z0 = cz.to_i64() - r.to_i64()
+        let z1 = cz.to_i64() + r.to_i64()
+        let iz = z0
+        while iz <= z1 {
+            let ix = x0
+            while ix <= x1 {
+                let on_ring = ix == x0 || ix == x1
+                    || iz == z0 || iz == z1
+                if on_ring && nav_in(grid, ix, iz)
+                    && nav_cell_walkable(grid, ix.to_u64(),
+                        iz.to_u64()) {
+                    let c = nav_cell_centre(grid, ix.to_u64(),
+                        iz.to_u64())
+                    let dx = c.x - p.x
+                    let dz = c.z - p.z
+                    let d = dx * dx + dz * dz
+                    if d < best_d {
+                        best_d = d
+                        best = iz.to_u64() * grid.cols + ix.to_u64()
+                    }
+                }
+                ix = ix + 1i64
+            }
+            iz = iz + 1i64
+        }
+        if best != nav_invalid() { return best }
+        r = r + 1u64
+    }
+    nav_invalid()
+}
+
+// ---- segment walkable (grid DDA, corner-clip forbidden) ---------
+
+pub fn nav_segment_walkable(grid: NavGrid, a: V3, b: V3) -> bool {
+    if grid.cols == 0u64 || grid.rows == 0u64 || grid.cell <= 0.0
+        || !nav_finite3(a) || !nav_finite3(b) {
+        return false
+    }
+    let sx = (a.x - grid.origin_x) / grid.cell
+    let sz = (a.z - grid.origin_z) / grid.cell
+    let ex = (b.x - grid.origin_x) / grid.cell
+    let ez = (b.z - grid.origin_z) / grid.cell
+    if sx < 0.0 || sx >= grid.cols.to_f64()
+        || sz < 0.0 || sz >= grid.rows.to_f64()
+        || ex < 0.0 || ex >= grid.cols.to_f64()
+        || ez < 0.0 || ez >= grid.rows.to_f64() {
+        return false
+    }
+    let x = sx.floor().to_i64()
+    let z = sz.floor().to_i64()
+    let end_x = ex.floor().to_i64()
+    let end_z = ez.floor().to_i64()
+    if !nav_cell_walkable(grid, x.to_u64(), z.to_u64())
+        || !nav_cell_walkable(grid, end_x.to_u64(),
+            end_z.to_u64()) {
+        return false
+    }
+    let dx = ex - sx
+    let dz = ez - sz
+    let step_x: i64 = if end_x > x { 1i64 }
+        else if end_x < x { -1i64 } else { 0i64 }
+    let step_z: i64 = if end_z > z { 1i64 }
+        else if end_z < z { -1i64 } else { 0i64 }
+    let t_max_x = if step_x > 0i64 {
+            ((x + 1i64).to_f64() - sx) / dx
+        } else if step_x < 0i64 { (x.to_f64() - sx) / dx }
+        else { 1.0e300 }
+    let t_max_z = if step_z > 0i64 {
+            ((z + 1i64).to_f64() - sz) / dz
+        } else if step_z < 0i64 { (z.to_f64() - sz) / dz }
+        else { 1.0e300 }
+    let t_delta_x = if step_x == 0i64 { 1.0e300 }
+        else { (1.0 / dx).abs() }
+    let t_delta_z = if step_z == 0i64 { 1.0e300 }
+        else { (1.0 / dz).abs() }
+    let guard_limit = (grid.cols + grid.rows + 4u64) * 4u64
+    let guard: u64 = 0
+    while x != end_x || z != end_z {
+        guard = guard + 1u64
+        if guard > guard_limit { return false }
+        let eps_t: f64 = 0.000001
+        if t_max_x < t_max_z - eps_t {
+            x = x + step_x
+            t_max_x = t_max_x + t_delta_x
+        } else if t_max_z < t_max_x - eps_t {
+            z = z + step_z
+            t_max_z = t_max_z + t_delta_z
+        } else {
+            let old_x = x
+            let old_z = z
+            x = x + step_x
+            z = z + step_z
+            t_max_x = t_max_x + t_delta_x
+            t_max_z = t_max_z + t_delta_z
+            if step_x != 0i64 && step_z != 0i64 {
+                if !nav_in(grid, x, old_z)
+                    || !nav_in(grid, old_x, z)
+                    || !nav_cell_walkable(grid, x.to_u64(),
+                        old_z.to_u64())
+                    || !nav_cell_walkable(grid, old_x.to_u64(),
+                        z.to_u64()) {
+                    return false
+                }
+            }
+        }
+        if !nav_in(grid, x, z)
+            || !nav_cell_walkable(grid, x.to_u64(), z.to_u64()) {
+            return false
+        }
+    }
+    true
+}
+
+// ---- A* with reusable generation-stamped scratch ----------------
+// After the first query sizes the scratch, queries allocate
+// nothing except growth of the caller's out path: stamps make
+// reset O(1), the heap vectors keep their capacity.
+
+pub fn nav_scratch_new() -> NavScratch {
+    NavScratch {
+        g: Vec.new<f64>(), came: Vec.new<u64>(),
+        closed: Vec.new<u64>(), stamp: Vec.new<u64>(),
+        gen: 0u64,
+        open_nodes: Vec.new<u64>(), open_f: Vec.new<f64>(),
+    }
+}
+
+fn nav_scratch_ensure(mut s: NavScratch, n: u64) {
+    while s.stamp.len() < n {
+        s.stamp.push(0u64)
+        s.g.push(1.0e300)
+        s.came.push(nav_invalid())
+        s.closed.push(0u64)
+    }
+}
+
+fn nav_heap_push(mut s: NavScratch, node: u64, f: f64) {
+    s.open_nodes.push(node)
+    s.open_f.push(f)
+    let i = s.open_nodes.len() - 1u64
+    while i > 0u64 {
+        let parent = (i - 1u64) / 2u64
+        if s.open_f[i] < s.open_f[parent]
+            || (s.open_f[i] == s.open_f[parent]
+                && s.open_nodes[i] < s.open_nodes[parent]) {
+            let tn = s.open_nodes[i]
+            s.open_nodes[i] = s.open_nodes[parent]
+            s.open_nodes[parent] = tn
+            let tf = s.open_f[i]
+            s.open_f[i] = s.open_f[parent]
+            s.open_f[parent] = tf
+            i = parent
+        } else { break }
+    }
+}
+
+fn nav_heap_pop(mut s: NavScratch) -> u64 {
+    if s.open_nodes.is_empty() { return nav_invalid() }
+    let root = s.open_nodes[0u64]
+    let last = s.open_nodes.len() - 1u64
+    s.open_nodes[0u64] = s.open_nodes[last]
+    s.open_f[0u64] = s.open_f[last]
+    // pop() fails { NotFound }; non-empty here, discard via try.
+    let _a = try s.open_nodes.pop()
+    let _b = try s.open_f.pop()
+    let n = s.open_nodes.len()
+    let i: u64 = 0
+    loop {
+        let left = i * 2u64 + 1u64
+        if left >= n { break }
+        let right = left + 1u64
+        let smallest = left
+        if right < n
+            && (s.open_f[right] < s.open_f[left]
+                || (s.open_f[right] == s.open_f[left]
+                    && s.open_nodes[right] < s.open_nodes[left])) {
+            smallest = right
+        }
+        if s.open_f[smallest] < s.open_f[i]
+            || (s.open_f[smallest] == s.open_f[i]
+                && s.open_nodes[smallest] < s.open_nodes[i]) {
+            let tn = s.open_nodes[i]
+            s.open_nodes[i] = s.open_nodes[smallest]
+            s.open_nodes[smallest] = tn
+            let tf = s.open_f[i]
+            s.open_f[i] = s.open_f[smallest]
+            s.open_f[smallest] = tf
+            i = smallest
+        } else { break }
+    }
+    root
+}
+
+fn nav_touch(mut s: NavScratch, i: u64) {
+    if s.stamp[i] != s.gen {
+        s.stamp[i] = s.gen
+        s.g[i] = 1.0e300
+        s.came[i] = nav_invalid()
+        s.closed[i] = 0u64
+    }
+}
+
+// Find a path start -> goal (world positions; endpoints snap to
+// the nearest walkable cell, exact endpoints kept when the first
+// / last segment stays walkable). Waypoints land in `out`
+// (cleared first, capacity kept). Returns path cost in
+// cost-metres, or -1 when unreachable / degenerate.
+pub fn nav_find_path(grid: NavGrid, mut scratch: NavScratch,
+    start_pos: V3, goal_pos: V3, mut out: Vec<V3>) -> f64 {
+    out.clear()
+    if grid.cols == 0u64 || grid.rows == 0u64 || grid.cell <= 0.0
+        || !nav_finite3(start_pos) || !nav_finite3(goal_pos) {
+        return -1.0
+    }
+    let start = nav_nearest_walkable(grid, start_pos)
+    let goal = nav_nearest_walkable(grid, goal_pos)
+    if start == nav_invalid() || goal == nav_invalid() {
+        return -1.0
+    }
+    if start == goal {
+        let centre = nav_cell_centre(grid, start % grid.cols,
+            start / grid.cols)
+        let dx = goal_pos.x - start_pos.x
+        let dz = goal_pos.z - start_pos.z
+        if dx * dx + dz * dz < 0.000001 {
+            out.push(start_pos)
+            return 0.0
+        } else if nav_segment_walkable(grid, start_pos,
+            goal_pos) {
+            out.push(start_pos)
+            out.push(goal_pos)
+            return (dx * dx + dz * dz).sqrt()
+                * grid.base_cost[start] * grid.cost_mult[start]
+        } else {
+            out.push(centre)
+            return 0.0
+        }
+    }
+    nav_scratch_ensure(mut scratch, grid.cols * grid.rows)
+    scratch.gen = scratch.gen + 1u64
+    if scratch.gen == 0u64 {
+        for i in 0..scratch.stamp.len() { scratch.stamp[i] = 0u64 }
+        scratch.gen = 1u64
+    }
+    scratch.open_nodes.clear()
+    scratch.open_f.clear()
+    let gx = (goal % grid.cols).to_f64()
+    let gz = (goal / grid.cols).to_f64()
+    let h_scale = grid.cell * grid.min_cost
+    nav_touch(mut scratch, start)
+    scratch.g[start] = 0.0
+    let sdx = (start % grid.cols).to_f64() - gx
+    let sdz = (start / grid.cols).to_f64() - gz
+    nav_heap_push(mut scratch, start,
+        (sdx * sdx + sdz * sdz).sqrt() * h_scale)
+    let found = false
+    let diag = grid.cell * 1.4142135623730951
+    loop {
+        let current = nav_heap_pop(mut scratch)
+        if current == nav_invalid() { break }
+        if scratch.closed[current] == 1u64 { continue }
+        scratch.closed[current] = 1u64
+        if current == goal { found = true; break }
+        let cx = (current % grid.cols).to_i64()
+        let cz = (current / grid.cols).to_i64()
+        let dz: i64 = -1i64
+        while dz <= 1i64 {
+            let dx: i64 = -1i64
+            while dx <= 1i64 {
+                if dx != 0i64 || dz != 0i64 {
+                    let nx = cx + dx
+                    let nz = cz + dz
+                    if nav_in(grid, nx, nz) {
+                        let ni = nz.to_u64() * grid.cols
+                            + nx.to_u64()
+                        // Diagonals never cut a blocked corner.
+                        let corner_ok = if dx != 0i64
+                                && dz != 0i64 {
+                            nav_cell_walkable(grid,
+                                (cx + dx).to_u64(), cz.to_u64())
+                            && nav_cell_walkable(grid,
+                                cx.to_u64(), (cz + dz).to_u64())
+                        } else { true }
+                        if corner_ok && nav_idx_walkable(grid, ni) {
+                            nav_touch(mut scratch, ni)
+                            if scratch.closed[ni] == 0u64 {
+                                let step = if dx != 0i64
+                                        && dz != 0i64 { diag }
+                                    else { grid.cell }
+                                let tentative = scratch.g[current]
+                                    + step * grid.base_cost[ni]
+                                        * grid.cost_mult[ni]
+                                if tentative < scratch.g[ni] {
+                                    scratch.g[ni] = tentative
+                                    scratch.came[ni] = current
+                                    let hx = nx.to_f64() - gx
+                                    let hz = nz.to_f64() - gz
+                                    nav_heap_push(mut scratch, ni,
+                                        tentative
+                                        + (hx * hx + hz * hz).sqrt()
+                                            * h_scale)
+                                }
+                            }
+                        }
+                    }
+                }
+                dx = dx + 1i64
+            }
+            dz = dz + 1i64
+        }
+    }
+    scratch.open_nodes.clear()
+    scratch.open_f.clear()
+    if !found { return -1.0 }
+    let cost = scratch.g[goal]
+    // Reconstruct goal -> start into out, then reverse in place.
+    let cursor = goal
+    loop {
+        out.push(nav_cell_centre(grid, cursor % grid.cols,
+            cursor / grid.cols))
+        if cursor == start { break }
+        cursor = scratch.came[cursor]
+        if cursor == nav_invalid() { out.clear(); return -1.0 }
+    }
+    let lo: u64 = 0
+    let hi = out.len() - 1u64
+    while lo < hi {
+        let t = out[lo]
+        out[lo] = out[hi]
+        out[hi] = t
+        lo = lo + 1u64
+        hi = hi - 1u64
+    }
+    if out.len() >= 2u64 {
+        if nav_segment_walkable(grid, start_pos, out[1u64]) {
+            out[0u64] = start_pos
+        }
+        let last = out.len() - 1u64
+        if nav_segment_walkable(grid, out[last - 1u64], goal_pos) {
+            out[last] = goal_pos
+        }
+    }
+    cost
+}
+
+pub fn nav_path_length(path: Vec<V3>) -> f64 {
+    let total: f64 = 0.0
+    let i: u64 = 1
+    while i < path.len() {
+        let dx = path[i].x - path[i - 1u64].x
+        let dz = path[i].z - path[i - 1u64].z
+        total = total + (dx * dx + dz * dz).sqrt()
+        i = i + 1u64
+    }
+    total
+}
+
+// String-pulling: greedily keep the farthest waypoint reachable
+// by a walkable straight segment. Never clips a blocked cell
+// (segment test forbids corner cuts). `raw` and `out` must be
+// different vectors.
+pub fn nav_smooth_path(grid: NavGrid, raw: Vec<V3>,
+    mut out: Vec<V3>) {
+    out.clear()
+    let n = raw.len()
+    if n == 0u64 { return }
+    out.push(raw[0u64])
+    if n == 1u64 { return }
+    let anchor: u64 = 0
+    while anchor + 1u64 < n {
+        let next = anchor + 1u64
+        let scan = n - 1u64
+        while scan > anchor {
+            if nav_segment_walkable(grid, raw[anchor],
+                raw[scan]) {
+                next = scan
+                break
+            }
+            scan = scan - 1u64
+        }
+        out.push(raw[next])
+        anchor = next
+    }
+}
+
+// ---- agent waypoint following + local avoidance -----------------
+
+pub fn nav_agent_new(speed: f64, arrival: f64,
+    radius: f64) -> NavAgent {
+    NavAgent {
+        target: v3(0.0, 0.0, 0.0),
+        path: Vec.new<V3>(),
+        idx: 0u64,
+        arrival: if arrival > 0.01 { arrival } else { 0.01 },
+        speed: if speed > 0.0 { speed } else { 0.0 },
+        radius: if radius > 0.0 { radius } else { 0.0 },
+    }
+}
+
+// Query + smooth into the agent's own path buffer (reused across
+// retargets). False = unreachable, path cleared.
+pub fn nav_agent_set_target(mut agent: NavAgent, grid: NavGrid,
+    mut scratch: NavScratch, from: V3, target: V3,
+    mut raw: Vec<V3>) -> bool {
+    agent.target = target
+    let cost = nav_find_path(grid, mut scratch, from, target,
+        mut raw)
+    if cost < 0.0 {
+        agent.path.clear()
+        agent.idx = 0u64
+        return false
+    }
+    nav_smooth_path(grid, raw, mut agent.path)
+    agent.idx = 0u64
+    if agent.path.len() > 1u64 {
+        let dx = agent.path[0u64].x - from.x
+        let dz = agent.path[0u64].z - from.z
+        if dx * dx + dz * dz <= agent.arrival * agent.arrival {
+            agent.idx = 1u64
+        }
+    }
+    true
+}
+
+pub fn nav_agent_finished(agent: NavAgent) -> bool {
+    agent.path.is_empty() || agent.idx >= agent.path.len()
+}
+
+// Desired velocity toward the current waypoint (XZ; y = 0, the
+// mover grounds the character). Zero when finished.
+pub fn nav_agent_next_velocity(mut agent: NavAgent,
+    pos: V3) -> V3 {
+    if agent.speed <= 0.0 || !nav_finite3(pos) {
+        return v3(0.0, 0.0, 0.0)
+    }
+    while agent.idx < agent.path.len() {
+        let dx = agent.path[agent.idx].x - pos.x
+        let dz = agent.path[agent.idx].z - pos.z
+        if dx * dx + dz * dz <= agent.arrival * agent.arrival {
+            agent.idx = agent.idx + 1u64
+        } else { break }
+    }
+    if agent.idx >= agent.path.len() {
+        return v3(0.0, 0.0, 0.0)
+    }
+    let dx = agent.path[agent.idx].x - pos.x
+    let dz = agent.path[agent.idx].z - pos.z
+    let d = (dx * dx + dz * dz).sqrt()
+    if d < 0.000001 { return v3(0.0, 0.0, 0.0) }
+    v3(dx / d * agent.speed, 0.0, dz / d * agent.speed)
+}
+
+pub fn nav_agent_distance_left(agent: NavAgent, pos: V3) -> f64 {
+    if agent.path.is_empty() {
+        let dx = agent.target.x - pos.x
+        let dz = agent.target.z - pos.z
+        return (dx * dx + dz * dz).sqrt()
+    }
+    if agent.idx >= agent.path.len() { return 0.0 }
+    let total: f64 = 0.0
+    let px = pos.x
+    let pz = pos.z
+    let i = agent.idx
+    while i < agent.path.len() {
+        let dx = agent.path[i].x - px
+        let dz = agent.path[i].z - pz
+        total = total + (dx * dx + dz * dz).sqrt()
+        px = agent.path[i].x
+        pz = agent.path[i].z
+        i = i + 1u64
+    }
+    total
+}
+
+// Neighbour repulsion + stable side-step (not RVO/ORCA): push
+// away from neighbours inside combined radius, deflect to a
+// consistent side head-on so pairs pass instead of deadlocking,
+// clamp to the desired speed. Neighbours are XZ positions.
+pub fn nav_avoidance_velocity(pos: V3, desired: V3,
+    neighbours: Vec<V3>, radius: f64) -> V3 {
+    let speed = (desired.x * desired.x
+        + desired.z * desired.z).sqrt()
+    if speed < 0.000001 || neighbours.is_empty() {
+        return desired
+    }
+    let dir_x = desired.x / speed
+    let dir_z = desired.z / speed
+    let push_x: f64 = 0.0
+    let push_z: f64 = 0.0
+    for i in 0..neighbours.len() {
+        let rx = pos.x - neighbours[i].x
+        let rz = pos.z - neighbours[i].z
+        let d = (rx * rx + rz * rz).sqrt()
+        let range = radius * 2.0 + 0.5
+        if d >= range { continue }
+        let w = (range - d) / range
+        if d > 0.000001 {
+            push_x = push_x + rx / d * w
+            push_z = push_z + rz / d * w
+        }
+        // Head-on component: deflect right of travel, always the
+        // same side, so two opposing agents take opposite lanes.
+        let ahead = -(rx * dir_x + rz * dir_z)
+        if ahead > 0.0 {
+            push_x = push_x + (-dir_z) * w * 0.8
+            push_z = push_z + dir_x * w * 0.8
+        }
+    }
+    let vx = desired.x + push_x * speed
+    let vz = desired.z + push_z * speed
+    let v = (vx * vx + vz * vz).sqrt()
+    if v > speed {
+        v3(vx / v * speed, 0.0, vz / v * speed)
+    } else {
+        v3(vx, 0.0, vz)
+    }
+}
+
+// Tests adapted from bloodengine navigation_tests.blood (MIT,
+// Viraj Shoor): same cases, our grid-only API.
+test "nav astar straight and diagonal costs are exact" {
+    let grid = nav_grid_new(10u64, 10u64, 1.0, 0.0, 0.0)
+    let scratch = nav_scratch_new()
+    let out = Vec.new<V3>()
+    let cost = nav_find_path(grid, mut scratch,
+        v3(0.5, 0.0, 0.5), v3(9.5, 0.0, 0.5), mut out)
+    assert cost > 8.99 && cost < 9.01
+    assert out.len() >= 2u64
+    let diag = nav_find_path(grid, mut scratch,
+        v3(0.5, 0.0, 0.5), v3(9.5, 0.0, 9.5), mut out)
+    assert diag > 12.72 && diag < 12.74
+}
+
+test "nav astar wall detours through the only gap" {
+    let grid = nav_grid_new(10u64, 10u64, 1.0, 0.0, 0.0)
+    for iz in 0..9u64 {
+        assert nav_set_walkable(mut grid, 5u64, iz, false)
+    }
+    let scratch = nav_scratch_new()
+    let out = Vec.new<V3>()
+    let cost = nav_find_path(grid, mut scratch,
+        v3(0.5, 0.0, 4.5), v3(9.5, 0.0, 4.5), mut out)
+    assert cost > 9.0
+    for i in 0..out.len() {
+        assert nav_walkable_at(grid, out[i])
+    }
+    // Seal the gap: unreachable, empty output, -1 cost.
+    assert nav_set_walkable(mut grid, 5u64, 9u64, false)
+    let sealed = nav_find_path(grid, mut scratch,
+        v3(0.5, 0.0, 4.5), v3(9.5, 0.0, 4.5), mut out)
+    assert sealed < 0.0
+    assert out.is_empty()
+    // Dynamic layer clears; base mask untouched.
+    nav_clear_obstacles(mut grid)
+    let again = nav_find_path(grid, mut scratch,
+        v3(0.5, 0.0, 4.5), v3(9.5, 0.0, 4.5), mut out)
+    assert again > 8.99 && again < 9.01
+}
+
+test "nav diagonal never cuts a blocked corner" {
+    let grid = nav_grid_new(3u64, 3u64, 1.0, 0.0, 0.0)
+    assert nav_set_walkable(mut grid, 1u64, 0u64, false)
+    assert nav_set_walkable(mut grid, 0u64, 1u64, false)
+    let scratch = nav_scratch_new()
+    let out = Vec.new<V3>()
+    let cost = nav_find_path(grid, mut scratch,
+        v3(0.5, 0.0, 0.5), v3(1.5, 0.0, 1.5), mut out)
+    assert cost < 0.0
+    assert !nav_segment_walkable(grid,
+        v3(0.5, 0.0, 0.5), v3(1.5, 0.0, 1.5))
+}
+
+test "nav cost multiplier detours around expensive cells" {
+    let grid = nav_grid_new(5u64, 3u64, 1.0, 0.0, 0.0)
+    for ix in 1..4u64 {
+        assert nav_set_cost(mut grid, ix, 1u64, 10.0)
+    }
+    let scratch = nav_scratch_new()
+    let out = Vec.new<V3>()
+    let cost = nav_find_path(grid, mut scratch,
+        v3(0.5, 0.0, 1.5), v3(4.5, 0.0, 1.5), mut out)
+    assert cost > 0.0 && cost < 6.0
+    for i in 0..out.len() {
+        let (ok, ix, iz) = nav_cell_at(grid, out[i])
+        assert ok
+        assert !(iz == 1u64 && ix >= 1u64 && ix <= 3u64)
+    }
+}
+
+test "nav box obstacle carves and restores, base stays blocked" {
+    let grid = nav_grid_new(10u64, 10u64, 1.0, 0.0, 0.0)
+    grid.base[0u64] = 0u64 // terrain-blocked corner
+    let changed = nav_set_box_obstacle(mut grid,
+        4.0, 0.0, 6.5, 9.5, false)
+    assert changed == 30u64
+    assert !nav_cell_walkable(grid, 4u64, 5u64)
+    assert nav_cell_walkable(grid, 3u64, 5u64)
+    let restored = nav_set_box_obstacle(mut grid,
+        4.0, 0.0, 6.5, 9.5, true)
+    assert restored == 30u64
+    assert nav_cell_walkable(grid, 4u64, 5u64)
+    // Unblocking / clearing never resurrects terrain.
+    assert nav_set_walkable(mut grid, 0u64, 0u64, true)
+    nav_clear_obstacles(mut grid)
+    assert !nav_cell_walkable(grid, 0u64, 0u64)
+    assert nav_set_box_obstacle(mut grid,
+        9.0, 9.0, 1.0, 1.0, false) == 0u64
+}
+
+test "nav nearest walkable snaps out of blocked cells" {
+    let grid = nav_grid_new(5u64, 5u64, 1.0, 0.0, 0.0)
+    assert nav_set_walkable(mut grid, 2u64, 2u64, false)
+    let idx = nav_nearest_walkable(grid, v3(2.5, 0.0, 2.5))
+    assert idx != nav_invalid()
+    assert nav_idx_walkable(grid, idx)
+    assert idx != 2u64 * 5u64 + 2u64
+}
+
+test "nav string pulling shortens without clipping" {
+    let grid = nav_grid_new(12u64, 12u64, 1.0, 0.0, 0.0)
+    for iz in 0..9u64 {
+        assert nav_set_walkable(mut grid, 6u64, iz, false)
+    }
+    let scratch = nav_scratch_new()
+    let raw = Vec.new<V3>()
+    let smooth = Vec.new<V3>()
+    let cost = nav_find_path(grid, mut scratch,
+        v3(0.5, 0.0, 0.5), v3(11.5, 0.0, 0.5), mut raw)
+    assert cost > 0.0
+    nav_smooth_path(grid, raw, mut smooth)
+    assert smooth.len() >= 2u64
+    assert smooth.len() < raw.len()
+    assert nav_path_length(smooth) <= nav_path_length(raw) + 0.001
+    let i: u64 = 1
+    while i < smooth.len() {
+        assert nav_segment_walkable(grid,
+            smooth[i - 1u64], smooth[i])
+        i = i + 1u64
+    }
+    // Open ground: one straight segment.
+    let open = nav_grid_new(10u64, 10u64, 1.0, 0.0, 0.0)
+    let c2 = nav_find_path(open, mut scratch,
+        v3(0.5, 0.0, 0.5), v3(9.5, 0.0, 9.5), mut raw)
+    assert c2 > 0.0
+    nav_smooth_path(open, raw, mut smooth)
+    assert smooth.len() == 2u64
+}
+
+test "nav start equals goal and degenerate input fail cleanly" {
+    let grid = nav_grid_new(4u64, 4u64, 1.0, 0.0, 0.0)
+    let scratch = nav_scratch_new()
+    let out = Vec.new<V3>()
+    let cost = nav_find_path(grid, mut scratch,
+        v3(1.5, 0.0, 1.5), v3(1.5, 0.0, 1.5), mut out)
+    assert cost == 0.0
+    assert out.len() == 1u64
+    let nan = 0.0 / 0.0
+    assert nav_find_path(grid, mut scratch,
+        v3(nan, 0.0, 0.0), v3(1.5, 0.0, 1.5), mut out) < 0.0
+    let empty = nav_grid_new(0u64, 0u64, 1.0, 0.0, 0.0)
+    assert nav_find_path(empty, mut scratch,
+        v3(0.5, 0.0, 0.5), v3(1.5, 0.0, 1.5), mut out) < 0.0
+}
+
+test "nav scratch reuse across changing obstacles" {
+    let grid = nav_grid_new(16u64, 16u64, 1.0, 0.0, 0.0)
+    let scratch = nav_scratch_new()
+    let out = Vec.new<V3>()
+    let first = nav_find_path(grid, mut scratch,
+        v3(0.5, 0.0, 0.5), v3(15.5, 0.0, 15.5), mut out)
+    assert first > 0.0
+    let cap_nodes = scratch.open_nodes.len()
+    for iz in 0..14u64 {
+        assert nav_set_walkable(mut grid, 8u64, iz, false)
+    }
+    let detour = nav_find_path(grid, mut scratch,
+        v3(0.5, 0.0, 0.5), v3(15.5, 0.0, 15.5), mut out)
+    assert detour > first
+    nav_clear_obstacles(mut grid)
+    let third = nav_find_path(grid, mut scratch,
+        v3(0.5, 0.0, 0.5), v3(15.5, 0.0, 15.5), mut out)
+    assert third > first - 0.001 && third < first + 0.001
+    assert scratch.gen >= 3u64
+    assert cap_nodes == 0u64 // heap drains every query
+}
+
+test "nav agent follows waypoints to arrival" {
+    let grid = nav_grid_new(12u64, 12u64, 1.0, 0.0, 0.0)
+    for iz in 0..9u64 {
+        assert nav_set_walkable(mut grid, 6u64, iz, false)
+    }
+    let scratch = nav_scratch_new()
+    let raw = Vec.new<V3>()
+    let agent = nav_agent_new(4.0, 0.3, 0.4)
+    let pos = v3(0.5, 0.0, 0.5)
+    assert nav_agent_set_target(mut agent, grid, mut scratch,
+        pos, v3(11.5, 0.0, 0.5), mut raw)
+    assert nav_agent_distance_left(agent, pos) > 11.0
+    let steps: u64 = 0
+    while !nav_agent_finished(agent) && steps < 2000u64 {
+        let vel = nav_agent_next_velocity(mut agent, pos)
+        pos = v3(pos.x + vel.x * 0.016, 0.0,
+            pos.z + vel.z * 0.016)
+        steps = steps + 1u64
+    }
+    assert nav_agent_finished(agent)
+    let dx = pos.x - 11.5
+    let dz = pos.z - 0.5
+    assert dx * dx + dz * dz < 0.25
+}
+
+test "nav avoidance deflects head-on and clamps speed" {
+    let none = Vec.new<V3>()
+    let v = nav_avoidance_velocity(v3(0.0, 0.0, 0.0),
+        v3(4.0, 0.0, 0.0), none, 0.4)
+    assert v.x == 4.0 && v.z == 0.0
+    let neighbours = Vec.new<V3>()
+    neighbours.push(v3(1.0, 0.0, 0.0))
+    let d = nav_avoidance_velocity(v3(0.0, 0.0, 0.0),
+        v3(4.0, 0.0, 0.0), neighbours, 0.4)
+    assert d.z > 0.1 // stable right-hand deflection
+    let speed = (d.x * d.x + d.z * d.z).sqrt()
+    assert speed <= 4.001
+}
+
+test "nav grid builds from terrain bake mask" {
+    let doc = StampDoc {
+        seed: 42u64, size: 200.0, water: -1000.0,
+        detail_amp: 2.0, detail_scale: 55.0,
+        stamps: Vec.new<Stamp>(), roads: Vec.new<Road>(),
+    }
+    let grid = nav_from_doc(doc, 64u64)
+    assert grid.cols == 64u64 && grid.rows == 64u64
+    assert nav_walkable_count(grid) > 0u64
+    let scratch = nav_scratch_new()
+    let out = Vec.new<V3>()
+    let cost = nav_find_path(grid, mut scratch,
+        v3(-80.0, 0.0, -80.0), v3(80.0, 0.0, 80.0), mut out)
+    assert cost > 0.0
+    assert out.len() >= 2u64
+}

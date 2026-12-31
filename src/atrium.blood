@@ -9,7 +9,8 @@
 //   atrium bake / shot-baked / bench-load / bench-skin / bench-crowd
 //                               flat asset + crowd (docs/BAKE.md)
 //   atrium shot-terrain [path] [doc] [tile_n]
-//   atrium play [doc] [w] [h] [frames]  window, WASD+mouse
+//   atrium nav-test [doc] [tile_n]  grid A* sample queries
+//   atrium play [--npcs N] [--npc-asset path] [doc] [w] [h] [frames]
 //   atrium replay [script|-] [doc]      headless input proof
 //   atrium bench / bench-gltf   headless frames, prints mean frame ms
 //   atrium help
@@ -591,12 +592,99 @@ pub fn main() fails { std.sys.IoError } {
             let png_ms = (std.perf.now_ns() - t2).to_f64() / 1000000.0
             std.sys.Fs.write_atomic(path, png.view_of())?
             out("shot-terrain ${path} 1920x1080 doc=${doc_path} tile=${tile_n}x${tile_n} stamps=${doc.stamps.len()} roads=${doc.roads.len()} bake ${bake_ms} ms render ${render_ms} ms png ${png_ms} ms tris=${drawn} walkable=${walk}/${tile.height.len()} h=[${hmin},${hmax}], ${png.len()} bytes\n")?
+        } else if verb == "nav-test" {
+            // nav-test [doc] [tile_n]: grid A* over the bake's
+            // walkable mask, sample queries + dynamic obstacle.
+            let doc_path = if args.len() > 1u64 { args[1u64] }
+                else { "terrain/demo.stamps" }
+            let tile_n = if args.len() > 2u64 {
+                parse_u64(args[2u64]) } else { 256u64 }
+            let data = std.sys.Fs.read(doc_path)?
+            let doc = stamp_doc_parse(move data)
+            let t0 = std.perf.now_ns()
+            let tile = terrain_bake(doc, tile_n)
+            let bake_ms = (std.perf.now_ns() - t0).to_f64()
+                / 1000000.0
+            let t1 = std.perf.now_ns()
+            let grid = nav_from_tile(tile)
+            let build_ms = (std.perf.now_ns() - t1).to_f64()
+                / 1000000.0
+            let walk = nav_walkable_count(grid)
+            out("nav-test doc=${doc_path} grid=${grid.cols}x${grid.rows} cell=${grid.cell} m walkable=${walk}/${nav_cell_count(grid)} bake ${bake_ms} ms grid-build ${build_ms} ms\n")?
+            let scratch = nav_scratch_new()
+            let raw = Vec.new<V3>()
+            let smooth = Vec.new<V3>()
+            let names = Vec.new<str>()
+            names.push("west-road->east-road")
+            names.push("town-pad->east-valley")
+            names.push("west-road->road-mid")
+            let starts = Vec.new<V3>()
+            starts.push(v3(-400.0, 0.0, 300.0))
+            starts.push(v3(-90.0, 0.0, 180.0))
+            starts.push(v3(-400.0, 0.0, 300.0))
+            let goals = Vec.new<V3>()
+            goals.push(v3(400.0, 0.0, 300.0))
+            goals.push(v3(300.0, 0.0, -100.0))
+            goals.push(v3(90.0, 0.0, 120.0))
+            for q in 0..3u64 {
+                let tq = std.perf.now_ns()
+                let cost = nav_find_path(grid, mut scratch,
+                    starts[q], goals[q], mut raw)
+                let us = (std.perf.now_ns() - tq).to_f64()
+                    / 1000.0
+                nav_smooth_path(grid, raw, mut smooth)
+                out("  ${names[q]} cost=${cost} length=${nav_path_length(smooth)} m waypoints raw=${raw.len()} smooth=${smooth.len()} query ${us} us\n")?
+            }
+            // Repeat the first query: scratch reuse, mean cost.
+            let reps: u64 = 20
+            let tr = std.perf.now_ns()
+            let checksum: f64 = 0.0
+            for _r in 0..reps {
+                checksum = checksum + nav_find_path(grid,
+                    mut scratch, starts[0u64], goals[0u64],
+                    mut raw)
+            }
+            let mean_us = (std.perf.now_ns() - tr).to_f64()
+                / reps.to_f64() / 1000.0
+            out("  repeat x${reps} mean ${mean_us} us/query (checksum ${checksum})\n")?
+            // Dynamic obstacle: wall across the middle, gap north.
+            let changed = nav_set_box_obstacle(mut grid,
+                80.0, 100.0, 100.0, 140.0, false)
+            let walled = nav_find_path(grid, mut scratch,
+                starts[0u64], goals[0u64], mut raw)
+            nav_smooth_path(grid, raw, mut smooth)
+            out("  box-obstacle wall x[80,100] z[100,140] on road cells=${changed} west->east cost=${walled} length=${nav_path_length(smooth)} m smooth-wp=${smooth.len()}\n")?
+            nav_clear_obstacles(mut grid)
+            let restored = nav_find_path(grid, mut scratch,
+                starts[0u64], goals[0u64], mut raw)
+            out("  obstacles cleared west->east cost=${restored}\n")?
         } else if verb == "play" {
-            // play [--uncapped] [doc] [w] [h] [frames]
+            // play [--uncapped] [--npcs N] [--npc-asset path]
+            //      [doc] [w] [h] [frames]
+            // NPCs default 20 (pairs/trios on nav paths);
+            // --npcs 0 is the old empty-scene behaviour and
+            // loads no character asset. Asset may be .glb or
+            // baked .atrium-asset (load_any).
             let uncapped = args.contains("--uncapped")
+            let npc_count = NPC_DEFAULT_COUNT
+            let npc_asset = "assets/CesiumMan.glb"
             let pargs = Vec.new<str>()
-            for a in args {
-                if a != "--uncapped" { pargs.push(a.clone()) }
+            let ai: u64 = 0
+            while ai < args.len() {
+                let a = args[ai]
+                if a == "--uncapped" {
+                    ai = ai + 1u64
+                } else if a == "--npcs" && ai + 1u64 < args.len() {
+                    npc_count = parse_u64(args[ai + 1u64])
+                    ai = ai + 2u64
+                } else if a == "--npc-asset"
+                    && ai + 1u64 < args.len() {
+                    npc_asset = args[ai + 1u64]
+                    ai = ai + 2u64
+                } else {
+                    pargs.push(a.clone())
+                    ai = ai + 1u64
+                }
             }
             let doc_path = if pargs.len() > 1u64 { pargs[1u64] }
                 else { "terrain/demo.stamps" }
@@ -609,7 +697,25 @@ pub fn main() fails { std.sys.IoError } {
             let data = std.sys.Fs.read(doc_path)?
             let doc = stamp_doc_parse(move data)
             let tile = terrain_bake(doc, 256u64)
-            play_loop(doc, tile, w, h, frames, uncapped)?
+            let model = model_empty()
+            if npc_count > 0u64 {
+                let loaded: (GltfModel, f64) = try {
+                    load_any(npc_asset, "-")?
+                } catch {
+                    e => {
+                        out("play npc asset unavailable: ${npc_asset}; rerun with --npcs 0 for the empty scene\n")?
+                        (model_empty(), 0.0)
+                    }
+                }
+                model = loaded.0
+                if model.positions.is_empty() {
+                    npc_count = 0u64
+                } else {
+                    out("play npc asset=${npc_asset} verts=${model.positions.len()} joints=${model.skin_joints.len()} load ${loaded.1} ms\n")?
+                }
+            }
+            play_loop(doc, tile, w, h, frames, uncapped,
+                npc_count, move model)?
         } else if verb == "replay" {
             // replay [script|-] [doc]  default: built-in script
             let script_path = if args.len() > 1u64 { args[1u64] }
@@ -663,7 +769,7 @@ pub fn main() fails { std.sys.IoError } {
             let worst_ms = worst_ns.to_f64() / 1000000.0
             out("bench ${n} frames 960x540 software: mean ${mean_ms} ms, worst ${worst_ms} ms (checksum ${checksum})\n")?
         } else {
-            out("atrium — headless engine verbs:\n  shot [path] [time]  render one frame to PNG (default shot.png, t=0.35)\n  shot-gltf [path] [asset] [time] [sw|gpu]\n  shot-studio [path] [asset] [atlas|-] [yaw] [mode] [w] [h] [anim|-] [anim_index] [t] [hair] [sw|gpu]\n  shot-gpu [path] [asset] [atlas|-] [yaw] [mode] [w] [h] [anim|-] [anim_index] [t] [hair]\n  bench-gpu [frames] [asset] [atlas|-]  1920x1080 GPU frames\n  bench-gpu-crowd [n] [frames] [shot|-] [asset] [atlas|-]  N skinned instances, 1920x1080 GPU\n  bake [in.glb] [atlas|-] [out.atrium-asset]\n  shot-baked [path] [asset] [atlas|-] [yaw] [mode] [w] [h]\n  bench-load [in.glb] [atlas|-] [baked] [iters]\n  bench-skin [asset] [atlas|-] [iters]\n  bench-crowd [asset] [atlas|-] [count] [frames] [w] [h] [shot|-]\n  shot-terrain [path] [doc] [tile_n]\n  play [--uncapped] [doc] [w] [h] [frames]  window: WASD + mouse, Esc quit, frame HUD\n  replay [script|-] [doc]  headless step/input/expect proof\n  bench [frames]      render N frames, print mean frame ms\n  bench-gltf [frames] [asset]\n")?
+            out("atrium — headless engine verbs:\n  shot [path] [time]  render one frame to PNG (default shot.png, t=0.35)\n  shot-gltf [path] [asset] [time] [sw|gpu]\n  shot-studio [path] [asset] [atlas|-] [yaw] [mode] [w] [h] [anim|-] [anim_index] [t] [hair] [sw|gpu]\n  shot-gpu [path] [asset] [atlas|-] [yaw] [mode] [w] [h] [anim|-] [anim_index] [t] [hair]\n  bench-gpu [frames] [asset] [atlas|-]  1920x1080 GPU frames\n  bench-gpu-crowd [n] [frames] [shot|-] [asset] [atlas|-]  N skinned instances, 1920x1080 GPU\n  bake [in.glb] [atlas|-] [out.atrium-asset]\n  shot-baked [path] [asset] [atlas|-] [yaw] [mode] [w] [h]\n  bench-load [in.glb] [atlas|-] [baked] [iters]\n  bench-skin [asset] [atlas|-] [iters]\n  bench-crowd [asset] [atlas|-] [count] [frames] [w] [h] [shot|-]\n  shot-terrain [path] [doc] [tile_n]\n  nav-test [doc] [tile_n]  grid A* over terrain walkable mask\n  play [--uncapped] [--npcs N] [--npc-asset path] [doc] [w] [h] [frames]  window: WASD + mouse, NPCs on nav paths (default 20, 0=none), Esc quit, frame HUD\n  replay [script|-] [doc]  headless step/input/expect proof\n  bench [frames]      render N frames, print mean frame ms\n  bench-gltf [frames] [asset]\n")?
         }
         }
        }
