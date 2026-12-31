@@ -14,6 +14,23 @@ pub fn shade(normal: V3, albedo: Col) -> Col {
     cmul(albedo, light)
 }
 
+// Neutral studio light: bright, non-warm, whiter backdrop demos.
+pub fn shade_studio(normal: V3, albedo: Col) -> Col {
+    let key_dir = vnorm(v3(0.45, 0.75, 0.65))
+    let fill_dir = vnorm(v3(-0.65, 0.30, 0.60))
+    let rim_dir = vnorm(v3(-0.25, 0.55, -0.80))
+    let k = clampf(vdot(normal, key_dir), 0.0, 1.0)
+    let f = clampf(vdot(normal, fill_dir), 0.0, 1.0)
+    let r = clampf(vdot(normal, rim_dir), 0.0, 1.0)
+    // Wrapped diffuse softens the terminator (cheap skin feel).
+    let wrap = clampf((vdot(normal, key_dir) + 0.45) / 1.45, 0.0, 1.0)
+    let light = cadd(col(0.26, 0.28, 0.32),
+        cadd(cscale(col(0.95, 0.97, 1.00), wrap * 0.55 + k * 0.30),
+        cadd(cscale(col(0.20, 0.23, 0.29), f),
+             cscale(col(0.22, 0.24, 0.30), r))))
+    cmul(albedo, light)
+}
+
 fn tri_out(mut tris: Vec<Tri>, a: V3, b: V3, c: V3, albedo: Col, inside: V3) {
     let n = vcross(vsub(b, a), vsub(c, a))
     let centroid = vscale(vadd(vadd(a, b), c), 1.0 / 3.0)

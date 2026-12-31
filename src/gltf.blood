@@ -334,6 +334,12 @@ pub struct GltfModel {
     channels: Vec<GltfChannel>
     duration: f64
     base_color: Col
+    tri_material: Vec<u64>
+    mat_colors: Vec<Col>
+    mat_tex: Vec<u64>
+    tex_material: u64
+    prim_count: u64
+    morph_count: u64
     tex_w: u64
     tex_h: u64
     tex_pixels: Vec<u8>
@@ -476,46 +482,67 @@ pub fn gltf_parse(data: Vec<u8>) -> GltfModel {
         }
     }
 
-    // First mesh primitive of the first skinned node (spike scope:
-    // one character, one primitive; multi-primitive is a bake step).
-    let prim = json_at(json_get(json_at(json_get(root, "meshes"), 0u64),
-        "primitives"), 0u64)
-    let attrs = json_get(prim, "attributes")
-    let pos_lay = acc_layout(root, bin_start,
-        json_num(json_get(attrs, "POSITION"), 0.0).to_u64())
-    let nrm_lay = acc_layout(root, bin_start,
-        json_num(json_get(attrs, "NORMAL"), 0.0).to_u64())
-    let uv_lay = acc_layout(root, bin_start,
-        json_num(json_get(attrs, "TEXCOORD_0"), 0.0).to_u64())
-    let jnt_lay = acc_layout(root, bin_start,
-        json_num(json_get(attrs, "JOINTS_0"), 0.0).to_u64())
-    let wgt_lay = acc_layout(root, bin_start,
-        json_num(json_get(attrs, "WEIGHTS_0"), 0.0).to_u64())
-    let idx_lay = acc_layout(root, bin_start,
-        json_num(json_get(prim, "indices"), 0.0).to_u64())
-
+    // All mesh primitives concatenated (multi-primitive /
+    // multi-material). Morph targets counted, not applied yet.
     let positions = Vec.new<V3>()
     let normals = Vec.new<V3>()
     let uvs = Vec.new<f64>()
     let joints = Vec.new<u64>()
     let weights = Vec.new<f64>()
-    for i in 0..pos_lay.count {
-        positions.push(v3(acc_f64(data, pos_lay, i, 0u64),
-            acc_f64(data, pos_lay, i, 1u64),
-            acc_f64(data, pos_lay, i, 2u64)))
-        normals.push(v3(acc_f64(data, nrm_lay, i, 0u64),
-            acc_f64(data, nrm_lay, i, 1u64),
-            acc_f64(data, nrm_lay, i, 2u64)))
-        uvs.push(acc_f64(data, uv_lay, i, 0u64))
-        uvs.push(acc_f64(data, uv_lay, i, 1u64))
-        for c in 0..4u64 {
-            joints.push(acc_f64(data, jnt_lay, i, c).to_u64())
-            weights.push(acc_f64(data, wgt_lay, i, c))
-        }
-    }
     let indices = Vec.new<u64>()
-    for i in 0..idx_lay.count {
-        indices.push(acc_f64(data, idx_lay, i, 0u64).to_u64())
+    let tri_material = Vec.new<u64>()
+    let prim_count: u64 = 0
+    let morph_count: u64 = 0
+    let tex_material: u64 = 0
+    let biggest_prim_verts: u64 = 0
+    let meshes_json = json_get(root, "meshes")
+    for mi in 0..json_count(meshes_json) {
+        let prims = json_get(json_at(meshes_json, mi), "primitives")
+        for pi in 0..json_count(prims) {
+            let prim = json_at(prims, pi)
+            prim_count = prim_count + 1u64
+            morph_count = morph_count
+                + json_count(json_get(prim, "targets"))
+            let attrs = json_get(prim, "attributes")
+            let pos_lay = acc_layout(root, bin_start,
+                json_num(json_get(attrs, "POSITION"), 0.0).to_u64())
+            let nrm_lay = acc_layout(root, bin_start,
+                json_num(json_get(attrs, "NORMAL"), 0.0).to_u64())
+            let uv_lay = acc_layout(root, bin_start,
+                json_num(json_get(attrs, "TEXCOORD_0"), 0.0).to_u64())
+            let jnt_lay = acc_layout(root, bin_start,
+                json_num(json_get(attrs, "JOINTS_0"), 0.0).to_u64())
+            let wgt_lay = acc_layout(root, bin_start,
+                json_num(json_get(attrs, "WEIGHTS_0"), 0.0).to_u64())
+            let idx_lay = acc_layout(root, bin_start,
+                json_num(json_get(prim, "indices"), 0.0).to_u64())
+            let mat_index = json_num(json_get(prim, "material"),
+                0.0).to_u64()
+            if pos_lay.count > biggest_prim_verts {
+                biggest_prim_verts = pos_lay.count
+                tex_material = mat_index
+            }
+            let vert_base = positions.len()
+            for i in 0..pos_lay.count {
+                positions.push(v3(acc_f64(data, pos_lay, i, 0u64),
+                    acc_f64(data, pos_lay, i, 1u64),
+                    acc_f64(data, pos_lay, i, 2u64)))
+                normals.push(v3(acc_f64(data, nrm_lay, i, 0u64),
+                    acc_f64(data, nrm_lay, i, 1u64),
+                    acc_f64(data, nrm_lay, i, 2u64)))
+                uvs.push(acc_f64(data, uv_lay, i, 0u64))
+                uvs.push(acc_f64(data, uv_lay, i, 1u64))
+                for c in 0..4u64 {
+                    joints.push(acc_f64(data, jnt_lay, i, c).to_u64())
+                    weights.push(acc_f64(data, wgt_lay, i, c))
+                }
+            }
+            for i in 0..idx_lay.count {
+                indices.push(vert_base
+                    + acc_f64(data, idx_lay, i, 0u64).to_u64())
+                if i % 3u64 == 0u64 { tri_material.push(mat_index) }
+            }
+        }
     }
 
     // Skin.
@@ -570,23 +597,38 @@ pub fn gltf_parse(data: Vec<u8>) -> GltfModel {
         })
     }
 
-    // Material base colour + texture image (JPEG/PNG via image pkg).
-    let material = json_at(json_get(root, "materials"),
-        json_num(json_get(prim, "material"), 0.0).to_u64())
-    let pbr = json_get(material, "pbrMetallicRoughness")
-    let factor = json_get(pbr, "baseColorFactor")
-    let base_color = if json_count(factor) >= 3u64 {
-        col(json_num(json_at(factor, 0u64), 1.0),
-            json_num(json_at(factor, 1u64), 1.0),
-            json_num(json_at(factor, 2u64), 1.0))
-    } else { col(1.0, 1.0, 1.0) }
-
+    // Materials: base colours for all; embedded base-colour
+    // texture from the first material that has one.
+    let materials_json = json_get(root, "materials")
+    let mat_colors = Vec.new<Col>()
+    let mat_tex = Vec.new<u64>()
+    for mi in 0..json_count(materials_json) {
+        let pbr_m = json_get(json_at(materials_json, mi),
+            "pbrMetallicRoughness")
+        let factor_m = json_get(pbr_m, "baseColorFactor")
+        if json_count(factor_m) >= 3u64 {
+            mat_colors.push(col(
+                json_num(json_at(factor_m, 0u64), 1.0),
+                json_num(json_at(factor_m, 1u64), 1.0),
+                json_num(json_at(factor_m, 2u64), 1.0)))
+        } else { mat_colors.push(col(1.0, 1.0, 1.0)) }
+        mat_tex.push(0u64)
+    }
+    if mat_colors.len() == 0u64 {
+        mat_colors.push(col(1.0, 1.0, 1.0))
+        mat_tex.push(0u64)
+    }
+    let base_color = mat_colors[tex_material]
     let tex_w: u64 = 0
     let tex_h: u64 = 0
     let tex_pixels = Vec.new<u8>()
     let tex_channels: u64 = 0
-    let tex_ref = json_get(pbr, "baseColorTexture")
-    if json_count(tex_ref) > 0u64 {
+    for mi in 0..json_count(materials_json) {
+        if tex_w > 0u64 { break }
+        let pbr_m = json_get(json_at(materials_json, mi),
+            "pbrMetallicRoughness")
+        let tex_ref = json_get(pbr_m, "baseColorTexture")
+        if json_count(tex_ref) == 0u64 { continue }
         let texture = json_at(json_get(root, "textures"),
             json_num(json_get(tex_ref, "index"), 0.0).to_u64())
         let image_json = json_at(json_get(root, "images"),
@@ -607,6 +649,8 @@ pub fn gltf_parse(data: Vec<u8>) -> GltfModel {
                     tex_channels = img.pixels.len() / (tex_w * tex_h)
                 }
                 for b in img.pixels { tex_pixels.push(b) }
+                mat_tex[mi] = 1u64
+                tex_material = mi
             },
             Result.Err(_) => {},
         }
@@ -625,10 +669,40 @@ pub fn gltf_parse(data: Vec<u8>) -> GltfModel {
         channels: channels,
         duration: duration,
         base_color: base_color,
+        tri_material: tri_material,
+        mat_colors: mat_colors,
+        mat_tex: mat_tex,
+        tex_material: tex_material,
+        prim_count: prim_count,
+        morph_count: morph_count,
         tex_w: tex_w,
         tex_h: tex_h,
         tex_pixels: tex_pixels,
         tex_channels: tex_channels,
+    }
+}
+
+// Attach an external base-colour texture (e.g. a skin atlas
+// shipped beside the GLB) to the largest primitive's material.
+pub fn gltf_set_external_texture(mut model: GltfModel, data: Vec<u8>)
+    -> bool {
+    let decoded = try image.decode(data.view_of(), image.Caps {})
+    match decoded {
+        Result.Ok(img) => {
+            model.tex_w = img.w.to_u64()
+            model.tex_h = img.h.to_u64()
+            if model.tex_w > 0u64 && model.tex_h > 0u64 {
+                model.tex_channels = img.pixels.len()
+                    / (model.tex_w * model.tex_h)
+            }
+            model.tex_pixels = Vec.new<u8>()
+            for b in img.pixels { model.tex_pixels.push(b) }
+            if model.tex_material < model.mat_tex.len() {
+                model.mat_tex[model.tex_material] = 1u64
+            }
+            true
+        },
+        Result.Err(_) => false,
     }
 }
 
