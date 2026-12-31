@@ -89,3 +89,6 @@ by normal/splat shading + aerial perspective), not baked fake chunks.
 Fancy mountains keep ridged silhouettes via detail-normal shading and
 impostor cards for hero peaks. Altitude (blimp) just shifts ring radii;
 draw cost stays constant.
+
+Splat blending: smoothstep-fade material transitions (user note Dec 31,
+edges currently sharp); verify in game.
