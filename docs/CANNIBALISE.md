@@ -183,3 +183,37 @@ need a lavapipe ICD or EGL, neither present.
   headless render here needs lavapipe/EGL provided or the R9.
 - Bones needs Blood 0.0.28 + fetched wgpu-native/SDL3; not run,
   reading was sufficient.
+## virajshoor/bloodengine — take navigation, skip the rest
+
+MIT (© 2026 Viraj Shoor). 40,218 LOC Blood measured (74 files; README claims
+40,170/67), 6 packages, Godot-architecture clone, macOS/Windows/headless —
+Linux is an enum value only, no backend. Blood v0.0.20 claimed. No glTF,
+no skinning, no character rendering.
+
+- **Navigation — take.** `engine/scene/src/navigation.blood` (1,435 LOC,
+  tests 845 LOC/256 asserts). Depends only on `be_math` Vec3/Aabb, so it
+  lifts clean. Grid graph (`NavGraph.from_grid`, diagonals with corner-cut
+  prevention) + arbitrary weighted directed graphs; generation-stamped
+  binary-heap A* with reusable `NavQueryScratch` (zero-alloc queries,
+  O(1) reset claimed); string-pulling smoothing with segment-walkable
+  safety; `NavigationAgent3D` waypoint following; steering avoidance
+  (`compute_avoidance_velocity`, neighbour repulsion + side-step, not
+  RVO/ORCA); dynamic obstacles via `set_walkable`/`set_box_obstacle`/
+  `set_cost_mult` at runtime; generational `NavMapId` multi-map server
+  facade. **No navmesh generation from geometry** — grid or hand-built
+  graph only; multi-floor/3D links are manual edges. For interiors/towns
+  a grid at agent radius is a fine v1; bake navmesh later if needed.
+- **Renderer — skip, reference only.** Software GGX rasterizer + PCF
+  shadows + BVH raytracer/path tracer + HDR post (9,009 LOC). Our bgpu
+  GPU path is the right bet for 1080p/R9; their post chain (bloom/SSAO/
+  FXAA, `engine/render/src/postprocess.blood` 679 LOC) is a useful
+  reference for shader ports.
+- **Physics — skip.** Own OBB SAT + move_and_slide (1,406 LOC); bbox3d
+  already measured better (generic AVX-free, bit-identical).
+- **Animation — maybe semantics.** AnimationPlayer/state machine/
+  BlendSpace1D (`animation.blood` 328 + `anim_tree.blood` 946 LOC), no
+  skeletal skinning — steal state-machine shape when we build ours.
+- **Scene/UI/platform — skip.** Godot Node/Control clones (15,459 +
+  5,689 LOC), macOS/Windows only; agent-first Cannibal doesn't need them.
+- **Math — reference.** FastNoise, SpatialHash3D, Curve3D in
+  `engine/math` (3,201 LOC) if we need them piecemeal.
