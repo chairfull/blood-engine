@@ -7,3 +7,4 @@ build/
 /shot-*-g9*.png
 /bench-gpu.png
 /*.atrium-asset
+vendor/**/bin/
