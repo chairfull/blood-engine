@@ -1,4 +1,4 @@
-# Atrium
+# Cannibal Engine
 
 A game engine in [Blood](https://github.com/anomalyco/blood), built
 agent-first: no editor, CLI verbs, headless everything, screenshots
