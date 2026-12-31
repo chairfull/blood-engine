@@ -1,0 +1,6 @@
+build/
+bin/
+*.o
+.cache/
+/atrium
+/atrium-generic
