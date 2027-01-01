@@ -2171,7 +2171,7 @@ pub fn play_loop(doc: StampDoc, tile: TerrainTile, w: u64,
     let tris = scene.set.len()
     window_loading(mut win, 0.90, "Opening GPU")
     let opened_gpu = try {
-        gpu_play_open(move scene, win.dpy, win.win, win.w, win.h, uncapped, npc_count + 1u64, cloud_tier)?
+        gpu_play_open(move scene, win.dpy, win.win, win.backend, win.w, win.h, uncapped, npc_count + 1u64, cloud_tier)?
     } catch {
         e => {
             out("play gpu unavailable: ${e.message}\n")?

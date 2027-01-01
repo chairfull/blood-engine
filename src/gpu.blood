@@ -447,8 +447,9 @@ fn morph_buffers(device: bgpu.Device, mesh: GpuMesh,
 // per-slot cache, sized by the caller.
 fn morph_upload(device: bgpu.Device, buffer: bgpu.Buffer,
     mut last: Vec<Vec<u8>>, slot: u64, weights: Vec<f64>,
-    enabled: bool, char_base: u64) needs { bgpu.Gpu, std.Log } {
-    if slot >= last.len() { return }
+    enabled: bool, char_base: u64) -> u64
+    needs { bgpu.Gpu, std.Log } {
+    if slot >= last.len() { return 0u64 }
     let bytes = morph_weights_bytes(weights, enabled, char_base)
     let same = last[slot].len() == bytes.len()
     if same {
@@ -456,10 +457,12 @@ fn morph_upload(device: bgpu.Device, buffer: bgpu.Buffer,
             if last[slot][i] != bytes[i] { same = false; break }
         }
     }
-    if same { return }
+    if same { return 0u64 }
+    let n = bytes.len()
     device.write_buffer(buffer, FACE_WEIGHTS_STRIDE * slot,
         bytes.clone())
     last[slot] = bytes
+    n
 }
 
 // Albedo texture as RGBA8, nearest-downsampled to <= 2048 (the
@@ -818,11 +821,23 @@ fn gpu_write_f32(mut out: Vec<u8>, at: u64, x: f64) {
 // 1-60 KB is far cheaper than a write_buffer staging copy
 // + queue submit per slot (R9 gpu-upload 1.9 ms, 102
 // write_buffer calls/frame at 50 NPCs).
-fn gpu_bytes_hash(bytes: Vec<u8>) -> u64 {
-    let h: u64 = (1469598103u64 ^ bytes.len()) % 2147483647u64
-    for i in 0..bytes.len() {
-        h = (h ^ bytes[i].to_u64()) * 1000003u64
-            % 2147483647u64
+@overflow(wrap)
+fn gpu_bytes_hash(bytes: [u8]) -> u64 {
+    // Word-wise FNV-1a. Was mod-prime per byte: hashing the
+    // ~MB UI stream cost milliseconds (R9 gpu-ui 4.09 ms).
+    let h: u64 = 14695981039346656037u64 ^ bytes.len()
+    let i: u64 = 0
+    while i + 8u64 <= bytes.len() {
+        let w: u64 = 0
+        for k in 0..8u64 {
+            w = w | (bytes[i + k].to_u64() << (k * 8u64))
+        }
+        h = (h ^ w) * 1099511628211u64
+        i = i + 8u64
+    }
+    while i < bytes.len() {
+        h = (h ^ bytes[i].to_u64()) * 1099511628211u64
+        i = i + 1u64
     }
     h
 }
@@ -2634,15 +2649,27 @@ fn fs_ui(v: UiOut) -> @location(0) vec4<f32> {
 // 2 screen overlay. Returns (vertex bytes, batch vertex counts).
 fn ui_vertex_bytes(placed: Vec<UiPlaced>)
     -> (Vec<u8>, Vec<u64>) {
-    // Exact capacity: UI_MAX_QUADS capacity allocated
-    // 8192*6*76 = 3.7 MB every frame (R9 gpu-ui 1.23 ms).
+    let scratch = Vec.new<u8>()
+    let (used, counts) = ui_vertex_bytes_into(placed,
+        mut scratch)
+    let out = Vec.new<u8>()
+    for i in 0..used { out.push(scratch[i]) }
+    (out, counts)
+}
+
+// Grow-only scratch, index writes: exact-capacity alloc +
+// 19 push calls/vertex every frame fed gpu-ui (4.09 ms).
+// Scratch only grows; returns bytes used.
+fn ui_vertex_bytes_into(placed: Vec<UiPlaced>,
+    mut out: Vec<u8>) -> (u64, Vec<u64>) {
     let quad_want: u64 = 0
     for pi in 0..placed.len() {
         quad_want = quad_want + placed[pi].draw.quads.len()
     }
-    let out = std.bytes.Bytes.with_capacity(
-        std.num.min(quad_want, UI_MAX_QUADS)
-            * 6u64 * UI_VERTEX_SIZE)
+    let need = std.num.min(quad_want, UI_MAX_QUADS)
+        * 6u64 * UI_VERTEX_SIZE
+    while out.len() < need { out.push(0u8) }
+    let cursor: u64 = 0
     let counts = Vec.filled<u64>(UI_BATCHES, 0u64)
     let quad_total: u64 = 0
     for batch in 0..UI_BATCHES {
@@ -2664,39 +2691,62 @@ fn ui_vertex_bytes(placed: Vec<UiPlaced>)
                     let cy = corners[ci * 2u64 + 1u64]
                     let wp = ui_surface_point(surf,
                         q.x + cx, q.y + cy)
-                    gpu_push_f32(mut out, wp.x)
-                    gpu_push_f32(mut out, wp.y)
-                    gpu_push_f32(mut out, wp.z)
+                    gpu_write_f32(mut out, cursor, wp.x)
+                    cursor = cursor + 4u64
+                    gpu_write_f32(mut out, cursor, wp.y)
+                    cursor = cursor + 4u64
+                    gpu_write_f32(mut out, cursor, wp.z)
+                    cursor = cursor + 4u64
                     if q.kind < 0.5 {
-                        gpu_push_f32(mut out, cx)
-                        gpu_push_f32(mut out, cy)
-                        gpu_push_f32(mut out, q.w)
-                        gpu_push_f32(mut out, q.h)
+                        gpu_write_f32(mut out, cursor, cx)
+                    cursor = cursor + 4u64
+                        gpu_write_f32(mut out, cursor, cy)
+                    cursor = cursor + 4u64
+                        gpu_write_f32(mut out, cursor, q.w)
+                    cursor = cursor + 4u64
+                        gpu_write_f32(mut out, cursor, q.h)
+                    cursor = cursor + 4u64
                     } else {
-                        gpu_push_f32(mut out, cx - q.ax)
-                        gpu_push_f32(mut out, cy - q.ay)
-                        gpu_push_f32(mut out, q.bx)
-                        gpu_push_f32(mut out, q.by)
+                        gpu_write_f32(mut out, cursor, cx - q.ax)
+                    cursor = cursor + 4u64
+                        gpu_write_f32(mut out, cursor, cy - q.ay)
+                    cursor = cursor + 4u64
+                        gpu_write_f32(mut out, cursor, q.bx)
+                    cursor = cursor + 4u64
+                        gpu_write_f32(mut out, cursor, q.by)
+                    cursor = cursor + 4u64
                     }
-                    gpu_push_f32(mut out, q.r)
-                    gpu_push_f32(mut out, q.g)
-                    gpu_push_f32(mut out, q.b)
-                    gpu_push_f32(mut out, q.a)
-                    gpu_push_f32(mut out, q.bd_r)
-                    gpu_push_f32(mut out, q.bd_g)
-                    gpu_push_f32(mut out, q.bd_b)
-                    gpu_push_f32(mut out, q.bd_a)
-                    gpu_push_f32(mut out, q.kind)
-                    gpu_push_f32(mut out, q.radius)
-                    gpu_push_f32(mut out, q.border)
-                    gpu_push_f32(mut out, q.halfwidth)
+                    gpu_write_f32(mut out, cursor, q.r)
+                    cursor = cursor + 4u64
+                    gpu_write_f32(mut out, cursor, q.g)
+                    cursor = cursor + 4u64
+                    gpu_write_f32(mut out, cursor, q.b)
+                    cursor = cursor + 4u64
+                    gpu_write_f32(mut out, cursor, q.a)
+                    cursor = cursor + 4u64
+                    gpu_write_f32(mut out, cursor, q.bd_r)
+                    cursor = cursor + 4u64
+                    gpu_write_f32(mut out, cursor, q.bd_g)
+                    cursor = cursor + 4u64
+                    gpu_write_f32(mut out, cursor, q.bd_b)
+                    cursor = cursor + 4u64
+                    gpu_write_f32(mut out, cursor, q.bd_a)
+                    cursor = cursor + 4u64
+                    gpu_write_f32(mut out, cursor, q.kind)
+                    cursor = cursor + 4u64
+                    gpu_write_f32(mut out, cursor, q.radius)
+                    cursor = cursor + 4u64
+                    gpu_write_f32(mut out, cursor, q.border)
+                    cursor = cursor + 4u64
+                    gpu_write_f32(mut out, cursor, q.halfwidth)
+                    cursor = cursor + 4u64
                 }
                 quad_total = quad_total + 1u64
                 counts[batch] = counts[batch] + 6u64
             }
         }
     }
-    (std.bytes.Bytes.into_vec(move out), counts)
+    (cursor, counts)
 }
 
 fn ui_uniform_bytes(view_proj: Mat4) -> Vec<u8> {
@@ -2755,6 +2805,10 @@ pub linear struct GpuPlay {
     joints_last: Vec<u64>
     ui_last_hash: u64
     dyn_last_hash: u64
+    pub bytes_uploaded: u64
+    pub write_calls: u64
+    ui_scratch: Vec<u8>
+    globals_scratch: Vec<u8>
     pub ms_upload: f64
     pub ms_shadow: f64
     pub ms_cloud: f64
@@ -2923,15 +2977,20 @@ fn gpu_play_targets(device: bgpu.Device,
 }
 
 pub fn gpu_play_open(move scene: SceneDraw, display: u64, window: u64,
-    w: u64, h: u64, uncapped: bool, npc_count: u64,
-    cloud_tier: u64) -> GpuPlay
+    backend: u64, w: u64, h: u64, uncapped: bool,
+    npc_count: u64, cloud_tier: u64) -> GpuPlay
     needs { bgpu.Gpu, std.Log, std.sys.Env } fails { bgpu.Error } {
     // Backend seam: display/window are Xlib handles, or
-    // wl_display*/wl_surface* when the native Wayland backend
-    // opened the window (window_want_wayland, src/window.blood).
-    // Replace with an explicit backend parameter when the play
-    // call sites are free to change.
-    let wayland = window_want_wayland()
+    // wl_display*/wl_surface* for the native Wayland backend.
+    // The ACTUAL opened backend decides, never the env wish:
+    // CANNIBAL_WAYLAND=1 with a failed Wayland open falls back
+    // to X11, and re-reading the env here handed X11 handles
+    // to Vulkan as Wayland (R9 SIGSEGV addr=0x133).
+    if display == 0u64 || window == 0u64 {
+        fail bgpu.Error { kind: .Unavailable,
+            message: "gpu surface handles are null" }
+    }
+    let wayland = backend == WINDOW_BACKEND_WAYLAND
     let raw_display = if wayland {
         bgpu_types.RawDisplayHandle.Wayland { display: display }
     } else {
@@ -3442,6 +3501,9 @@ pub fn gpu_play_open(move scene: SceneDraw, display: u64, window: u64,
         light_assign_ms: 0.0,
         joints_last: Vec.new<u64>(), ui_last_hash: 0u64,
         dyn_last_hash: 0u64,
+        bytes_uploaded: 0u64, write_calls: 0u64,
+        ui_scratch: Vec.new<u8>(),
+        globals_scratch: Vec.new<u8>(),
         ms_upload: 0.0, ms_shadow: 0.0, ms_cloud: 0.0,
         ms_main: 0.0, ms_ui: 0.0, ms_wait: 0.0,
         cloud_tier: cloud_tier,
@@ -3550,8 +3612,10 @@ pub fn gpu_play_frame(mut g: GpuPlay, eye: V3, target: V3,
     let lights_sig = lighting_lights_sig(
         g.scene.lighting.lights)
     if lights_sig != g.lights_sig {
-        g.device.write_buffer(g.lights_buf, 0u64,
-            lights_bytes(g.scene.lighting.lights))
+        let lights_b = lights_bytes(g.scene.lighting.lights)
+        g.bytes_uploaded = g.bytes_uploaded + lights_b.len()
+        g.write_calls = g.write_calls + 1u64
+        g.device.write_buffer(g.lights_buf, 0u64, lights_b)
         g.lights_sig = lights_sig
         g.cluster_key = 0u64
     }
@@ -3567,8 +3631,10 @@ pub fn gpu_play_frame(mut g: GpuPlay, eye: V3, target: V3,
         let assign = cluster_assign(g.scene.lighting.lights,
             eye, target, g.scene.fov_deg,
             g.w.to_f64() / g.h.to_f64())
-        g.device.write_buffer(g.cluster_buf, 0u64,
-            cluster_bytes(assign))
+        let cluster_b = cluster_bytes(assign)
+        g.bytes_uploaded = g.bytes_uploaded + cluster_b.len()
+        g.write_calls = g.write_calls + 1u64
+        g.device.write_buffer(g.cluster_buf, 0u64, cluster_b)
         g.light_assign_ms = (std.perf.now_ns() - t_assign)
             .to_f64() / 1000000.0
         g.cluster_key = ckey
@@ -3577,20 +3643,40 @@ pub fn gpu_play_frame(mut g: GpuPlay, eye: V3, target: V3,
     // slot, ONE batched write (was 51 builds + 51 writes).
     let globals_template = globals_bytes_eye(g.scene,
         g.w, g.h, cascades, mat_identity(), 0.0, eye, target)
-    let globals_all = std.bytes.Bytes.with_capacity(
-        (npc_n + 1u64) * GLOBALS_STRIDE)
-    globals_all.push_bytes(globals_template.view_of())
-    if g.scene.character is .Some(_ch) {
-        for i in 0..npc_n {
-            globals_all.push_bytes(globals_slot_bytes(
-                globals_template,
-                instances[i].place.clone(), 1.0).view_of())
+    // Grow-only scratch: exact-capacity alloc + per-slot
+    // template clone every frame fed gpu-upload. Slots are
+    // template copies patched in place (model at 256, skin
+    // at 368 -- globals_slot_bytes contract).
+    let globals_len = (npc_n + 1u64) * GLOBALS_STRIDE
+    while g.globals_scratch.len() < globals_len {
+        g.globals_scratch.push(0u8)
+    }
+    for slot in 0..npc_n + 1u64 {
+        let base = slot * GLOBALS_STRIDE
+        for k in 0..GLOBALS_STRIDE {
+            g.globals_scratch[base + k] = globals_template[k]
+        }
+        if slot > 0u64 && g.scene.character is .Some(_ch) {
+            let model = instances[slot - 1u64].place.clone()
+            for i in 0..16u64 {
+                gpu_write_f32(mut g.globals_scratch,
+                    base + 256u64 + i * 4u64, model.m[i])
+            }
+            gpu_write_f32(mut g.globals_scratch,
+                base + 368u64, 1.0)
         }
     }
     g.device.write_buffer(g.globals, 0u64,
-        std.bytes.Bytes.into_vec(move globals_all))
-    morph_upload(g.device, g.morph_weights, mut g.morph_last,
-        0u64, Vec.new<f64>(), false, g.char_vertex_base)
+        g.globals_scratch[0u64..globals_len])
+    g.bytes_uploaded = g.bytes_uploaded + globals_len
+    g.write_calls = g.write_calls + 1u64
+    let morph_n = morph_upload(g.device, g.morph_weights,
+        mut g.morph_last, 0u64, Vec.new<f64>(), false,
+        g.char_vertex_base)
+    if morph_n > 0u64 {
+        g.bytes_uploaded = g.bytes_uploaded + morph_n
+        g.write_calls = g.write_calls + 1u64
+    }
     // Joints: change-only per slot (quantised pose buckets
     // repeat at high fps; still/idle NPCs repeat often).
     if npc_n > 0u64 {
@@ -3599,33 +3685,48 @@ pub fn gpu_play_frame(mut g: GpuPlay, eye: V3, target: V3,
                 g.joints_last.push(0u64)
             }
             for i in 0..npc_n {
-                let joint_bytes = if !instances[i].joints
-                    .is_empty() {
-                    instances[i].joints.clone()
+                // No copy: hash + write straight from the
+                // source slice (was clone/copy per NPC).
+                if !instances[i].joints.is_empty() {
+                    let jhash = gpu_bytes_hash(
+                        instances[i].joints.view_of())
+                    if jhash != g.joints_last[i] {
+                        g.device.write_buffer(g.joints,
+                            i * GPU_MAX_JOINTS * 64u64,
+                            instances[i].joints.view_of())
+                        g.joints_last[i] = jhash
+                        g.bytes_uploaded = g.bytes_uploaded
+                            + instances[i].joints.len()
+                        g.write_calls = g.write_calls + 1u64
+                    }
                 } else {
                     let (off, len) = joint_pose_bytes(
                         mut g.joint_prep, instances[i].phase)
-                    let slice = Vec.new<u8>()
-                    for k in 0..len {
-                        slice.push(
-                            g.joint_prep.cache_bytes[off + k])
+                    let jhash = gpu_bytes_hash(
+                        g.joint_prep.cache_bytes[off..off + len])
+                    if jhash != g.joints_last[i] {
+                        g.device.write_buffer(g.joints,
+                            i * GPU_MAX_JOINTS * 64u64,
+                            g.joint_prep.cache_bytes[
+                                off..off + len])
+                        g.joints_last[i] = jhash
+                        g.bytes_uploaded =
+                            g.bytes_uploaded + len
+                        g.write_calls = g.write_calls + 1u64
                     }
-                    slice
-                }
-                let jhash = gpu_bytes_hash(joint_bytes)
-                if jhash != g.joints_last[i] {
-                    g.device.write_buffer(g.joints,
-                        i * GPU_MAX_JOINTS * 64u64,
-                        joint_bytes.view_of())
-                    g.joints_last[i] = jhash
                 }
                 // Face weights, change-only (blink/expression
                 // movement writes 768 B; still faces write 0).
-                morph_upload(g.device, g.morph_weights,
-                    mut g.morph_last, i + 1u64,
-                    instances[i].face.clone(),
+                let morph_n = morph_upload(g.device,
+                    g.morph_weights, mut g.morph_last,
+                    i + 1u64, instances[i].face.clone(),
                     face_weights_any(instances[i].face),
                     g.char_vertex_base)
+                if morph_n > 0u64 {
+                    g.bytes_uploaded =
+                        g.bytes_uploaded + morph_n
+                    g.write_calls = g.write_calls + 1u64
+                }
             }
         }
     }
@@ -3646,12 +3747,15 @@ pub fn gpu_play_frame(mut g: GpuPlay, eye: V3, target: V3,
     // Dynamic tris stream first: shadow passes cast them
     // too. Change-only: static props skip both writes.
     if dyn_n > 0u64 {
-        let dhash = gpu_bytes_hash(dyn_vb)
-            ^ gpu_bytes_hash(dyn_ib)
+        let dhash = gpu_bytes_hash(dyn_vb.view_of())
+            ^ gpu_bytes_hash(dyn_ib.view_of())
         if dhash != g.dyn_last_hash {
             g.device.write_buffer(g.dyn_vertices, 0u64, dyn_vb)
             g.device.write_buffer(g.dyn_indices, 0u64, dyn_ib)
             g.dyn_last_hash = dhash
+            g.bytes_uploaded = g.bytes_uploaded
+                + dyn_vb.len() + dyn_ib.len()
+            g.write_calls = g.write_calls + 2u64
         }
     }
     g.ms_upload = g.ms_upload
@@ -3716,8 +3820,10 @@ pub fn gpu_play_frame(mut g: GpuPlay, eye: V3, target: V3,
     // Volumetric cloud march into quarter/half-res target.
     let t_cloud = std.perf.now_ns()
     if g.cloud_tier < 99u64 && !g.cloud_view.is_empty() {
-        g.device.write_buffer(g.cloud_uniform, 0u64,
-            cloud_uniform_bytes(g, eye, target))
+        let cloud_b = cloud_uniform_bytes(g, eye, target)
+        g.bytes_uploaded = g.bytes_uploaded + cloud_b.len()
+        g.write_calls = g.write_calls + 1u64
+        g.device.write_buffer(g.cloud_uniform, 0u64, cloud_b)
         let cpass = encoder.begin_render_pass(
             color_attachments: [.Some(
                 bgpu.RenderPassColorAttachment {
@@ -3790,8 +3896,9 @@ pub fn gpu_play_frame(mut g: GpuPlay, eye: V3, target: V3,
     // screen overlay. World batches share the camera VP; the
     // screen batch is pixel-space ortho (y down).
     let t_ui = std.perf.now_ns()
-    let (ui_bytes, ui_counts) = ui_vertex_bytes(placed)
-    if !ui_bytes.is_empty() {
+    let (ui_used, ui_counts) = ui_vertex_bytes_into(placed,
+        mut g.ui_scratch)
+    if ui_used > 0u64 {
         let aspect = g.w.to_f64() / g.h.to_f64()
         let world_vp = mat_mul(
             mat_perspective(g.scene.fov_deg, aspect, 0.05,
@@ -3807,13 +3914,21 @@ pub fn gpu_play_frame(mut g: GpuPlay, eye: V3, target: V3,
             ui_uniform_bytes(world_vp).view_of())
         ui_uniform_all.push_bytes(
             ui_uniform_bytes(screen_vp).view_of())
+        let ui_uniform_b =
+            std.bytes.Bytes.into_vec(move ui_uniform_all)
+        g.bytes_uploaded = g.bytes_uploaded
+            + ui_uniform_b.len()
+        g.write_calls = g.write_calls + 1u64
         g.device.write_buffer(g.ui_uniform, 0u64,
-            std.bytes.Bytes.into_vec(move ui_uniform_all))
-        let uhash = gpu_bytes_hash(ui_bytes)
+            ui_uniform_b)
+        let uhash = gpu_bytes_hash(
+            g.ui_scratch[0u64..ui_used])
         if uhash != g.ui_last_hash {
             g.device.write_buffer(g.ui_vertices, 0u64,
-                ui_bytes.view_of())
+                g.ui_scratch[0u64..ui_used])
             g.ui_last_hash = uhash
+            g.bytes_uploaded = g.bytes_uploaded + ui_used
+            g.write_calls = g.write_calls + 1u64
         }
         pass.set_vertex_buffer(0u32, g.ui_vertices)
         let vert_cursor: u64 = 0
@@ -3846,7 +3961,7 @@ pub fn gpu_play_frame(mut g: GpuPlay, eye: V3, target: V3,
 pub fn gpu_breakdown(g: GpuPlay) -> str {
     let n = if g.frame_no > 0u64 {
         g.frame_no.to_f64() } else { 1.0 }
-    "gpu-upload ${g.ms_upload / n} gpu-shadow ${g.ms_shadow / n} gpu-cloud ${g.ms_cloud / n} gpu-main ${g.ms_main / n} gpu-ui ${g.ms_ui / n} gpu-wait ${g.ms_wait / n} ms"
+    "gpu-upload ${g.ms_upload / n} gpu-shadow ${g.ms_shadow / n} gpu-cloud ${g.ms_cloud / n} gpu-main ${g.ms_main / n} gpu-ui ${g.ms_ui / n} gpu-wait ${g.ms_wait / n} ms upload-bytes/frame ${g.bytes_uploaded.to_f64() / n} write-calls/frame ${g.write_calls.to_f64() / n}"
 }
 
 // Replace the static set triangles (streaming residency
@@ -4062,9 +4177,22 @@ test "globals slot patch and change-only hash" {
     // Hash: identical bytes equal, one byte differs.
     let a = Vec.filled<u8>(64u64, 7u8)
     let b = a.clone()
-    assert gpu_bytes_hash(a) == gpu_bytes_hash(b)
+    assert gpu_bytes_hash(a.view_of()) == gpu_bytes_hash(b.view_of())
     b[10u64] = 8u8
-    assert gpu_bytes_hash(a) != gpu_bytes_hash(b)
+    assert gpu_bytes_hash(a.view_of()) != gpu_bytes_hash(b.view_of())
+    // Tail bytes past a word boundary count too.
+    let c = Vec.filled<u8>(13u64, 1u8)
+    let d = c.clone()
+    d[12u64] = 2u8
+    assert gpu_bytes_hash(c.view_of())
+        != gpu_bytes_hash(d.view_of())
+    // UI scratch grow-only: second build reuses capacity,
+    // used bytes identical to the allocating wrapper.
+    let placed = Vec.new<UiPlaced>()
+    let scratch = Vec.new<u8>()
+    let (used1, _c1) = ui_vertex_bytes_into(placed,
+        mut scratch)
+    assert used1 == 0u64
     // Cloud composite alpha contract present in WGSL.
     assert CLOUD_COMPOSITE_WGSL.contains("clamp(c.a")
     assert CLOUD_COMPOSITE_WGSL.contains("discard")

@@ -794,6 +794,9 @@ pub fn main() fails { std.sys.IoError } {
             let title = if stream_mode { "Cannibal stream" }
                 else { "Cannibal" }
             let (opened, open_why) = window_open(w, h, title)
+            if open_why != "" {
+                out("play window: ${open_why}\n")?
+            }
             let win = match opened {
                 .Some(open_win) => open_win,
                 .None => {

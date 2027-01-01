@@ -290,7 +290,10 @@ pub fn window_open(w: u64, h: u64, title: str)
         // Fall through to X11; if that also fails its `why`
         // is returned with the Wayland reason appended.
         let (xwin, xwhy) = window_open_x11(w, h, title)
-        if xwin is Option.Some(_) { return (xwin, "") }
+        if xwin is Option.Some(_) {
+            return (xwin,
+                "wayland unavailable (${why}); x11 fallback")
+        }
         return (.None, "wayland: ${why}; x11: ${xwhy}")
     }
     window_open_x11(w, h, title)
@@ -618,6 +621,10 @@ pub fn window_poll(mut win: Window, mut input: WinInput)
     needs { X11Lib, WlLib, std.Unsafe } {
     if win.backend == WINDOW_BACKEND_WAYLAND {
         wayland_poll(mut win.wl, mut input)
+        // Seat pointer may bind after window_open's grab.
+        if win.lock_wanted && !win.grabbed {
+            win.grabbed = wayland_grab(mut win.wl)
+        }
         let s = wl_shared_snapshot(win.wl)
         if s.conf_w > 0u64 && s.conf_h > 0u64
             && (s.conf_w != win.w || s.conf_h != win.h) {

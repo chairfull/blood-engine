@@ -377,10 +377,21 @@ pub fn wl_cb_relative_motion(data: u64, _proxy: u64,
 // ---- wl_interface construction (xdg / zwp) ----
 
 // One wl_message: name ptr, signature ptr, types ptr (24 B).
-// One wl_interface: name, version(i32)+pad, method_count,
-// methods, event_count, events (48 B with padding).
+// One wl_interface (LP64, as wayland-scanner emits):
+//   name@0, version(i32)@8, method_count(i32)@12,
+//   methods@16, event_count(i32)@24, events@32 -> 40 B.
+// The first cut wrote counts as u64 at 16/32, so libwayland
+// read methods=(small count) and events=(count): every
+// xdg/zwp marshal dereferenced a near-null table, Wayland
+// open failed, X11 fallback ran, and the GPU seam then
+// mislabelled X11 handles as Wayland (R9 SIGSEGV 0x133).
 pub const WL_MESSAGE_SIZE: u64 = 24
-pub const WL_INTERFACE_SIZE: u64 = 48
+pub const WL_INTERFACE_SIZE: u64 = 40
+pub const WL_IFACE_VERSION_OFF: u64 = 8
+pub const WL_IFACE_METHOD_COUNT_OFF: u64 = 12
+pub const WL_IFACE_METHODS_OFF: u64 = 16
+pub const WL_IFACE_EVENT_COUNT_OFF: u64 = 24
+pub const WL_IFACE_EVENTS_OFF: u64 = 32
 
 fn wl_write_u64(addr: u64, v: u64) needs { std.Unsafe } {
     provide { std.Unsafe } {
@@ -407,20 +418,71 @@ fn wl_types(fp: Vec<u64>, entries: Vec<u64>) -> u64
     mem
 }
 
+// Args in a wl signature: type chars i/u/f/s/o/n/a/h;
+// '?' (nullable) and leading version digits are not args.
+pub fn wl_sig_arg_count(sig: u64) -> u64 needs { std.Unsafe } {
+    if sig == 0u64 { return 0u64 }
+    let count: u64 = 0
+    provide { std.Unsafe } {
+        let p = std.ffi.Ptr.from_raw<u8>(sig)
+        let i: u64 = 0
+        while i < 64u64 {
+            let b = p.read_at(i)
+            if b == 0u8 { break }
+            if b == 105u8 || b == 117u8 || b == 102u8
+                || b == 115u8 || b == 111u8 || b == 110u8
+                || b == 97u8 || b == 104u8 {
+                count = count + 1u64
+            }
+            i = i + 1u64
+        }
+    }
+    count
+}
+
 // Build one wl_message array from (name, signature, types).
+// types[i] == 0 with args present gets a zeroed types array
+// of arg-count length: libwayland indexes types[arg] during
+// marshal, so a NULL types pointer is a near-null deref.
 fn wl_messages(fp: Vec<u64>, names: Vec<u64>, sigs: Vec<u64>,
     types: Vec<u64>) -> u64 needs { WlLib, std.Unsafe } {
     if names.is_empty() { return 0u64 }
+    if sigs.len() != names.len() || types.len() != names.len() {
+        return 0u64
+    }
     let mem = WlLib.malloc(fp[WL_MALLOC],
         names.len() * WL_MESSAGE_SIZE)
     if mem == 0u64 { return 0u64 }
     for i in 0..names.len() {
         let at = mem + i * WL_MESSAGE_SIZE
+        let t = types[i]
+        if t == 0u64 {
+            let argc = wl_sig_arg_count(sigs[i])
+            if argc > 0u64 {
+                t = wl_types(fp, Vec.filled<u64>(argc, 0u64))
+                if t == 0u64 { return 0u64 }
+            }
+        }
         wl_write_u64(at, names[i])
         wl_write_u64(at + 8u64, sigs[i])
-        wl_write_u64(at + 16u64, types[i])
+        wl_write_u64(at + 16u64, t)
     }
     mem
+}
+
+fn wl_interface_fill(mem: u64, name: u64, version: u32,
+    methods: u64, method_count: u64, events: u64,
+    event_count: u64) needs { std.Unsafe } {
+    if mem == 0u64 { return }
+    wl_write_u64(mem, name)
+    wl_write_u32(mem + WL_IFACE_VERSION_OFF, version)
+    wl_write_u32(mem + WL_IFACE_METHOD_COUNT_OFF,
+        method_count.to_u32())
+    wl_write_u64(mem + WL_IFACE_METHODS_OFF, methods)
+    wl_write_u32(mem + WL_IFACE_EVENT_COUNT_OFF,
+        event_count.to_u32())
+    wl_write_u64(mem + 28u64, 0u32.to_u64())
+    wl_write_u64(mem + WL_IFACE_EVENTS_OFF, events)
 }
 
 fn wl_interface(fp: Vec<u64>, name: u64, version: u32,
@@ -428,13 +490,8 @@ fn wl_interface(fp: Vec<u64>, name: u64, version: u32,
     event_count: u64) -> u64 needs { WlLib, std.Unsafe } {
     let mem = WlLib.malloc(fp[WL_MALLOC], WL_INTERFACE_SIZE)
     if mem == 0u64 { return 0u64 }
-    wl_write_u64(mem, name)
-    wl_write_u32(mem + 8u64, version)
-    wl_write_u32(mem + 12u64, 0u32)
-    wl_write_u64(mem + 16u64, method_count)
-    wl_write_u64(mem + 24u64, methods)
-    wl_write_u64(mem + 32u64, event_count)
-    wl_write_u64(mem + 40u64, events)
+    wl_interface_fill(mem, name, version, methods,
+        method_count, events, event_count)
     mem
 }
 
@@ -443,17 +500,57 @@ fn cstr_addr(s: std.ffi.CStr) -> u64 { s.as_ptr() }
 // xdg-shell + pointer protocol interfaces. Returns
 // (wm_base, xdg_surface, toplevel, rel_mgr, rel_pointer,
 // constraints, locked_pointer) or all-zero on malloc failure.
-// surface_iface / pointer_iface / region_iface are the core
-// libwayland symbols, referenced from types arrays.
+// surface/pointer/region/seat/output are core libwayland
+// symbols referenced from types arrays. Placeholder
+// interfaces are allocated first so every object/new_id arg
+// carries its real interface in types[] (scanner parity);
+// tables are filled into the same allocations afterwards.
 pub fn wl_build_interfaces(fp: Vec<u64>, surface_iface: u64,
-    pointer_iface: u64, region_iface: u64)
+    pointer_iface: u64, region_iface: u64, seat_iface: u64,
+    output_iface: u64)
     -> (u64, u64, u64, u64, u64, u64, u64)
     needs { WlLib, std.Unsafe } {
-    // Placeholder interfaces first (types arrays reference
-    // each other); method/event tables filled in below by
-    // rewriting the same allocations is not possible through
-    // wl_interface() alone, so build leaves first.
-    // xdg_positioner (only referenced, never bound by us).
+    let zero = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+    if fp.len() <= WL_MALLOC || fp[WL_MALLOC] == 0u64
+        || surface_iface == 0u64 || pointer_iface == 0u64 {
+        return zero
+    }
+    let positioner = wl_interface(fp,
+        cstr_addr(c"xdg_positioner"), 1u32, 0u64, 0u64,
+        0u64, 0u64)
+    let toplevel = wl_interface(fp,
+        cstr_addr(c"xdg_toplevel"), 1u32, 0u64, 0u64,
+        0u64, 0u64)
+    let popup = wl_interface(fp, cstr_addr(c"xdg_popup"),
+        1u32, 0u64, 0u64, 0u64, 0u64)
+    let xdg_surface = wl_interface(fp,
+        cstr_addr(c"xdg_surface"), 1u32, 0u64, 0u64,
+        0u64, 0u64)
+    let wm_base = wl_interface(fp, cstr_addr(c"xdg_wm_base"),
+        1u32, 0u64, 0u64, 0u64, 0u64)
+    let rel_pointer = wl_interface(fp,
+        cstr_addr(c"zwp_relative_pointer_v1"), 1u32,
+        0u64, 0u64, 0u64, 0u64)
+    let rel_mgr = wl_interface(fp,
+        cstr_addr(c"zwp_relative_pointer_manager_v1"), 1u32,
+        0u64, 0u64, 0u64, 0u64)
+    let locked = wl_interface(fp,
+        cstr_addr(c"zwp_locked_pointer_v1"), 1u32,
+        0u64, 0u64, 0u64, 0u64)
+    let confined = wl_interface(fp,
+        cstr_addr(c"zwp_confined_pointer_v1"), 1u32,
+        0u64, 0u64, 0u64, 0u64)
+    let constraints = wl_interface(fp,
+        cstr_addr(c"zwp_pointer_constraints_v1"), 1u32,
+        0u64, 0u64, 0u64, 0u64)
+    if positioner == 0u64 || toplevel == 0u64 || popup == 0u64
+        || xdg_surface == 0u64 || wm_base == 0u64
+        || rel_pointer == 0u64 || rel_mgr == 0u64
+        || locked == 0u64 || confined == 0u64
+        || constraints == 0u64 {
+        return zero
+    }
+    // xdg_positioner (referenced, never bound by us).
     let pos_methods = wl_messages(fp,
         [cstr_addr(c"destroy"), cstr_addr(c"set_size"),
          cstr_addr(c"set_anchor_rect"), cstr_addr(c"set_anchor"),
@@ -464,9 +561,8 @@ pub fn wl_build_interfaces(fp: Vec<u64>, surface_iface: u64,
          cstr_addr(c"u"), cstr_addr(c"u"), cstr_addr(c"u"),
          cstr_addr(c"ii")],
         [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64])
-    let positioner = wl_interface(fp,
-        cstr_addr(c"xdg_positioner"), 1u32, pos_methods, 7u64,
-        0u64, 0u64)
+    wl_interface_fill(positioner, cstr_addr(c"xdg_positioner"),
+        1u32, pos_methods, 7u64, 0u64, 0u64)
     // xdg_toplevel.
     let top_methods = wl_messages(fp,
         [cstr_addr(c"destroy"), cstr_addr(c"set_parent"),
@@ -483,17 +579,31 @@ pub fn wl_build_interfaces(fp: Vec<u64>, surface_iface: u64,
          cstr_addr(c"ouu"), cstr_addr(c"ii"), cstr_addr(c"ii"),
          cstr_addr(c""), cstr_addr(c""), cstr_addr(c"?o"),
          cstr_addr(c""), cstr_addr(c"")],
-        [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64,
-         0u64, 0u64, 0u64, 0u64, 0u64, 0u64])
+        [0u64, wl_types(fp, [toplevel]), 0u64, 0u64,
+         wl_types(fp, [seat_iface, 0u64, 0u64, 0u64]),
+         wl_types(fp, [seat_iface, 0u64]),
+         wl_types(fp, [seat_iface, 0u64, 0u64]),
+         0u64, 0u64, 0u64, 0u64,
+         wl_types(fp, [output_iface]), 0u64, 0u64])
     let top_events = wl_messages(fp,
         [cstr_addr(c"configure"), cstr_addr(c"close")],
         [cstr_addr(c"iia"), cstr_addr(c"")], [0u64, 0u64])
-    let toplevel = wl_interface(fp,
-        cstr_addr(c"xdg_toplevel"), 1u32, top_methods, 14u64,
-        top_events, 2u64)
+    wl_interface_fill(toplevel, cstr_addr(c"xdg_toplevel"),
+        1u32, top_methods, 14u64, top_events, 2u64)
+    // xdg_popup (referenced by get_popup types only).
+    wl_interface_fill(popup, cstr_addr(c"xdg_popup"), 1u32,
+        wl_messages(fp,
+            [cstr_addr(c"destroy"), cstr_addr(c"grab")],
+            [cstr_addr(c""), cstr_addr(c"ou")],
+            [0u64, wl_types(fp, [seat_iface, 0u64])]),
+        2u64,
+        wl_messages(fp,
+            [cstr_addr(c"configure"),
+             cstr_addr(c"popup_done")],
+            [cstr_addr(c"iiii"), cstr_addr(c"")],
+            [0u64, 0u64]),
+        2u64)
     // xdg_surface.
-    let surf_types_popup = wl_types(fp,
-        [0u64, 0u64, 0u64])
     let surf_methods = wl_messages(fp,
         [cstr_addr(c"destroy"), cstr_addr(c"get_toplevel"),
          cstr_addr(c"get_popup"),
@@ -501,13 +611,13 @@ pub fn wl_build_interfaces(fp: Vec<u64>, surface_iface: u64,
          cstr_addr(c"ack_configure")],
         [cstr_addr(c""), cstr_addr(c"n"), cstr_addr(c"n?oo"),
          cstr_addr(c"iiii"), cstr_addr(c"u")],
-        [0u64, wl_types(fp, [toplevel]), surf_types_popup,
+        [0u64, wl_types(fp, [toplevel]),
+         wl_types(fp, [popup, xdg_surface, positioner]),
          0u64, 0u64])
     let surf_events = wl_messages(fp,
         [cstr_addr(c"configure")], [cstr_addr(c"u")], [0u64])
-    let xdg_surface = wl_interface(fp,
-        cstr_addr(c"xdg_surface"), 1u32, surf_methods, 5u64,
-        surf_events, 1u64)
+    wl_interface_fill(xdg_surface, cstr_addr(c"xdg_surface"),
+        1u32, surf_methods, 5u64, surf_events, 1u64)
     // xdg_wm_base.
     let wm_methods = wl_messages(fp,
         [cstr_addr(c"destroy"), cstr_addr(c"create_positioner"),
@@ -518,17 +628,16 @@ pub fn wl_build_interfaces(fp: Vec<u64>, surface_iface: u64,
          wl_types(fp, [xdg_surface, surface_iface]), 0u64])
     let wm_events = wl_messages(fp,
         [cstr_addr(c"ping")], [cstr_addr(c"u")], [0u64])
-    let wm_base = wl_interface(fp, cstr_addr(c"xdg_wm_base"),
+    wl_interface_fill(wm_base, cstr_addr(c"xdg_wm_base"),
         1u32, wm_methods, 4u64, wm_events, 1u64)
     // zwp_relative_pointer_v1 + manager.
-    let rel_events = wl_messages(fp,
-        [cstr_addr(c"relative_motion")],
-        [cstr_addr(c"uuiiii")], [0u64])
-    let rel_pointer = wl_interface(fp,
+    wl_interface_fill(rel_pointer,
         cstr_addr(c"zwp_relative_pointer_v1"), 1u32,
         wl_messages(fp, [cstr_addr(c"destroy")],
-            [cstr_addr(c"")], [0u64]), 1u64, rel_events, 1u64)
-    let rel_mgr = wl_interface(fp,
+            [cstr_addr(c"")], [0u64]), 1u64,
+        wl_messages(fp, [cstr_addr(c"relative_motion")],
+            [cstr_addr(c"uuiiii")], [0u64]), 1u64)
+    wl_interface_fill(rel_mgr,
         cstr_addr(c"zwp_relative_pointer_manager_v1"), 1u32,
         wl_messages(fp,
             [cstr_addr(c"destroy"),
@@ -536,8 +645,8 @@ pub fn wl_build_interfaces(fp: Vec<u64>, surface_iface: u64,
             [cstr_addr(c""), cstr_addr(c"no")],
             [0u64, wl_types(fp, [rel_pointer, pointer_iface])]),
         2u64, 0u64, 0u64)
-    // zwp_locked_pointer_v1 + constraints.
-    let locked = wl_interface(fp,
+    // zwp_locked/confined_pointer_v1 + constraints.
+    wl_interface_fill(locked,
         cstr_addr(c"zwp_locked_pointer_v1"), 1u32,
         wl_messages(fp,
             [cstr_addr(c"destroy"),
@@ -551,21 +660,35 @@ pub fn wl_build_interfaces(fp: Vec<u64>, surface_iface: u64,
             [cstr_addr(c"locked"), cstr_addr(c"unlocked")],
             [cstr_addr(c""), cstr_addr(c"")], [0u64, 0u64]),
         2u64)
-    let lock_types = wl_types(fp,
-        [locked, surface_iface, pointer_iface, region_iface,
-         0u64])
-    let constraints = wl_interface(fp,
+    wl_interface_fill(confined,
+        cstr_addr(c"zwp_confined_pointer_v1"), 1u32,
+        wl_messages(fp,
+            [cstr_addr(c"destroy"), cstr_addr(c"set_region")],
+            [cstr_addr(c""), cstr_addr(c"?o")],
+            [0u64, wl_types(fp, [region_iface])]),
+        2u64,
+        wl_messages(fp,
+            [cstr_addr(c"confined"), cstr_addr(c"unconfined")],
+            [cstr_addr(c""), cstr_addr(c"")], [0u64, 0u64]),
+        2u64)
+    wl_interface_fill(constraints,
         cstr_addr(c"zwp_pointer_constraints_v1"), 1u32,
         wl_messages(fp,
             [cstr_addr(c"destroy"), cstr_addr(c"lock_pointer"),
              cstr_addr(c"confine_pointer")],
             [cstr_addr(c""), cstr_addr(c"noo?ou"),
              cstr_addr(c"noo?ou")],
-            [0u64, lock_types, lock_types]),
+            [0u64,
+             wl_types(fp, [locked, surface_iface, pointer_iface,
+                 region_iface, 0u64]),
+             wl_types(fp, [confined, surface_iface,
+                 pointer_iface, region_iface, 0u64])]),
         3u64, 0u64, 0u64)
-    if wm_base == 0u64 || xdg_surface == 0u64
-        || toplevel == 0u64 {
-        return (0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+    if pos_methods == 0u64 || top_methods == 0u64
+        || top_events == 0u64 || surf_methods == 0u64
+        || surf_events == 0u64 || wm_methods == 0u64
+        || wm_events == 0u64 {
+        return zero
     }
     (wm_base, xdg_surface, toplevel, rel_mgr, rel_pointer,
      constraints, locked)
@@ -646,6 +769,8 @@ fn wl_sym(lib: u64, name: str) -> u64 needs { WlLib } {
             WlLib.dlsym(lib, c"wl_keyboard_interface"),
         "wl_region_interface" =>
             WlLib.dlsym(lib, c"wl_region_interface"),
+        "wl_output_interface" =>
+            WlLib.dlsym(lib, c"wl_output_interface"),
         _ => 0u64,
     }
 }
@@ -653,6 +778,12 @@ fn wl_sym(lib: u64, name: str) -> u64 needs { WlLib } {
 fn wl_marshal(wl: WlWindow, proxy: u64, opcode: u32,
     iface: u64, version: u32, args: Vec<u64>) -> u64
     needs { WlLib } {
+    // Never hand libwayland a null proxy/fn: a failed bind
+    // must degrade to the X11 fallback, not SIGSEGV.
+    if proxy == 0u64 || wl.fp.len() <= WL_MARSHAL
+        || wl.fp[WL_MARSHAL] == 0u64 {
+        return 0u64
+    }
     WlLib.proxy_marshal_array(wl.fp[WL_MARSHAL], proxy, opcode,
         iface, version, 0u32, args)
 }
@@ -695,7 +826,20 @@ fn wl_listener_mem(fp: Vec<u64>, table: Vec<u64>) -> u64
 
 fn wl_listen(mut wl: WlWindow, proxy: u64, table: Vec<u64>)
     needs { WlLib, std.Unsafe } {
-    let mem = wl_listener_mem(wl.fp, table)
+    if proxy == 0u64 || table.is_empty() || wl.state == 0u64
+        || wl.fp.len() <= WL_ADD_LISTENER
+        || wl.fp[WL_ADD_LISTENER] == 0u64 {
+        return
+    }
+    // A null listener slot is called by libwayland on that
+    // event; substitute noop for any zero entry.
+    let noop = WlLib.cb_noop().raw()
+    let filled = Vec.new<u64>()
+    for i in 0..table.len() {
+        filled.push(if table[i] == 0u64 { noop }
+            else { table[i] })
+    }
+    let mem = wl_listener_mem(wl.fp, filled)
     if mem == 0u64 { return }
     let _ = WlLib.proxy_add_listener(wl.fp[WL_ADD_LISTENER],
         proxy, mem, wl.state)
@@ -736,6 +880,7 @@ pub fn wayland_open(w: u64, h: u64, title: str)
     let pointer_iface = wl_sym(lib, "wl_pointer_interface")
     let keyboard_iface = wl_sym(lib, "wl_keyboard_interface")
     let region_iface = wl_sym(lib, "wl_region_interface")
+    let output_iface = wl_sym(lib, "wl_output_interface")
     if comp_iface == 0u64 || surface_iface == 0u64
         || seat_iface == 0u64 || pointer_iface == 0u64
         || keyboard_iface == 0u64 {
@@ -761,8 +906,11 @@ pub fn wayland_open(w: u64, h: u64, title: str)
     wl_listen(mut wl, wl.registry,
         [WlLib.cb_registry_global().raw(),
          WlLib.cb_noop().raw()])
-    let _ = WlLib.display_roundtrip(wl.fp[WL_ROUNDTRIP],
-        display)
+    if WlLib.display_roundtrip(wl.fp[WL_ROUNDTRIP],
+        display) < 0i32 {
+        wayland_close(move wl)
+        return (.None, "wl_display_roundtrip failed (registry)")
+    }
     let shared = wl_shared_snapshot(wl)
     if shared.comp_name == 0u32 || shared.xdg_name == 0u32 {
         wayland_close(move wl)
@@ -772,7 +920,7 @@ pub fn wayland_open(w: u64, h: u64, title: str)
     let (wm_iface, xdg_surf_iface, top_iface, rel_mgr_iface,
         rel_ptr_iface, con_iface, locked_iface) =
         wl_build_interfaces(wl.fp, surface_iface, pointer_iface,
-            region_iface)
+            region_iface, seat_iface, output_iface)
     if wm_iface == 0u64 {
         wayland_close(move wl)
         return (.None, "xdg interface build failed (malloc)")
@@ -845,8 +993,12 @@ pub fn wayland_open(w: u64, h: u64, title: str)
     // Initial commit -> configure; ack + commit again.
     let _ = wl_marshal(wl, wl.surface, 6u32, 0u64, comp_ver,
         Vec.new<u64>())
-    let _ = WlLib.display_roundtrip(wl.fp[WL_ROUNDTRIP],
-        display)
+    if WlLib.display_roundtrip(wl.fp[WL_ROUNDTRIP],
+        display) < 0i32 {
+        wayland_close(move wl)
+        return (.None,
+            "wl_display_roundtrip failed (configure)")
+    }
     wayland_service(mut wl)
     let _ = wl_marshal(wl, wl.surface, 6u32, 0u64, comp_ver,
         Vec.new<u64>())
@@ -869,6 +1021,9 @@ pub fn wl_shared_snapshot(wl: WlWindow) -> WlShared {
 // and once during open.
 pub fn wayland_service(mut wl: WlWindow)
     needs { WlLib, std.Unsafe } {
+    if wl.display == 0u64 || wl.fp.len() <= WL_FLUSH {
+        return
+    }
     let s = wl_shared_snapshot(wl)
     if s.ping_pending && wl.wm_base != 0u64 {
         let _ = wl_marshal(wl, wl.wm_base, 3u32, 0u64, 1u32,
@@ -932,6 +1087,11 @@ pub fn wayland_service(mut wl: WlWindow)
 // via shared configure size; caller compares with win.w/h.
 pub fn wayland_poll(mut wl: WlWindow, mut input: WinInput)
     needs { WlLib, std.Unsafe } {
+    if wl.display == 0u64 || wl.fp.len() <= WL_DISPATCH
+        || wl.fp[WL_DISPATCH] == 0u64 {
+        input.quit = true
+        return
+    }
     let _ = WlLib.display_dispatch_pending(wl.fp[WL_DISPATCH],
         wl.display)
     wayland_service(mut wl)
@@ -1018,7 +1178,9 @@ pub fn wayland_ungrab(mut wl: WlWindow) needs { WlLib } {
 }
 
 pub fn wayland_close(move wl: WlWindow) needs { WlLib } {
-    if wl.display == 0u64 { return }
+    if wl.display == 0u64 || wl.fp.len() <= WL_DISCONNECT {
+        return
+    }
     wayland_ungrab(mut wl)
     let proxies = [wl.rel_pointer, wl.keyboard, wl.pointer,
         wl.toplevel, wl.xdg_surface, wl.surface, wl.seat,
@@ -1067,6 +1229,21 @@ test "wayland registry globals recorded, others ignored" {
     assert s.xdg_name == 4u32 && s.xdg_ver == 6u32
     assert s.con_name == 6u32
     assert s.seat_name == 0u32
-    assert WL_INTERFACE_SIZE == 48u64
+    assert WL_INTERFACE_SIZE == 40u64
     assert WL_MESSAGE_SIZE == 24u64
+    assert WL_IFACE_METHODS_OFF == 16u64
+    assert WL_IFACE_EVENTS_OFF == 32u64
+    assert WL_IFACE_METHOD_COUNT_OFF == 12u64
+    assert WL_IFACE_EVENT_COUNT_OFF == 24u64
+}
+
+test "wayland signature arg counts" {
+    provide { std.Unsafe } {
+        assert wl_sig_arg_count(cstr_addr(c"")) == 0u64
+        assert wl_sig_arg_count(cstr_addr(c"s")) == 1u64
+        assert wl_sig_arg_count(cstr_addr(c"noo?ou")) == 5u64
+        assert wl_sig_arg_count(cstr_addr(c"iia")) == 3u64
+        assert wl_sig_arg_count(cstr_addr(c"usun")) == 4u64
+        assert wl_sig_arg_count(0u64) == 0u64
+    }
 }
