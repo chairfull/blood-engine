@@ -31,6 +31,26 @@ pub const NPC_SLOT1_BACK: f64 = 0.45
 pub const NPC_SLOT2_RIGHT: f64 = -0.95
 pub const NPC_SLOT2_BACK: f64 = 0.95
 
+// Brain states (docs/NPC.md).
+pub const NPC_WALK: u64 = 0
+pub const NPC_TALK: u64 = 1
+pub const NPC_REST: u64 = 2
+pub const NPC_GREET: u64 = 3
+pub const NPC_IDLE: u64 = 4
+pub const NPC_PROMOTE_R: f64 = 180.0
+
+pub fn npc_name(idx: u64) -> str {
+    match idx % 20u64 {
+        0u64 => "Ada", 1u64 => "Ben", 2u64 => "Cleo",
+        3u64 => "Dario", 4u64 => "Elin", 5u64 => "Felix",
+        6u64 => "Greta", 7u64 => "Hugo", 8u64 => "Ines",
+        9u64 => "Jonas", 10u64 => "Kira", 11u64 => "Lars",
+        12u64 => "Mina", 13u64 => "Nils", 14u64 => "Oda",
+        15u64 => "Piotr", 16u64 => "Ruth", 17u64 => "Sven",
+        18u64 => "Tara", _ => "Ulf",
+    }
+}
+
 pub struct Npc {
     pos: V3
     yaw: f64      // model forward is +Z at yaw 0 (glTF convention)
@@ -43,6 +63,18 @@ pub struct Npc {
     dist: f64     // metres travelled
     arrivals: u64
     retarget_tick: u64
+    // Brain v1 person record.
+    name_idx: u64
+    home: V3
+    hunger: f64   // 0..100 urgency, high = act
+    energy: f64
+    social: f64
+    state: u64
+    state_until: u64
+    brain_next: u64
+    promoted: bool
+    greet_ready: u64
+    notice_ready: u64
 }
 
 pub struct NpcWorld {
@@ -56,6 +88,13 @@ pub struct NpcWorld {
     ticks: u64
     arrivals: u64       // leader arrivals (group goal completions)
     goals_picked: u64
+    // Brain v1 world state.
+    hour: f64           // time of day 0..24, 1 game hour = 60 s
+    player_pos: V3
+    player_speed: f64
+    player_air: bool
+    bark: str
+    barks: u64
 }
 
 // Group size for the next group: pairs, every third group a
@@ -215,6 +254,12 @@ pub fn npc_world_new(move grid: NavGrid, count: u64, seed: u64,
         ticks: 0u64,
         arrivals: 0u64,
         goals_picked: 0u64,
+        hour: 9.0,
+        player_pos: anchor,
+        player_speed: 0.0,
+        player_air: false,
+        bark: "",
+        barks: 0u64,
     }
     let placed: u64 = 0
     let group_index: u64 = 0
@@ -273,6 +318,17 @@ pub fn npc_world_new(move grid: NavGrid, count: u64, seed: u64,
                 dist: 0.0,
                 arrivals: 0u64,
                 retarget_tick: 0u64,
+                name_idx: placed + slot,
+                home: pos,
+                hunger: 20.0 + npc_rand(mut w) * 40.0,
+                energy: 15.0 + npc_rand(mut w) * 40.0,
+                social: 20.0 + npc_rand(mut w) * 40.0,
+                state: NPC_WALK,
+                state_until: 0u64,
+                brain_next: (placed + slot) * 7u64 % 45u64,
+                promoted: true,
+                greet_ready: 0u64,
+                notice_ready: 0u64,
             })
         }
         // First goal; if the spawn component has no reachable
@@ -290,12 +346,160 @@ pub fn npc_world_from_tile(tile: TerrainTile, count: u64,
     npc_world_new(move nav_from_tile(tile), count, seed, anchor)
 }
 
+
+// ---- Brain v1: person records, needs, schedule, perception ---
+//
+// Slow tick: each leader thinks every 15-60 ticks (1-4 Hz),
+// staggered by index; companions follow the leader's state.
+// Needs are urgencies 0..100. Schedule by hour, needs override.
+// Far NPCs demote to records: no avoidance, slower brain, but
+// nav movement continues so they still arrive.
+
+pub fn npc_schedule_state(hour: f64) -> u64 {
+    if hour < 6.0 || hour >= 22.0 { return NPC_REST }
+    if hour < 9.0 { return NPC_IDLE }
+    if hour < 17.0 { return NPC_WALK }
+    NPC_TALK
+}
+
+// What the leader wants now: needs first, then schedule.
+pub fn npc_desired_state(npc: Npc, hour: f64) -> u64 {
+    if npc.energy > 78.0 { return NPC_REST }
+    if npc.hunger > 80.0 { return NPC_IDLE } // eat at pad
+    if npc.social > 75.0 { return NPC_TALK }
+    npc_schedule_state(hour)
+}
+
+fn npc_bark(mut w: NpcWorld, idx: u64, line: str) {
+    w.bark = "${npc_name(w.npcs[idx].name_idx)}: ${line}"
+    w.barks = w.barks + 1u64
+}
+
+fn npc_set_group_state(mut w: NpcWorld, leader: u64,
+    state: u64, ticks: u64) {
+    let group = w.npcs[leader].group
+    for i in 0..w.npcs.len() {
+        if w.npcs[i].group != group { continue }
+        let npc = w.npcs[i].clone()
+        npc.state = state
+        npc.state_until = w.ticks + ticks
+        w.npcs[i] = npc
+    }
+}
+
+// Leader decision on arrival / state expiry / brain tick.
+fn npc_brain_decide(mut w: NpcWorld, li: u64) {
+    let want = npc_desired_state(w.npcs[li], w.hour)
+    if want == NPC_WALK {
+        if npc_group_new_goal(mut w, li) {
+            npc_set_group_state(mut w, li, NPC_WALK, 0u64)
+        } else {
+            npc_set_group_state(mut w, li, NPC_IDLE, 300u64)
+        }
+    } else if want == NPC_REST
+        && npc_dist_xz(w.npcs[li].pos, w.npcs[li].home) > 6.0 {
+        // Walk home first, rest on arrival.
+        let home = w.npcs[li].home
+        let group = w.npcs[li].group
+        for i in 0..w.npcs.len() {
+            if w.npcs[i].group != group { continue }
+            let slot_goal = npc_slot_goal(home,
+                w.npcs[i].pos, w.npcs[i].slot)
+            npc_retarget(mut w, i, slot_goal, home)
+        }
+        npc_set_group_state(mut w, li, NPC_WALK, 0u64)
+    } else {
+        // Talk/rest/idle in place: pairs face each other in step.
+        let dur = if want == NPC_TALK { 600u64 }
+            else if want == NPC_REST { 1200u64 } else { 360u64 }
+        npc_set_group_state(mut w, li, want, dur)
+    }
+}
+
+fn npc_brain_tick(mut w: NpcWorld, i: u64) {
+    let npc = w.npcs[i].clone()
+    // Promote/demote by player distance.
+    npc.promoted = npc_dist_xz(npc.pos, w.player_pos)
+        <= NPC_PROMOTE_R
+    // Needs drift; relief by state. Brain period ~0.5 s avg,
+    // rates are per brain tick.
+    npc.hunger = clampf(npc.hunger + 0.06, 0.0, 100.0)
+    npc.energy = clampf(npc.energy
+        + if npc.state == NPC_REST { -0.55 } else { 0.045 },
+        0.0, 100.0)
+    npc.social = clampf(npc.social
+        + if npc.state == NPC_TALK || npc.state == NPC_GREET {
+            -0.7 } else { 0.05 }, 0.0, 100.0)
+    if npc.state == NPC_IDLE && npc.hunger > 80.0 {
+        npc.hunger = clampf(npc.hunger - 1.2, 0.0, 100.0)
+    }
+    w.npcs[i] = npc.clone()
+    if npc.slot != 0u64 { return }
+    // Perception (promoted leaders only): greet / notice.
+    if npc.promoted {
+        let d = npc_dist_xz(npc.pos, w.player_pos)
+        let fx = npc.yaw.sin()
+        let fz = npc.yaw.cos()
+        let dx = w.player_pos.x - npc.pos.x
+        let dz = w.player_pos.z - npc.pos.z
+        let facing = d < 0.01
+            || (fx * dx + fz * dz) / d > 0.15
+        if d <= 18.0 && facing
+            && (w.player_speed > 10.0 || w.player_air)
+            && w.ticks >= npc.notice_ready {
+            let n2 = w.npcs[i].clone()
+            n2.notice_ready = w.ticks + 1800u64
+            w.npcs[i] = n2
+            npc_bark(mut w, i,
+                if w.player_air { "Whoa--" }
+                else { "In a hurry?" })
+        } else if d <= 9.0 && (facing || d <= 4.0)
+            && w.ticks >= npc.greet_ready
+            && npc.state != NPC_REST {
+            let n2 = w.npcs[i].clone()
+            n2.greet_ready = w.ticks + 3600u64
+            w.npcs[i] = n2
+            npc_set_group_state(mut w, i, NPC_GREET, 150u64)
+            npc_bark(mut w, i,
+                if w.hour < 12.0 { "Morning." }
+                else if w.hour < 18.0 { "Afternoon." }
+                else { "Evening." })
+            return
+        }
+    }
+    // State expiry -> decide. Walking leaders decide on arrival
+    // (step loop); urgent needs interrupt talk/idle only.
+    let cur = w.npcs[i]
+    if cur.state != NPC_WALK && w.ticks >= cur.state_until {
+        npc_brain_decide(mut w, i)
+    }
+}
+
+pub fn npc_world_observe(mut w: NpcWorld, pos: V3,
+    speed: f64, air: bool) {
+    w.player_pos = pos
+    w.player_speed = speed
+    w.player_air = air
+}
+
 // One fixed 60 Hz step for every NPC: agent velocity, avoidance
 // against all other NPCs, integrate XZ, ground y, face travel.
 pub fn npc_world_step(mut w: NpcWorld, tile: TerrainTile) {
     if w.npcs.is_empty() { return }
     w.ticks = w.ticks + 1u64
     let dt = sim_step_dt()
+    w.hour = w.hour + dt / 60.0
+    if w.hour >= 24.0 { w.hour = w.hour - 24.0 }
+    for i in 0..w.npcs.len() {
+        if w.ticks >= w.npcs[i].brain_next {
+            let period = if w.npcs[i].promoted {
+                15u64 + (i * 13u64) % 46u64 } else { 240u64 }
+            let npc = w.npcs[i].clone()
+            npc.brain_next = w.ticks + period
+            w.npcs[i] = npc
+            npc_brain_tick(mut w, i)
+        }
+    }
     // Leader arrivals first: a finished leader (or one whose
     // goal pick failed at spawn) takes the group to a new goal.
     for i in 0..w.npcs.len() {
@@ -312,17 +516,13 @@ pub fn npc_world_step(mut w: NpcWorld, tile: TerrainTile) {
                     <= 1.5)
         let need_goal = agent.path.is_empty()
             && w.ticks - w.npcs[i].retarget_tick >= 240u64
-        if arrived {
+        if arrived && w.npcs[i].state == NPC_WALK {
             w.arrivals = w.arrivals + 1u64
             let npc = w.npcs[i].clone()
             npc.arrivals = npc.arrivals + 1u64
             w.npcs[i] = npc
-            if !npc_group_new_goal(mut w, i) {
-                let npc2 = w.npcs[i].clone()
-                npc2.retarget_tick = w.ticks
-                w.npcs[i] = npc2
-            }
-        } else if need_goal {
+            npc_brain_decide(mut w, i)
+        } else if need_goal && w.npcs[i].state == NPC_WALK {
             if !npc_group_new_goal(mut w, i) {
                 let npc = w.npcs[i].clone()
                 npc.retarget_tick = w.ticks
@@ -334,6 +534,7 @@ pub fn npc_world_step(mut w: NpcWorld, tile: TerrainTile) {
     // far off follow the leader instead of standing alone.
     for i in 0..w.npcs.len() {
         if w.npcs[i].slot == 0u64 { continue }
+        if w.npcs[i].state != NPC_WALK { continue }
         let agent = w.npcs[i].agent
         if !nav_agent_finished(agent) { continue }
         if w.ticks - w.npcs[i].retarget_tick < 240u64 {
@@ -361,14 +562,34 @@ pub fn npc_world_step(mut w: NpcWorld, tile: TerrainTile) {
     for i in 0..w.npcs.len() {
         let npc = w.npcs[i].clone()
         let agent = npc.agent.clone()
-        let desired = nav_agent_next_velocity(mut agent, npc.pos)
+        let walking = npc.state == NPC_WALK
+        let desired = if walking {
+            nav_agent_next_velocity(mut agent, npc.pos)
+        } else { v3(0.0, 0.0, 0.0) }
         npc.agent = agent
-        let neighbours = Vec.new<V3>()
-        for j in 0..positions.len() {
-            if j != i { neighbours.push(positions[j]) }
+        let vel = if walking && npc.promoted {
+            let neighbours = Vec.new<V3>()
+            for j in 0..positions.len() {
+                if j != i { neighbours.push(positions[j]) }
+            }
+            nav_avoidance_velocity(npc.pos, desired,
+                neighbours, 0.35)
+        } else { desired }
+        if !walking {
+            // Face partner (talk/idle/rest) or player (greet).
+            let look = if npc.state == NPC_GREET {
+                w.player_pos
+            } else {
+                let other = positions[if i + 1u64
+                    < positions.len() { i + 1u64 } else { i }]
+                other
+            }
+            let lx = look.x - npc.pos.x
+            let lz = look.z - npc.pos.z
+            if lx * lx + lz * lz > 0.04 {
+                npc.yaw = lx.atan2(lz)
+            }
         }
-        let vel = nav_avoidance_velocity(npc.pos, desired,
-            neighbours, 0.35)
         let step_x = vel.x * dt
         let step_z = vel.z * dt
         npc.pos = v3(npc.pos.x + step_x,
@@ -407,6 +628,8 @@ pub fn npc_instances(w: NpcWorld, base_place: Mat4)
         let place = mat_mul(rot, base_place.clone())
         place.m[12u64] = place.m[12u64] + npc_pos.x
         place.m[13u64] = place.m[13u64] + npc_pos.y
+            - if w.npcs[i].state == NPC_REST { 0.45 }
+              else { 0.0 }
         place.m[14u64] = place.m[14u64] + npc_pos.z
         out.push(CrowdInstance { place: place,
             phase: npc_phase })
@@ -527,4 +750,95 @@ test "npc zero count is an empty no-op world" {
     assert w.ticks == 0u64
     assert npc_pair_gap(w) == 0.0
     assert npc_instances(w, mat_identity()).is_empty()
+}
+
+test "brain needs and schedule drive desired state" {
+    assert npc_schedule_state(3.0) == NPC_REST
+    assert npc_schedule_state(7.0) == NPC_IDLE
+    assert npc_schedule_state(12.0) == NPC_WALK
+    assert npc_schedule_state(19.0) == NPC_TALK
+    assert npc_schedule_state(23.0) == NPC_REST
+    let doc = stamp_doc_parse(move std.bytes.of_str(
+        "seed 1\nsize 400\nwater -10\npad 5 20 0 0 4 -40 -40 40 -40 40 40 -40 40\n"))
+    let tile = terrain_bake(doc, 65u64)
+    let grid = nav_grid_new(100u64, 100u64, 4.0, -200.0, -200.0)
+    let w = npc_world_new(move grid, 2u64, 42u64, v3(0.0, 0.0, 0.0))
+    let npc = w.npcs[0u64].clone()
+    npc.energy = 90.0
+    assert npc_desired_state(npc, 12.0) == NPC_REST
+    npc.energy = 10.0
+    npc.hunger = 90.0
+    assert npc_desired_state(npc, 12.0) == NPC_IDLE
+    npc.hunger = 10.0
+    npc.social = 90.0
+    assert npc_desired_state(npc, 12.0) == NPC_TALK
+    npc.social = 10.0
+    assert npc_desired_state(npc, 12.0) == NPC_WALK
+    assert npc_desired_state(npc, 23.0) == NPC_REST
+    // Person record populated.
+    assert w.npcs[0u64].name_idx == 0u64
+    assert npc_name(0u64) == "Ada"
+    let _ = tile
+}
+
+test "brain greets nearby player once, notices running" {
+    let doc = stamp_doc_parse(move std.bytes.of_str(
+        "seed 1\nsize 400\nwater -10\npad 5 20 0 0 4 -40 -40 40 -40 40 40 -40 40\n"))
+    let tile = terrain_bake(doc, 65u64)
+    let grid = nav_grid_new(100u64, 100u64, 4.0, -200.0, -200.0)
+    let w = npc_world_new(move grid, 2u64, 42u64, v3(0.0, 0.0, 0.0))
+    let near = v3(w.npcs[0u64].pos.x + 3.0, 0.0,
+        w.npcs[0u64].pos.z)
+    npc_world_observe(mut w, near, 0.0, false)
+    for _i in 0..300u64 { npc_world_step(mut w, tile) }
+    assert w.barks == 1u64
+    // Running past after greet cooldown path: notice bark.
+    let n = w.npcs[0u64].clone()
+    n.notice_ready = 0u64
+    n.greet_ready = w.ticks + 100000u64
+    n.state = NPC_WALK
+    w.npcs[0u64] = n
+    npc_world_observe(mut w,
+        v3(w.npcs[0u64].pos.x + 5.0, 0.0, w.npcs[0u64].pos.z),
+        18.0, false)
+    // Face the player so perception passes.
+    let n2 = w.npcs[0u64].clone()
+    n2.yaw = 1.5707963
+    n2.brain_next = w.ticks
+    w.npcs[0u64] = n2
+    for _i in 0..120u64 { npc_world_step(mut w, tile) }
+    assert w.barks >= 2u64
+}
+
+test "demoted npc still arrives, schedule rests at night" {
+    let doc = stamp_doc_parse(move std.bytes.of_str(
+        "seed 1\nsize 400\nwater -10\npad 5 20 0 0 4 -40 -40 40 -40 40 40 -40 40\n"))
+    let tile = terrain_bake(doc, 65u64)
+    let grid = nav_grid_new(100u64, 100u64, 4.0, -200.0, -200.0)
+    let w = npc_world_new(move grid, 2u64, 42u64, v3(0.0, 0.0, 0.0))
+    // Player far away: demoted, movement continues to arrival.
+    npc_world_observe(mut w, v3(10000.0, 0.0, 10000.0),
+        0.0, false)
+    let npc = w.npcs[0u64].clone()
+    npc.pos = v3(npc.goal.x + 8.0, npc.goal.y, npc.goal.z)
+    npc.home = npc.pos
+    npc.hunger = 0.0
+    npc.energy = 0.0
+    npc.social = 0.0
+    w.npcs[0u64] = npc
+    for _i in 0..900u64 { npc_world_step(mut w, tile) }
+    assert !w.npcs[0u64].promoted
+    assert w.arrivals >= 1u64
+    // Night: exhausted leader rests (state after decide).
+    w.hour = 23.0
+    let n2 = w.npcs[0u64].clone()
+    n2.energy = 95.0
+    n2.pos = n2.home
+    n2.state = NPC_IDLE
+    n2.state_until = w.ticks
+    n2.brain_next = w.ticks
+    w.npcs[0u64] = n2
+    for _i in 0..300u64 { npc_world_step(mut w, tile) }
+    assert w.npcs[0u64].state == NPC_REST
+    assert w.npcs[0u64].energy < 95.0
 }

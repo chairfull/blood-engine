@@ -304,6 +304,9 @@ pub fn replay_run(script: str, doc: StampDoc, tile: TerrainTile)
             input.cycle_outfit = has_key(keys, "O")
             for _i in 0..ticks {
                 play_step(mut player, input, tile)
+                npc_world_observe(mut world,
+                    v3(player.x, player.y, player.z),
+                    player.speed_now, !player.grounded)
                 npc_world_step(mut world, tile)
             }
             out("replay input ${keys} ticks=${ticks} pos=(${player.x},${player.z}) dist=${player.dist}\n")?
@@ -312,6 +315,9 @@ pub fn replay_run(script: str, doc: StampDoc, tile: TerrainTile)
             input.mouse_dx = parse_f64(words[1u64])
             input.mouse_dy = parse_f64(words[2u64])
             play_step(mut player, input, tile)
+            npc_world_observe(mut world,
+                v3(player.x, player.y, player.z),
+                player.speed_now, !player.grounded)
             npc_world_step(mut world, tile)
             out("replay look ${words[1u64]} ${words[2u64]} yaw=${player.yaw} pitch=${player.pitch}\n")?
         } else if verb == "step" && words.len() > 1u64 {
@@ -319,6 +325,9 @@ pub fn replay_run(script: str, doc: StampDoc, tile: TerrainTile)
             let input = win_input_new()
             for _i in 0..ticks {
                 play_step(mut player, input, tile)
+                npc_world_observe(mut world,
+                    v3(player.x, player.y, player.z),
+                    player.speed_now, !player.grounded)
                 npc_world_step(mut world, tile)
             }
             out("replay step ${ticks} ticks=${player.ticks}\n")?
@@ -332,6 +341,17 @@ pub fn replay_run(script: str, doc: StampDoc, tile: TerrainTile)
                 "none" } else {
                 "(${world.npcs[0u64].pos.x},${world.npcs[0u64].pos.z})->(${world.npcs[0u64].goal.x},${world.npcs[0u64].goal.z})" }
             out("replay npcs count=${world.npcs.len()} seed=${seed} goals=${world.goals_picked} npc0=${first}\n")?
+        } else if verb == "time" && words.len() > 1u64 {
+            world.hour = parse_f64(words[1u64])
+            out("replay time hour=${world.hour}\n")?
+        } else if verb == "goto-npc" {
+            if !world.npcs.is_empty() {
+                player.x = world.npcs[0u64].pos.x + 3.0
+                player.z = world.npcs[0u64].pos.z
+                player.y = tile_sample(tile, player.x, player.z)
+                player.grounded = true
+            }
+            out("replay goto-npc pos=(${player.x},${player.z})\n")?
         } else if verb == "expect" && words.len() > 3u64 {
             let field = words[1u64]
             let op = words[2u64]
@@ -360,6 +380,19 @@ pub fn replay_run(script: str, doc: StampDoc, tile: TerrainTile)
                     world.arrivals.to_f64() }
                 else if field == "npc-pair-gap" {
                     npc_pair_gap(world) }
+                else if field == "npc-barks" {
+                    world.barks.to_f64() }
+                else if field == "npc-state" {
+                    if world.npcs.is_empty() { 0.0 }
+                    else { world.npcs[0u64].state.to_f64() } }
+                else if field == "npc-hunger" {
+                    if world.npcs.is_empty() { 0.0 }
+                    else { world.npcs[0u64].hunger } }
+                else if field == "npc-promoted" {
+                    if world.npcs.is_empty() { 0.0 }
+                    else if world.npcs[0u64].promoted { 1.0 }
+                    else { 0.0 } }
+                else if field == "hour" { world.hour }
                 else if field == "npc-goal-left" {
                     if world.npcs.is_empty() { 0.0 }
                     else {
@@ -506,7 +539,7 @@ pub fn play_loop(doc: StampDoc, tile: TerrainTile, w: u64,
     }
     let gpu = opened_gpu
     errdefer gpu_play_close(move gpu)
-    out("play ${win.w}x${win.h} adapter=\"${gpu.adapter_label}\" msaa=${gpu.msaa_count} present=${gpu.present_label} tris=${tris} npcs=${world.npcs.len()} WASD + mouse, Shift run, Space jump, V view, Esc quit\n")?
+    out("play ${win.w}x${win.h} adapter=\"${gpu.adapter_label}\" msaa=${gpu.msaa_count} present=${gpu.present_label} tris=${tris} npcs=${world.npcs.len()} WASD + mouse, Shift run, Space jump, V view, O outfit, Esc mouse lock, Q quit\n")?
     let input = win_input_new()
     let sim = sim_new()
     let frames: u64 = 0
@@ -523,6 +556,16 @@ pub fn play_loop(doc: StampDoc, tile: TerrainTile, w: u64,
         input.mouse_dy = 0.0
         input.resized = false
         window_poll(mut win, mut input)
+        if input.toggle_lock {
+            input.toggle_lock = false
+            if win.grabbed {
+                win.lock_wanted = false
+                window_ungrab(mut win)
+            } else {
+                win.lock_wanted = true
+                window_grab(mut win)
+            }
+        }
         if max_frames > 0u64 {
             // Proof mode: deterministic synthetic input.
             input.w = true
@@ -541,7 +584,14 @@ pub fn play_loop(doc: StampDoc, tile: TerrainTile, w: u64,
             }
             play_step_boxes(mut player, step_input, tile, boxes)
 let _ = phys_step(mut phys)
+            npc_world_observe(mut world,
+                v3(player.x, player.y, player.z),
+                player.speed_now, !player.grounded)
+            let barks_before = world.barks
             npc_world_step(mut world, tile)
+            if world.barks != barks_before {
+                out("bark ${world.bark}\n")?
+            }
         }
         if steps == 0u64 && (input.mouse_dx != 0.0
             || input.mouse_dy != 0.0) {

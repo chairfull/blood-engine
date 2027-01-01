@@ -62,3 +62,5 @@ Keep bgpu if R9 1080p bench-gpu frame-mean is comfortably inside
 16.6 ms with headroom; kill/rethink on device-creation failure,
 validation errors, wrong image, or CPU-validation-dominated frame.
 See docs/GPU.md.
+
+- NPC brains v1 + input fix (Esc lock toggle, keymap-edge V/O): docs/NPC.md. AAA audit: docs/AAA-ROADMAP.md (buildings/interiors per-game, not engine priority).

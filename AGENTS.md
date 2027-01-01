@@ -30,7 +30,7 @@
   `BLOOD_CACHE_DIR` so shells with different `XDG_CACHE_HOME`
   still share. Stale stores pile up (~0.5–1.5 GB each):
   `blood cache prune --dry-run` before pruning for real.
-- **`bin/cannibal` is built by CI, not locally.** The build
-  workflow commits the generic binary (LFS) on every main push
-  that touches compiled inputs. Pull and run it; only build
-  locally to test unpushed changes.
+- **`bin/cannibal` ships in the same push as source** (user
+  binding Jan 1: binary included in pull, no CI wait). Build
+  generic locally, commit binary with the slice; CI is
+  check/release only.

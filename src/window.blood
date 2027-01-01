@@ -97,6 +97,8 @@ pub struct Window {
     code_space: u32
     code_v: u32
     code_o: u32
+    lock_wanted: bool
+    prev_keys: Vec<u8>
 }
 
 // Held keys + accumulated mouse delta for one frame. The replay
@@ -111,6 +113,7 @@ pub struct WinInput {
     space: bool
     toggle_view: bool
     cycle_outfit: bool
+    toggle_lock: bool
     quit: bool
     resized: bool
     mouse_dx: f64
@@ -120,6 +123,7 @@ pub struct WinInput {
 pub fn win_input_new() -> WinInput {
     WinInput { w: false, a: false, s: false, d: false,
         shift: false, space: false, toggle_view: false, cycle_outfit: false,
+        toggle_lock: false,
         quit: false, resized: false,
         mouse_dx: 0.0, mouse_dy: 0.0 }
 }
@@ -230,6 +234,8 @@ pub fn window_open(w: u64, h: u64, title: str)
         code_space: X11Lib.keysym_to_keycode(kc, dpy, 0x20u64),
         code_v: X11Lib.keysym_to_keycode(kc, dpy, 0x76u64),
         code_o: X11Lib.keysym_to_keycode(kc, dpy, 0x6fu64),
+        lock_wanted: true,
+        prev_keys: Vec.filled<u8>(32u64, 0u8),
     }
     window_grab(mut window)
     (.Some(window), "")
@@ -247,6 +253,15 @@ pub fn window_grab(mut win: Window) needs { X11Lib } {
             (win.w / 2u64).to_i32(), (win.h / 2u64).to_i32())
         let _ = X11Lib.flush(win.fp[X_FLUSH], win.dpy)
     }
+}
+
+pub fn window_ungrab(mut win: Window) needs { X11Lib } {
+    if win.grabbed {
+        let _ = X11Lib.ungrab_pointer(win.fp[X_UNGRAB], win.dpy,
+            0u64)
+        win.grabbed = false
+    }
+    let _ = X11Lib.flush(win.fp[X_FLUSH], win.dpy)
 }
 
 pub fn window_close(move win: Window) needs { X11Lib } {
@@ -297,14 +312,9 @@ pub fn window_poll(mut win: Window, mut input: WinInput)
                 input.shift = down
             } else if keycode == win.code_space {
                 input.space = down
-            } else if down && keycode == win.code_v {
-                input.toggle_view = true
-            } else if down && keycode == win.code_o {
-                input.cycle_outfit = true
-            } else if down && (keycode == win.code_esc
-                || keycode == win.code_q) {
-                input.quit = true
             }
+            // V/O/Esc/Q actions: keymap edges below (KeyPress
+            // for these is swallowed under grab/XWayland).
         } else if kind == 6i32 { // MotionNotify
             if win.grabbed {
                 let cx = (win.w / 2u64).to_i32()
@@ -322,9 +332,12 @@ pub fn window_poll(mut win: Window, mut input: WinInput)
                 }
             }
         } else if kind == 4i32 { // ButtonPress: click re-grabs
+            win.lock_wanted = true
             if !win.grabbed { window_grab(mut win) }
-        } else if kind == 9i32 { // FocusIn: re-assert grab
-            if !win.grabbed { window_grab(mut win) }
+        } else if kind == 9i32 { // FocusIn: re-assert if wanted
+            if win.lock_wanted && !win.grabbed {
+                window_grab(mut win)
+            }
         } else if kind == 22i32 { // ConfigureNotify
             let nw = ev_i32(ev, 64u64)
             let nh = ev_i32(ev, 68u64)
@@ -340,16 +353,34 @@ pub fn window_poll(mut win: Window, mut input: WinInput)
             }
         }
     }
-    // Belt and braces: physical key state, independent of event
-    // delivery/focus/grab quirks. Esc/Q quit even if the
-    // compositor swallowed the KeyPress.
+    // Physical key state is authoritative, independent of event
+    // delivery/focus/grab quirks: KeyPress for V/O/Esc was
+    // swallowed under grab/XWayland (user Jan 1: V/O dead).
+    // Held keys read straight from the bitmap; action keys use
+    // rising-edge detection against last frame's bitmap.
     let keys = Vec.filled<u8>(32u64, 0u8)
     let _ = X11Lib.query_keymap(win.fp[X_KEYMAP], win.dpy,
         mut keys)
-    if keymap_down(keys, win.code_esc)
-        || keymap_down(keys, win.code_q) {
+    input.w = keymap_down(keys, win.code_w)
+    input.a = keymap_down(keys, win.code_a)
+    input.s = keymap_down(keys, win.code_s)
+    input.d = keymap_down(keys, win.code_d)
+    input.shift = keymap_down(keys, win.code_shift_l)
+        || keymap_down(keys, win.code_shift_r)
+    input.space = keymap_down(keys, win.code_space)
+    if key_edge(win.prev_keys, keys, win.code_v) {
+        input.toggle_view = true
+    }
+    if key_edge(win.prev_keys, keys, win.code_o) {
+        input.cycle_outfit = true
+    }
+    if key_edge(win.prev_keys, keys, win.code_esc) {
+        input.toggle_lock = true
+    }
+    if key_edge(win.prev_keys, keys, win.code_q) {
         input.quit = true
     }
+    win.prev_keys = keys
     let _ = X11Lib.flush(win.fp[X_FLUSH], win.dpy)
 }
 
@@ -359,6 +390,11 @@ pub fn keymap_down(keys: Vec<u8>, code: u32) -> bool {
     let byte = (code / 8u32).to_u64()
     if byte >= keys.len() { return false }
     keys[byte] & (1u8 << (code % 8u32).to_u8()) != 0u8
+}
+
+// Rising edge: down now, up last frame.
+pub fn key_edge(prev: Vec<u8>, keys: Vec<u8>, code: u32) -> bool {
+    keymap_down(keys, code) && !keymap_down(prev, code)
 }
 
 // Frame pacing when present does not block (Immediate mode).
@@ -385,4 +421,22 @@ test "keymap bitmap decodes esc/q keycodes" {
     assert !keymap_down(keys, 10u32)
     assert !keymap_down(keys, 0u32)
     assert !keymap_down(keys, 255u32)
+}
+
+test "keymap edge fires once per press for v/o/esc" {
+    let prev = Vec.filled<u8>(32u64, 0u8)
+    let keys = Vec.filled<u8>(32u64, 0u8)
+    // V=55 (byte 6 bit 7), O=32 (byte 4 bit 0), Esc=9.
+    keys[6u64] = 128u8
+    keys[4u64] = 1u8
+    keys[1u64] = 2u8
+    assert key_edge(prev, keys, 55u32)
+    assert key_edge(prev, keys, 32u32)
+    assert key_edge(prev, keys, 9u32)
+    // Held: no repeat edge.
+    assert !key_edge(keys, keys, 55u32)
+    assert !key_edge(keys, keys, 9u32)
+    // Released then pressed again: edge again.
+    assert key_edge(prev, keys, 55u32)
+    assert !key_edge(prev, prev, 55u32)
 }
