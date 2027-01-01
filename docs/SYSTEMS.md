@@ -137,22 +137,30 @@ relationship. `npc-test` includes the 500-thinker census
 HTN, turned/Affected memory-off mode, per-game type data
 documents (types are engine enums until a game forks them).
 
-## Platform (`src/platform.blood`)
+## Platform (`src/platform.blood`, `src/wayland.blood`)
 
-Gamepad: Linux joystick-API shape — probe `/dev/input/js0..3`,
-8-byte js_event parser (axis/button/init flag), deadzone
-with rescale, merge into WinInput (left stick WASD, right
-stick look, A jump/X interact/Y possess/B view). Play
-probes once and reports; **the device read is the stub**
-(Blood Fs has no non-blocking fd poll yet; a blocking read
-in the frame loop is never acceptable). Evdev is the
-long-term API (rumble/touchpad); js is v1 because records
-are fixed-size. Dynamic resolution: controller (EMA vs
-target, hysteresis, cooldown, 0.5–1.0 scale) + `play
---dynres` applies it via surface resize; default off until
-R9 verdict (sub-window surface extent is
-compositor-dependent). Wayland: probe reports backend
-(x11 / xwayland / wayland-only-none / headless); native
-backend is design only — libwayland-client dlopen +
-xdg-shell + wl_seat behind the same WinInput, surface via
-bgpu raw Wayland handle if exposed. Windows: not started.
+Gamepad: Linux joystick API — `/dev/input/js0..3` opened
+`O_RDONLY|O_NONBLOCK` (libc dlopen), drained every frame in
+`pad_merge` (never blocks), hotplug reprobe ~2 s, 8-byte
+js_event parser, deadzone with rescale, merge into WinInput
+(left stick WASD, right stick look, A jump held, X interact/
+Y possess/B view/back+start lock as rising edges). Evdev is
+the long-term API (rumble/touchpad); js records are
+fixed-size. Dynamic resolution: controller (EMA vs target,
+hysteresis, cooldown, 0.5-1.0 scale) + `play --dynres`
+applies it via surface resize; default off until R9 verdict.
+
+Native Wayland (`src/wayland.blood`): libwayland-client
+dlopen, wl_compositor + xdg-shell toplevel + wl_seat
+pointer/keyboard (evdev codes), zwp_relative_pointer +
+zwp_pointer_constraints locked pointer for mouse lock,
+hand-built xdg/zwp wl_interface tables (not in libwayland),
+@c_fn listeners into a std.hot state box, deferred
+ack/pong/seat-bind in poll. Same WinInput as X11; surface
+via bgpu RawWindowHandle.Wayland. Opt-in: `CANNIBAL_WAYLAND=1`
+or Wayland-only session; any failure falls back to X11/
+XWayland, `CANNIBAL_X11=1` forces X11. Caveats: no wl_shm
+loading frame yet (surface transparent until first present,
+never black), no set_cursor (compositor cursor), keymap not
+parsed (evdev codes are layout-stable for game keys),
+compositor verdict owed on KDE. Windows: not started.

@@ -311,7 +311,7 @@ fn pbr_checker_orm(size: u64) -> TexImage {
             pixels.push(255u8)
         }
     }
-    TexImage { w: size, h: size, channels: 4u64, pixels: pixels }
+    TexImage { w: size, h: size, channels: 4u64, pixels: pixels, format: 0u64, mips: 1u64 }
 }
 
 // Tangent-space normal checker: alternating bevel facets, so the
@@ -329,15 +329,18 @@ fn pbr_checker_normal(size: u64) -> TexImage {
             pixels.push(255u8)
         }
     }
-    TexImage { w: size, h: size, channels: 4u64, pixels: pixels }
+    TexImage { w: size, h: size, channels: 4u64, pixels: pixels, format: 0u64, mips: 1u64 }
 }
 
-// Bake-size accounting for the texture bank (docs/PBR.md): raw
-// RGBA8 bytes the bank will occupy in the baked file.
+// Bake-size accounting for the texture bank (docs/PBR.md):
+// BC7 mip-chain bytes the bank occupies in the baked file
+// (raw in-memory textures compress at bake).
 pub fn model_bank_bytes(model: GltfModel) -> u64 {
     let total: u64 = 0
     for tex in model.textures {
-        total = total + tex.w * tex.h * 4u64
+        let mips = if tex.format == tex_format_bc7() {
+            tex.mips } else { bc7_mip_count(tex.w, tex.h) }
+        total = total + bc7_chain_bytes(tex.w, tex.h, mips)
     }
     total
 }
@@ -505,5 +508,5 @@ test "pbr grid model shape and axes" {
     let (base, mr, normal, ao) = model_map_counts(model)
     assert base == 0u64 && mr == 1u64
     assert normal == 1u64 && ao == 1u64
-    assert model_bank_bytes(model) == 2u64 * 256u64 * 256u64 * 4u64
+    assert model_bank_bytes(model) == 2u64 * bc7_chain_bytes(256u64, 256u64, 9u64)
 }

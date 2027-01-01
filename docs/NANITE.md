@@ -7,10 +7,12 @@ GCN 1.0, Vulkan, ~1280 shader cores, **no mesh shaders**, compute
 + indirect draws available through bgpu/wgpu. Everything below is
 shaped by that floor; tiers scale up, the floor path must exist.
 
-Status: **v1 CPU prototype landed** (`src/cluster.blood`,
-`bench-cluster`, `shot-cluster`). No GPU path yet, no R9 numbers
-yet. No number, no claim: the only measured numbers in this doc
-are CPU selection/build on the VM, labelled as such.
+Status: **v1 CPU prototype + v2 GPU cull path landed**
+(`src/cluster.blood`, `src/cluster_gpu.blood`,
+`bench-cluster`, `shot-cluster`, `bench-cluster-gpu`).
+No R9 numbers yet. No number, no claim: the only measured
+numbers in this doc are CPU selection/build on the VM,
+labelled as such; GPU arms print their own ms on the R9.
 
 ## Research base
 
@@ -161,24 +163,57 @@ Honest read:
   LOD error does the far-field work. Both are needed; neither
   alone is Nanite.
 
-## v2 shape (GPU, gated on R9 bench)
+## v2 GPU path (landed, R9 numbers owed)
 
-1. **Bake**: cluster DAG via group-simplify-split with locked
-   boundaries (meshoptimizer algorithm), quadric error,
-   monotonic parent error; serialize clusters + DAG into
-   `.atrium-asset` sections (positions/indices per level already
-   flat; add cluster table + parent links). Bake-time only cost;
-   runtime loads blind like everything else.
-2. **GPU cull**: compute pass over cluster instances
-   (frustum + cone + screen-error cut against parent error),
-   writes visible cluster list + indirect draw args per material
-   run. One dispatch, no CPU readback in the frame loop.
-3. **Draw**: indirect indexed draws from the static cluster
-   index pool. Depth prepass only if Hi-Z (step 4) is on.
-4. **Hi-Z occlusion** (optional, measured): two-pass as Nanite,
-   last-frame visible set first.
-5. **Software raster / visibility buffer**: only on measured
-   overdraw evidence; 32-bit packing constraint above.
+`src/cluster_gpu.blood`, verb `bench-cluster-gpu [asset] [n]
+[frames] [dist] [hiz]`:
+
+- **Geometry pool**: all LOD levels in one vertex/index buffer,
+  flat-shaded, per-cluster debug colour, each cluster a
+  contiguous index range = one indirect draw unit.
+- **Work items**: CPU picks each instance's level by screen
+  error (`cluster_pick_level`), packs one 80 B work item per
+  (instance, cluster): bounds sphere, normal cone, offset,
+  draw range. Level pick is O(instances x levels); the
+  per-cluster work moves to GPU. No DAG cut yet, so levels
+  never mix inside an instance (no cracks, popping remains).
+- **Compute cull** (`cs_cull`, 64/workgroup): frustum sphere,
+  normal-cone, Hi-Z occlusion; survivors atomic-append
+  (32-bit) into indirect args + counters. One dispatch, no
+  CPU readback in the frame loop (counters read once, after
+  the bench, for the report line).
+- **Draw**: one `multi_draw_indexed_indirect_count` for every
+  surviving cluster; vertex shader reads the work item by
+  `instance_index` (= first_instance) for the instance offset.
+  MSAA off in the bench: Hi-Z needs sampleable depth, MSAA
+  depth resolve is a later slice.
+- **Hi-Z** (`cs_hiz`): max-depth pyramid, quarter-res base
+  (4x4 blocks) + 2x2 max mips to 1x1 in one storage buffer,
+  built from the previous frame's depth (Nanite two-pass
+  folded across frames). Cluster occluded when its nearest
+  depth is behind the max occluder depth over its screen
+  rect's mip texels (+0.0005 bias). Frame 0 / hiz=0:
+  frustum+cone only, the correctness fallback. Moving-camera
+  use needs the previous view-proj + conservative rect
+  dilation; bench camera is static, play integration is its
+  own slice.
+- **Arms**: `all` (every L0 cluster, no cull), `cpu`
+  (`cluster_select`-equivalent kept set, args uploaded; CPU
+  select ms printed), `gpu` (compute cull + indirect, Hi-Z
+  from frame 1). Same scene/camera/resolution; per arm:
+  work items, visible, culled frustum/cone/hiz, tris,
+  frame-mean ms split encode+wait.
+- **Tests**: WGSL validated + SPIR-V 1.0 written headless
+  (bnaga, capabilities 0), packing/index-range tiling,
+  CPU cull == `cluster_select` kept clusters/tris, Hi-Z CPU
+  pyramid max + occlusion rule. No VM render: first GPU
+  compile/run is the R9.
+
+Still open from the v2 shape: DAG bake (group-simplify-split,
+locked boundaries, quadric error) serialized into
+`.atrium-asset`; per-cluster screen-error cut against parent
+error in the compute pass; software raster / visibility
+buffer only on measured overdraw evidence.
 
 ## R9 bench design (dense scene, tris vs ms)
 
@@ -189,10 +224,13 @@ binary; VM numbers never substitute):
   of the highest-tri asset available (or a baked dense prop
   scatter), camera paths: (a) static wide, (b) slow dolly
   100 m → 3 m, (c) interior-style occluded view if available.
-- Arms, same scene/camera/resolution/MSAA:
-  1. current path, draw everything at L0;
-  2. v1 CPU select + indirect/dynamic draw of kept clusters;
-  3. (v2) GPU cull + indirect.
+- Arms, same scene/camera/resolution (MSAA off, sampleable
+  depth): `bench-cluster-gpu` runs all three in one process —
+  1. `all`: draw everything at L0;
+  2. `cpu`: CPU select + indirect draw of kept clusters;
+  3. `gpu`: compute cull (frustum+cone+Hi-Z) + indirect.
+  Sweep: `./bin/cannibal bench-cluster-gpu assets/mpfb_female.atrium-asset 500 30 25 1`
+  and `... 2000 30 50 1`, plus hiz=0 to price the pyramid.
 - Report per arm: frame ms mean/p95 (CPU select, encode, GPU
   wait split like `bench-gpu-crowd`), tris submitted, clusters
   kept/culled, draw count. Sweep instance count
@@ -204,7 +242,20 @@ binary; VM numbers never substitute):
 
 ## Kill criteria
 
-Kill or park Nanite-lite if any of these measure true:
+Kill or park Nanite-lite if any of these measure true
+(GPU-path specifics first, R9 bench above):
+
+- `gpu` arm frame-mean is not below `cpu` arm at 500+
+  instances, or not below `all` at any count where kept tris
+  are < 50% of L0 — compute cull + indirect then buys nothing
+  over CPU select on this hardware.
+- Hi-Z (hiz=1 vs hiz=0) culls < 5% extra clusters in the
+  occluded view or costs more frame ms than it saves —
+  drop the pyramid, keep frustum+cone.
+- Indirect multi-draw count itself is the bottleneck
+  (visible clusters in the tens of thousands, wait ms flat
+  while tris fall) — then merge args per material run /
+  larger clusters (256) before more culling.
 
 - CPU select (v1) costs more than the GPU time it saves at
   realistic instance counts on FX-6300-class CPU, **and** GPU

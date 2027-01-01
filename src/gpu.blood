@@ -22,9 +22,11 @@
 // vertex shader before skinning (morphed, docs/FACE-HAIR.md).
 // Then
 // the same ACES + gamma as the software path, in-shader, into an
-// Rgba8Unorm target. Albedo texture is Rgba8UnormSrgb (linear on
-// sample). No mipmaps yet: minification aliasing is a known slice-1
-// cost, mip generation is next.
+// Rgba8Unorm target. Bank textures upload as BC7 + full mip
+// chain when the adapter offers TEXTURE_COMPRESSION_BC
+// (Bc7RgbaUnormSrgb albedo, Bc7RgbaUnorm maps; docs/
+// TEXSTREAM.md), else CPU-decoded RGBA8 mip0. Samplers use
+// linear mip filtering.
 namespace atrium
 
 pub const GPU_MAX_JOINTS: u64 = 160
@@ -501,6 +503,112 @@ fn gpu_texture_rgba(scene: SceneDraw) -> (Vec<u8>, u64, u64) {
 // defaults the shader multiplies out (MR/AO white, normal flat
 // (128,128,255)); a shared ORM image uploads once and binds to
 // both slots. Downsampled to <=2048 like the albedo.
+
+// Upload one bank texture: BC7 mip chain straight to the GPU
+// when the device has TEXTURE_COMPRESSION_BC, else CPU
+// decode of mip0 to RGBA8 (downsampled to <=2048, the
+// downlevel cap). Raw in-memory textures take the RGBA path.
+fn gpu_upload_teximage(device: bgpu.Device, tex: TexImage,
+    srgb: bool, label: str) -> bgpu.TextureView
+    needs { bgpu.Gpu, std.Log } {
+    let bc = device.features().contains(
+        bgpu_types.Features.TEXTURE_COMPRESSION_BC)
+    if tex.format == tex_format_bc7() && bc
+        && tex.w <= 2048u64 && tex.h <= 2048u64 {
+        let gpu_tex = device.create_texture(
+            label: label.clone(),
+            size: bgpu_types.Extent3d { width: tex.w.to_u32(),
+                height: tex.h.to_u32(), depth_or_array_layers: 1 },
+            mip_level_count: tex.mips.to_u32(),
+            format: if srgb {
+                bgpu_types.TextureFormat.Bc7RgbaUnormSrgb
+            } else { bgpu_types.TextureFormat.Bc7RgbaUnorm },
+            usage: bgpu_types.TextureUsages.TEXTURE_BINDING
+                | bgpu_types.TextureUsages.COPY_DST)
+        for level in 0..tex.mips {
+            let off = bc7_level_offset(tex.w, tex.h, level)
+            let len = bc7_level_bytes(tex.w, tex.h, level)
+            let blocks_x = (bc7_mip_dim(tex.w, level) + 3u64) / 4u64
+            device.write_texture(
+                bgpu_types.TexelCopyTextureInfo {
+                    texture: gpu_tex,
+                    mip_level: level.to_u32() },
+                tex.pixels[off..off + len],
+                bgpu_types.TexelCopyBufferLayout {
+                    bytes_per_row: .Some((blocks_x * 16u64).to_u32()),
+                    rows_per_image: .Some(
+                        ((bc7_mip_dim(tex.h, level) + 3u64) / 4u64)
+                            .to_u32()) },
+                bgpu_types.Extent3d {
+                    width: bc7_mip_dim(tex.w, level).to_u32(),
+                    height: bc7_mip_dim(tex.h, level).to_u32(),
+                    depth_or_array_layers: 1 })
+        }
+        return device.create_view(gpu_tex)
+    }
+    let rgba = if tex.format == tex_format_bc7() {
+        bc7_decode_level(tex.pixels.view_of(), tex.w, tex.h, 0u64)
+    } else { tex_to_rgba(tex) }
+    let step: u64 = 1
+    while tex.w / step > 2048u64 || tex.h / step > 2048u64 {
+        step = step * 2u64
+    }
+    let w = tex.w / step
+    let h = tex.h / step
+    let pixels = if step == 1u64 { rgba } else {
+        let out = Vec.with_capacity<u8>(w * h * 4u64)
+        for y in 0..h {
+            for x in 0..w {
+                let at = ((y * step) * tex.w + x * step) * 4u64
+                for c in 0..4u64 { out.push(rgba[at + c]) }
+            }
+        }
+        out
+    }
+    let gpu_tex = device.create_texture(
+        label: label.clone(),
+        size: bgpu_types.Extent3d { width: w.to_u32(),
+            height: h.to_u32(), depth_or_array_layers: 1 },
+        format: if srgb {
+            bgpu_types.TextureFormat.Rgba8UnormSrgb
+        } else { bgpu_types.TextureFormat.Rgba8Unorm },
+        usage: bgpu_types.TextureUsages.TEXTURE_BINDING
+            | bgpu_types.TextureUsages.COPY_DST)
+    device.write_texture(
+        bgpu_types.TexelCopyTextureInfo { texture: gpu_tex },
+        pixels,
+        bgpu_types.TexelCopyBufferLayout {
+            bytes_per_row: .Some((w * 4u64).to_u32()) },
+        bgpu_types.Extent3d { width: w.to_u32(),
+            height: h.to_u32(), depth_or_array_layers: 1 })
+    device.create_view(gpu_tex)
+}
+
+
+// Albedo view: bank base-colour texture (BC7+mips when
+// baked) when present, else legacy tex_pixels RGBA path.
+fn gpu_albedo_view(device: bgpu.Device, scene: SceneDraw)
+    -> bgpu.TextureView needs { bgpu.Gpu, std.Log } {
+    if scene.character is .Some(ch) {
+        let model = ch.model
+        if model.tex_material < model.mat_slot_base.len() {
+            let slot = model.mat_slot_base[model.tex_material]
+            if slot >= 0i64
+                && slot.to_u64() < model.textures.len() {
+                let tex = model.textures[slot.to_u64()]
+                if tex.w > 0u64 && tex.h > 0u64 {
+                    return gpu_upload_teximage(device, tex,
+                        true, "albedo")
+                }
+            }
+        }
+    }
+    let (pixels, w, h) = gpu_texture_rgba(scene)
+    gpu_upload_teximage(device,
+        TexImage { w: w, h: h, channels: 4u64, pixels: pixels,
+            format: 0u64, mips: 1u64 }, true, "albedo")
+}
+
 fn gpu_map_views(device: bgpu.Device, scene: SceneDraw)
     -> (bgpu.TextureView, bgpu.TextureView, bgpu.TextureView)
     needs { bgpu.Gpu, std.Log } {
@@ -540,66 +648,29 @@ fn gpu_upload_map(device: bgpu.Device, scene: SceneDraw,
     kind: u64) -> bgpu.TextureView
     needs { bgpu.Gpu, std.Log } {
     let slot = gpu_map_slot(scene, kind)
-    let pixels = Vec.new<u8>()
-    let w: u64 = 1
-    let h: u64 = 1
     if slot >= 0i64 && scene.character is .Some(ch) {
         let model = ch.model
         if slot.to_u64() < model.textures.len() {
             let tex = model.textures[slot.to_u64()]
-            if tex.w > 0u64 && tex.h > 0u64
-                && tex.channels > 0u64 {
-                let step: u64 = 1
-                while tex.w / step > 2048u64
-                    || tex.h / step > 2048u64 {
-                    step = step * 2u64
-                }
-                w = tex.w / step
-                h = tex.h / step
-                for y in 0..h {
-                    for x in 0..w {
-                        let at = ((y * step) * tex.w + x * step)
-                            * tex.channels
-                        pixels.push(tex.pixels[at])
-                        pixels.push(if tex.channels > 1u64 {
-                            tex.pixels[at + 1u64]
-                        } else { tex.pixels[at] })
-                        pixels.push(if tex.channels > 2u64 {
-                            tex.pixels[at + 2u64]
-                        } else { tex.pixels[at] })
-                        pixels.push(255u8)
-                    }
-                }
+            if tex.w > 0u64 && tex.h > 0u64 {
+                return gpu_upload_teximage(device, tex, false,
+                    "pbr map")
             }
         }
     }
-    if pixels.len() == 0u64 {
-        // 1x1 defaults: flat normal, white MR/AO.
-        if kind == 1u64 {
-            pixels.push(128u8); pixels.push(128u8)
-            pixels.push(255u8); pixels.push(255u8)
-        } else {
-            pixels.push(255u8); pixels.push(255u8)
-            pixels.push(255u8); pixels.push(255u8)
-        }
-        w = 1u64
-        h = 1u64
+    // 1x1 defaults: flat normal, white MR/AO.
+    let pixels = Vec.new<u8>()
+    if kind == 1u64 {
+        pixels.push(128u8); pixels.push(128u8)
+        pixels.push(255u8); pixels.push(255u8)
+    } else {
+        pixels.push(255u8); pixels.push(255u8)
+        pixels.push(255u8); pixels.push(255u8)
     }
-    let tex = device.create_texture(
-        label: "pbr map",
-        size: bgpu_types.Extent3d { width: w.to_u32(),
-            height: h.to_u32(), depth_or_array_layers: 1 },
-        format: bgpu_types.TextureFormat.Rgba8Unorm,
-        usage: bgpu_types.TextureUsages.TEXTURE_BINDING
-            | bgpu_types.TextureUsages.COPY_DST)
-    device.write_texture(
-        bgpu_types.TexelCopyTextureInfo { texture: tex },
-        pixels,
-        bgpu_types.TexelCopyBufferLayout {
-            bytes_per_row: .Some((w * 4u64).to_u32()) },
-        bgpu_types.Extent3d { width: w.to_u32(),
-            height: h.to_u32(), depth_or_array_layers: 1 })
-    device.create_view(tex)
+    gpu_upload_teximage(device,
+        TexImage { w: 1u64, h: 1u64, channels: 4u64,
+            pixels: pixels, format: 0u64, mips: 1u64 },
+        false, "pbr map default")
 }
 
 fn globals_bytes(scene: SceneDraw, w: u64, h: u64,
@@ -672,6 +743,22 @@ fn globals_bytes_eye(scene: SceneDraw, w: u64, h: u64,
     std.bytes.Bytes.into_vec(move out)
 }
 
+// Shared globals template: VP/cascades/sky/light/camera are
+// identical for every slot; only model (offset 256) and
+// skin (offset 368) differ. Building globals_bytes_eye per
+// instance recomputed perspective+look_at+trig 51x/frame
+// and issued 51 write_buffer calls. Now: one template,
+// patch per slot, ONE batched write for all slots.
+fn globals_slot_bytes(template: Vec<u8>, model: Mat4,
+    skin: f64) -> Vec<u8> {
+    let out = template.clone()
+    for i in 0..16u64 {
+        gpu_write_f32(mut out, 256u64 + i * 4u64, model.m[i])
+    }
+    gpu_write_f32(mut out, 368u64, skin)
+    out
+}
+
 // ---- clustered lights packing (group 2 storage) --------------
 
 // One light = 4 vec4: pos+radius, colour+intensity,
@@ -720,6 +807,24 @@ fn cluster_bytes(assign: ClusterAssign) -> Vec<u8> {
         }
     }
     out
+}
+
+fn gpu_write_f32(mut out: Vec<u8>, at: u64, x: f64) {
+    gpu_write_u32(mut out, at, x.to_f32().to_bits())
+}
+
+// Change-only upload gate: FNV-ish over the exact bytes
+// (mod-prime, the lighting_static_sig pattern). Hashing
+// 1-60 KB is far cheaper than a write_buffer staging copy
+// + queue submit per slot (R9 gpu-upload 1.9 ms, 102
+// write_buffer calls/frame at 50 NPCs).
+fn gpu_bytes_hash(bytes: Vec<u8>) -> u64 {
+    let h: u64 = (1469598103u64 ^ bytes.len()) % 2147483647u64
+    for i in 0..bytes.len() {
+        h = (h ^ bytes[i].to_u64()) * 1000003u64
+            % 2147483647u64
+    }
+    h
 }
 
 fn gpu_write_u32(mut out: Vec<u8>, at: u64, v: u32) {
@@ -937,6 +1042,8 @@ pub fn gpu_render(scene: SceneDraw, w: u64, h: u64, frames: u64,
     let info = adapter.get_info()
     let label = adapter_label(info.clone())
     let device = adapter.request_device(
+        required_features: adapter.features().intersection(
+            bgpu_types.Features.TEXTURE_COMPRESSION_BC),
         required_limits: bgpu_types.Limits.downlevel_defaults()
             .using_resolution(adapter.limits()))?
     defer device.close()
@@ -1025,22 +1132,10 @@ pub fn gpu_render(scene: SceneDraw, w: u64, h: u64, frames: u64,
             mesh.char_vertex_base)
     }
 
-    let (tex_pixels, tex_w, tex_h) = gpu_texture_rgba(scene)
-    let albedo = device.create_texture(
-        size: bgpu_types.Extent3d { width: tex_w.to_u32(),
-            height: tex_h.to_u32(), depth_or_array_layers: 1 },
-        format: bgpu_types.TextureFormat.Rgba8UnormSrgb,
-        usage: bgpu_types.TextureUsages.TEXTURE_BINDING
-            | bgpu_types.TextureUsages.COPY_DST)
-    device.write_texture(
-        bgpu_types.TexelCopyTextureInfo { texture: albedo },
-        tex_pixels,
-        bgpu_types.TexelCopyBufferLayout {
-            bytes_per_row: .Some((tex_w * 4u64).to_u32()) },
-        bgpu_types.Extent3d { width: tex_w.to_u32(),
-            height: tex_h.to_u32(), depth_or_array_layers: 1 })
+    let albedo_view = gpu_albedo_view(device, scene)
     let sampler = device.create_sampler(
         label: "albedo", mag_filter: .Linear, min_filter: .Linear,
+        mipmap_filter: .Linear,
         address_mode_u: .Repeat, address_mode_v: .Repeat)
     // Procedural eye texture (looks.blood), RGB -> RGBA8 sRGB.
     let eye_rgb = eye_texture()
@@ -1147,7 +1242,7 @@ pub fn gpu_render(scene: SceneDraw, w: u64, h: u64, frames: u64,
                 buffer: joints,
                 size: .Some(GPU_MAX_JOINTS * 64u64) }) },
         bgpu.BindGroupEntry { binding: 2,
-            resource: .TextureView(device.create_view(albedo)) },
+            resource: .TextureView(albedo_view) },
         bgpu.BindGroupEntry { binding: 3,
             resource: .Sampler(sampler) },
         bgpu.BindGroupEntry { binding: 4,
@@ -2428,11 +2523,13 @@ test "gpu morph transpose is vertex-major and complete" {
 // static set triangles. Overflow truncates at DYN_TRI_MAX,
 // never overruns the buffer.
 pub fn dyn_tri_bytes(tris: Vec<Tri>) -> (Vec<u8>, Vec<u8>, u64) {
-    let verts = std.bytes.Bytes.new()
-    let idx = std.bytes.Bytes.new()
+    let n = std.num.min(tris.len(), DYN_TRI_MAX)
+    let verts = std.bytes.Bytes.with_capacity(
+        n * 3u64 * DYN_TRI_VERTEX_SIZE)
+    let idx = std.bytes.Bytes.with_capacity(
+        n * 3u64 * DYN_TRI_INDEX_SIZE)
     let no_joints = Vec.new<u64>()
     let no_weights = Vec.new<f64>()
-    let n = std.num.min(tris.len(), DYN_TRI_MAX)
     for i in 0..n {
         let t = tris[i]
         let nrm = vnorm(vcross(vsub(t.b, t.a), vsub(t.c, t.a)))
@@ -2537,8 +2634,15 @@ fn fs_ui(v: UiOut) -> @location(0) vec4<f32> {
 // 2 screen overlay. Returns (vertex bytes, batch vertex counts).
 fn ui_vertex_bytes(placed: Vec<UiPlaced>)
     -> (Vec<u8>, Vec<u64>) {
+    // Exact capacity: UI_MAX_QUADS capacity allocated
+    // 8192*6*76 = 3.7 MB every frame (R9 gpu-ui 1.23 ms).
+    let quad_want: u64 = 0
+    for pi in 0..placed.len() {
+        quad_want = quad_want + placed[pi].draw.quads.len()
+    }
     let out = std.bytes.Bytes.with_capacity(
-        UI_MAX_QUADS * 6u64 * UI_VERTEX_SIZE)
+        std.num.min(quad_want, UI_MAX_QUADS)
+            * 6u64 * UI_VERTEX_SIZE)
     let counts = Vec.filled<u64>(UI_BATCHES, 0u64)
     let quad_total: u64 = 0
     for batch in 0..UI_BATCHES {
@@ -2646,6 +2750,11 @@ pub linear struct GpuPlay {
     pub light_assign_ms: f64
     // CPU encode/upload/wait breakdown (ms totals + last):
     // locates gpu-submit cost without GPU timestamps.
+    // Change-only upload hashes (joints per slot, UI stream,
+    // dyn tri stream): unchanged bytes skip write_buffer.
+    joints_last: Vec<u64>
+    ui_last_hash: u64
+    dyn_last_hash: u64
     pub ms_upload: f64
     pub ms_shadow: f64
     pub ms_cloud: f64
@@ -2710,7 +2819,14 @@ fn vs_cloud_comp(@builtin(vertex_index) vi: u32)
 }
 @fragment
 fn fs_cloud_comp(v: CloudCompOut) -> @location(0) vec4<f32> {
-    return textureSample(cloud_tex, cloud_samp, v.uv);
+    let c = textureSample(cloud_tex, cloud_samp, v.uv);
+    // Premultiplied contract: alpha in [0,1], rgb already
+    // scaled by it. Clamp + discard clear texels so a bad
+    // march value can never paint opaque black over sky.
+    let a = clamp(c.a, 0.0, 1.0);
+    if (a <= 0.001) { discard; }
+    return vec4<f32>(clamp(c.rgb, vec3<f32>(0.0),
+        vec3<f32>(a * 4.0)), a);
 }
 "
 
@@ -2810,15 +2926,27 @@ pub fn gpu_play_open(move scene: SceneDraw, display: u64, window: u64,
     w: u64, h: u64, uncapped: bool, npc_count: u64,
     cloud_tier: u64) -> GpuPlay
     needs { bgpu.Gpu, std.Log, std.sys.Env } fails { bgpu.Error } {
-    let instance = bgpu.Instance.from_env(
-        .Some(bgpu_types.RawDisplayHandle.Xlib {
-            display: display, screen: 0 }))
+    // Backend seam: display/window are Xlib handles, or
+    // wl_display*/wl_surface* when the native Wayland backend
+    // opened the window (window_want_wayland, src/window.blood).
+    // Replace with an explicit backend parameter when the play
+    // call sites are free to change.
+    let wayland = window_want_wayland()
+    let raw_display = if wayland {
+        bgpu_types.RawDisplayHandle.Wayland { display: display }
+    } else {
+        bgpu_types.RawDisplayHandle.Xlib {
+            display: display, screen: 0 }
+    }
+    let instance = bgpu.Instance.from_env(.Some(raw_display))
     errdefer instance.close()
     let surface = instance.create_surface(bgpu_core.WindowHandle {
-        display: .Some(bgpu_types.RawDisplayHandle.Xlib {
-            display: display, screen: 0 }),
-        window: bgpu_types.RawWindowHandle.Xlib {
-            window: window } })?
+        display: .Some(raw_display),
+        window: if wayland {
+            bgpu_types.RawWindowHandle.Wayland { surface: window }
+        } else {
+            bgpu_types.RawWindowHandle.Xlib { window: window }
+        } })?
     errdefer surface.close()
     let adapter = instance.request_adapter(
         bgpu.RequestAdapterOptions {
@@ -2826,6 +2954,8 @@ pub fn gpu_play_open(move scene: SceneDraw, display: u64, window: u64,
     errdefer adapter.close()
     let label = adapter_label(adapter.get_info())
     let device = adapter.request_device(
+        required_features: adapter.features().intersection(
+            bgpu_types.Features.TEXTURE_COMPRESSION_BC),
         required_limits: bgpu_types.Limits.downlevel_defaults()
             .using_resolution(adapter.limits()))?
     errdefer device.close()
@@ -2918,20 +3048,7 @@ pub fn gpu_play_open(move scene: SceneDraw, display: u64, window: u64,
     // Albedo: the character texture when NPCs are in scene
     // (gpu_texture_rgba falls back to 1x1 white without one;
     // set triangles never sample it either way).
-    let (tex_pixels, tex_w, tex_h) = gpu_texture_rgba(scene)
-    let albedo = device.create_texture(
-        size: bgpu_types.Extent3d { width: tex_w.to_u32(),
-            height: tex_h.to_u32(), depth_or_array_layers: 1 },
-        format: bgpu_types.TextureFormat.Rgba8UnormSrgb,
-        usage: bgpu_types.TextureUsages.TEXTURE_BINDING
-            | bgpu_types.TextureUsages.COPY_DST)
-    device.write_texture(
-        bgpu_types.TexelCopyTextureInfo { texture: albedo },
-        tex_pixels,
-        bgpu_types.TexelCopyBufferLayout {
-            bytes_per_row: .Some((tex_w * 4u64).to_u32()) },
-        bgpu_types.Extent3d { width: tex_w.to_u32(),
-            height: tex_h.to_u32(), depth_or_array_layers: 1 })
+    let albedo_view = gpu_albedo_view(device, scene)
     // Procedural eye texture (looks.blood), as in gpu_render.
     let eye_rgb = eye_texture()
     let eye_rgba = Vec.with_capacity<u8>(512u64 * 256u64 * 4u64)
@@ -2957,7 +3074,8 @@ pub fn gpu_play_open(move scene: SceneDraw, display: u64, window: u64,
             height: 256u32, depth_or_array_layers: 1 })
     let sampler = device.create_sampler(
         label: "play sampler", mag_filter: .Linear,
-        min_filter: .Linear, address_mode_u: .Repeat,
+        min_filter: .Linear, mipmap_filter: .Linear,
+        address_mode_u: .Repeat,
         address_mode_v: .Repeat)
     let vertex_stage = bgpu_types.ShaderStages.VERTEX
     let fragment_stage = bgpu_types.ShaderStages.FRAGMENT
@@ -3025,7 +3143,7 @@ pub fn gpu_play_open(move scene: SceneDraw, display: u64, window: u64,
                     buffer: joints,
                     size: .Some(GPU_MAX_JOINTS * 64u64) }) },
             bgpu.BindGroupEntry { binding: 2,
-                resource: .TextureView(device.create_view(albedo)) },
+                resource: .TextureView(albedo_view) },
             bgpu.BindGroupEntry { binding: 3,
                 resource: .Sampler(sampler) },
             bgpu.BindGroupEntry { binding: 4,
@@ -3322,6 +3440,8 @@ pub fn gpu_play_open(move scene: SceneDraw, display: u64, window: u64,
         lights_sig: 0u64, cluster_key: 0u64,
         shadow_redraws: 0u64, shadow_skips: 0u64,
         light_assign_ms: 0.0,
+        joints_last: Vec.new<u64>(), ui_last_hash: 0u64,
+        dyn_last_hash: 0u64,
         ms_upload: 0.0, ms_shadow: 0.0, ms_cloud: 0.0,
         ms_main: 0.0, ms_ui: 0.0, ms_wait: 0.0,
         cloud_tier: cloud_tier,
@@ -3349,7 +3469,7 @@ pub fn gpu_play_open(move scene: SceneDraw, display: u64, window: u64,
         set_first: mesh.set_first,
         char_first: mesh.char_first,
         char_count: mesh.char_count, npc_count: npc_count,
-        set_count: mesh.set_count, adapter_label: label,
+        set_count: mesh.set_count, adapter_label: label.clone(),
         msaa_count: msaa.to_u64(),
     }
 }
@@ -3453,35 +3573,51 @@ pub fn gpu_play_frame(mut g: GpuPlay, eye: V3, target: V3,
             .to_f64() / 1000000.0
         g.cluster_key = ckey
     }
+    // Globals: one shared template, patch model+skin per
+    // slot, ONE batched write (was 51 builds + 51 writes).
+    let globals_template = globals_bytes_eye(g.scene,
+        g.w, g.h, cascades, mat_identity(), 0.0, eye, target)
+    let globals_all = std.bytes.Bytes.with_capacity(
+        (npc_n + 1u64) * GLOBALS_STRIDE)
+    globals_all.push_bytes(globals_template.view_of())
+    if g.scene.character is .Some(_ch) {
+        for i in 0..npc_n {
+            globals_all.push_bytes(globals_slot_bytes(
+                globals_template,
+                instances[i].place.clone(), 1.0).view_of())
+        }
+    }
     g.device.write_buffer(g.globals, 0u64,
-        globals_bytes_eye(g.scene, g.w, g.h, cascades,
-            mat_identity(), 0.0,
-            eye, target))
+        std.bytes.Bytes.into_vec(move globals_all))
     morph_upload(g.device, g.morph_weights, mut g.morph_last,
         0u64, Vec.new<f64>(), false, g.char_vertex_base)
-    // NPC slots: placement globals + joint window per instance.
+    // Joints: change-only per slot (quantised pose buckets
+    // repeat at high fps; still/idle NPCs repeat often).
     if npc_n > 0u64 {
         if g.scene.character is .Some(_ch) {
+            while g.joints_last.len() < npc_n {
+                g.joints_last.push(0u64)
+            }
             for i in 0..npc_n {
-                g.device.write_buffer(g.globals,
-                    GLOBALS_STRIDE * (i + 1u64),
-                    globals_bytes_eye(g.scene, g.w, g.h,
-                        cascades,
-                        instances[i].place.clone(), 1.0,
-                        eye, target))
-                if !instances[i].joints.is_empty() {
-                    // Anim-evaluated bytes: blend tree +
-                    // additive look + foot IK, or the
-                    // quantised pose cache (anim.blood).
-                    g.device.write_buffer(g.joints,
-                        i * GPU_MAX_JOINTS * 64u64,
-                        instances[i].joints.view_of())
+                let joint_bytes = if !instances[i].joints
+                    .is_empty() {
+                    instances[i].joints.clone()
                 } else {
                     let (off, len) = joint_pose_bytes(
                         mut g.joint_prep, instances[i].phase)
+                    let slice = Vec.new<u8>()
+                    for k in 0..len {
+                        slice.push(
+                            g.joint_prep.cache_bytes[off + k])
+                    }
+                    slice
+                }
+                let jhash = gpu_bytes_hash(joint_bytes)
+                if jhash != g.joints_last[i] {
                     g.device.write_buffer(g.joints,
                         i * GPU_MAX_JOINTS * 64u64,
-                        g.joint_prep.cache_bytes[off..off + len])
+                        joint_bytes.view_of())
+                    g.joints_last[i] = jhash
                 }
                 // Face weights, change-only (blink/expression
                 // movement writes 768 B; still faces write 0).
@@ -3507,10 +3643,16 @@ pub fn gpu_play_frame(mut g: GpuPlay, eye: V3, target: V3,
                 load: .Clear(bgpu_types.Color {
                     r: 0.0, g: 0.0, b: 0.0, a: 1.0 }) } }
     }
-    // Dynamic tris stream first: shadow passes cast them too.
+    // Dynamic tris stream first: shadow passes cast them
+    // too. Change-only: static props skip both writes.
     if dyn_n > 0u64 {
-        g.device.write_buffer(g.dyn_vertices, 0u64, dyn_vb)
-        g.device.write_buffer(g.dyn_indices, 0u64, dyn_ib)
+        let dhash = gpu_bytes_hash(dyn_vb)
+            ^ gpu_bytes_hash(dyn_ib)
+        if dhash != g.dyn_last_hash {
+            g.device.write_buffer(g.dyn_vertices, 0u64, dyn_vb)
+            g.device.write_buffer(g.dyn_indices, 0u64, dyn_ib)
+            g.dyn_last_hash = dhash
+        }
     }
     g.ms_upload = g.ms_upload
         + (std.perf.now_ns() - t_upload).to_f64() / 1000000.0
@@ -3609,6 +3751,15 @@ pub fn gpu_play_frame(mut g: GpuPlay, eye: V3, target: V3,
         pass.set_bind_group(0u32, g.cloud_comp_group[0u64])
         pass.draw(0..3)
     }
+    // ROOT CAUSE of default-play black screen (R9 Jan 1):
+    // the cloud composite replaced bind group 0 with its
+    // texture group, and the main draws below never rebound
+    // -- validation dropped every scene draw, UI still drew.
+    // --clouds off skipped the composite, so it rendered.
+    // Always rebind all main groups after sky/cloud.
+    pass.set_bind_group(0u32, g.group, [0u32, 0u32, 0u32])
+    pass.set_bind_group(1u32, g.shadow_group)
+    pass.set_bind_group(2u32, g.lighting_group)
     pass.set_pipeline(g.main_pipeline)
     pass.set_vertex_buffer(0u32, g.vertex_buffer)
     pass.set_index_buffer(g.index_buffer, .Uint32)
@@ -3648,14 +3799,22 @@ pub fn gpu_play_frame(mut g: GpuPlay, eye: V3, target: V3,
             mat_look_at(eye, target, v3(0.0, 1.0, 0.0)))
         let screen_vp = mat_ortho(0.0, g.w.to_f64(),
             g.h.to_f64(), 0.0, -1.0, 1.0)
+        let ui_uniform_all = std.bytes.Bytes.with_capacity(
+            UI_UNIFORM_STRIDE * UI_BATCHES)
+        ui_uniform_all.push_bytes(
+            ui_uniform_bytes(world_vp.clone()).view_of())
+        ui_uniform_all.push_bytes(
+            ui_uniform_bytes(world_vp).view_of())
+        ui_uniform_all.push_bytes(
+            ui_uniform_bytes(screen_vp).view_of())
         g.device.write_buffer(g.ui_uniform, 0u64,
-            ui_uniform_bytes(world_vp.clone()))
-        g.device.write_buffer(g.ui_uniform, UI_UNIFORM_STRIDE,
-            ui_uniform_bytes(world_vp))
-        g.device.write_buffer(g.ui_uniform,
-            UI_UNIFORM_STRIDE * 2u64,
-            ui_uniform_bytes(screen_vp))
-        g.device.write_buffer(g.ui_vertices, 0u64, ui_bytes)
+            std.bytes.Bytes.into_vec(move ui_uniform_all))
+        let uhash = gpu_bytes_hash(ui_bytes)
+        if uhash != g.ui_last_hash {
+            g.device.write_buffer(g.ui_vertices, 0u64,
+                ui_bytes.view_of())
+            g.ui_last_hash = uhash
+        }
         pass.set_vertex_buffer(0u32, g.ui_vertices)
         let vert_cursor: u64 = 0
         for batch in 0..UI_BATCHES {
@@ -3870,4 +4029,43 @@ test "gpu and ui shaders validate and write spirv 1.0" {
     // count + CLUSTER_PER_MAX indices per cluster.
     let stride = CLUSTER_PER_MAX + 1u64
     assert GPU_SHADER.contains("cluster * $stride")
+}
+
+test "globals slot patch and change-only hash" {
+    // Slot patch must equal a full globals build with that
+    // model+skin (batched upload correctness).
+    let scene = SceneDraw {
+        sky_top: col(0.0, 0.0, 0.0),
+        sky_horizon: col(1.0, 1.0, 1.0),
+        eye: v3(0.0, 1.0, 3.0),
+        target: v3(0.0, 0.9, 0.0),
+        fov_deg: 36.0, far: 60.0,
+        set: Vec.new<Tri>(), has_ground: false,
+        ground_albedo: col(0.5, 0.5, 0.5),
+        ground_radius: 6.0,
+        ground_centre: v3(0.0, 0.0, 0.0),
+        character: .None, hair: Vec.new<Tri>(),
+        outfit: 0u64, lighting: lighting_default(),
+    }
+    let cascades = cascade_fit(scene.eye, scene.target,
+        scene.fov_deg, 16.0 / 9.0,
+        scene.lighting.sun_dir, scene.lighting.shadow_far)
+    let template = globals_bytes_eye(scene, 1920u64, 1080u64,
+        cascades, mat_identity(), 0.0, scene.eye,
+        scene.target)
+    let model = mat_translate(3.0, 1.0, -2.0)
+    let patched = globals_slot_bytes(template, model, 1.0)
+    let full = globals_bytes_eye(scene, 1920u64, 1080u64,
+        cascades, model, 1.0, scene.eye, scene.target)
+    assert patched.len() == GLOBALS_STRIDE
+    assert patched == full
+    // Hash: identical bytes equal, one byte differs.
+    let a = Vec.filled<u8>(64u64, 7u8)
+    let b = a.clone()
+    assert gpu_bytes_hash(a) == gpu_bytes_hash(b)
+    b[10u64] = 8u8
+    assert gpu_bytes_hash(a) != gpu_bytes_hash(b)
+    // Cloud composite alpha contract present in WGSL.
+    assert CLOUD_COMPOSITE_WGSL.contains("clamp(c.a")
+    assert CLOUD_COMPOSITE_WGSL.contains("discard")
 }

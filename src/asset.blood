@@ -1,14 +1,18 @@
 // Baked runtime asset (.atrium-asset): flat, versioned, mmap-friendly.
+// v5 adds authored multi-clip animation (clip table + names;
+// channel headers carry their clip index, docs/ANIMATION.md).
 // v4 adds morph target names (face blending, docs/FACE-HAIR.md);
 // v3 added PBR material slots + texture bank (docs/PBR.md). The
-// loader still reads v2/v3 (morph names empty there). Summary
-// below is v4.
+// loader still reads v2-v4 (morph/clip names empty there);
+// BC7 bank textures (format 1) ride inside v5, raw format 0
+// files from older bakes still load. Summary
+// below is v5.
 // Authoring glTF/GLB + external atlas -> `atrium bake` -> this format;
 // the runtime loads it blind: no JSON, no JPEG, no accessor logic.
 // Full spec: docs/BAKE.md. Summary:
 //
 //   header 64 B: magic "ATRMASST", version, flags, counts
-//   directory: 24 sections x 24 B {kind u32, pad u32, offset u64, len u64}
+//   directory: 26 sections x 24 B {kind u32, pad u32, offset u64, len u64}
 //   sections 16 B-aligned, little-endian, SoA arrays:
 //     meta, positions f32[3V], normals f32[3V], uvs f32[2V],
 //     joints u16[4V], weights f32[4V], indices u32[I],
@@ -21,9 +25,11 @@
 //     material names (u32 len + bytes per material; eye looks
 //     survive the bake), morph names (u32 len + bytes per morph
 //     row; expression/viseme mapping survives the bake),
+//     clip headers (32 B: duration f64, channel start/count,
+//     flags, reserved), clip names (u32 len + bytes per clip),
 //     texture-bank headers (32 B: w/h/channels/
-//     format u32, offset/len u64; format 0=RGBA8 raw, 1=BC7
-//     reserved), texture-bank pixels RGBA8 concatenated. Material
+//     format u32, offset/len u64; format 0=RGBA8 raw, 1=BC7 mip
+//     chain, channels field = mip count), bank pixels concatenated. Material
 //     slots index the bank (-1 = no map); shared images (ORM)
 //     are stored once.
 //
@@ -63,6 +69,21 @@ pub struct TexImage {
     h: u64
     channels: u64
     pixels: Vec<u8>
+    // 0 = RGBA8 raw (pixels w*h*4, channels as sourced),
+    // 1 = BC7 mip chain (pixels = chain bytes, channels 4,
+    // mips levels; src/bc7.blood). In-memory models from glTF
+    // are raw; baked-loaded models carry BC7.
+    format: u64
+    mips: u64
+}
+
+// One authored animation clip. The model's legacy
+// channels/duration mirror clip 0 for single-clip consumers;
+// anim.blood reads the full set by name (idle/walk/run/sit...).
+pub struct GltfClip {
+    name: str
+    duration: f64
+    channels: Vec<GltfChannel>
 }
 
 pub struct GltfModel {
@@ -77,6 +98,7 @@ pub struct GltfModel {
     inverse_bind: Vec<Mat4>
     channels: Vec<GltfChannel>
     duration: f64
+    clips: Vec<GltfClip>
     base_color: Col
     tri_material: Vec<u64>
     mat_colors: Vec<Col>
@@ -124,6 +146,7 @@ pub fn model_empty() -> GltfModel {
         inverse_bind: Vec.new<Mat4>(),
         channels: Vec.new<GltfChannel>(),
         duration: 0.0,
+        clips: Vec.new<GltfClip>(),
         base_color: col(1.0, 1.0, 1.0),
         tri_material: Vec.new<u64>(),
         mat_colors: Vec.new<Col>(),
@@ -189,14 +212,16 @@ pub fn read_f64le(data: [u8], at: u64) -> f64 {
 
 // ---- format constants ----
 
-pub fn asset_version() -> u64 { 4u64 }
-pub fn asset_sections() -> u64 { 24u64 }
-pub fn asset_header_bytes() -> u64 { 64u64 + 24u64 * 24u64 }
-// v2 files (21 sections, 40 B materials, single texture section)
-// and v3 files (23 sections, no morph names) still load; see
-// asset_load.blood.
+pub fn asset_version() -> u64 { 5u64 }
+pub fn asset_sections() -> u64 { 26u64 }
+pub fn asset_header_bytes() -> u64 { 64u64 + 26u64 * 24u64 }
+// v2 files (21 sections, 40 B materials, single texture section),
+// v3 (23 sections, no morph names) and v4 (24 sections, single
+// unnamed clip) still load; see asset_load.blood.
 pub fn asset_v2_sections() -> u64 { 21u64 }
 pub fn asset_v3_sections() -> u64 { 23u64 }
+pub fn asset_v4_sections() -> u64 { 24u64 }
+pub fn asset_clip_header_bytes() -> u64 { 32u64 }
 pub fn asset_material_bytes() -> u64 { 72u64 }
 pub fn asset_bank_header_bytes() -> u64 { 32u64 }
 
@@ -225,6 +250,8 @@ pub fn sec_mat_names() -> u64 { 20u64 }
 pub fn sec_bank_headers() -> u64 { 21u64 }
 pub fn sec_bank_pixels() -> u64 { 22u64 }
 pub fn sec_morph_names() -> u64 { 23u64 }
+pub fn sec_clip_headers() -> u64 { 24u64 }
+pub fn sec_clip_names() -> u64 { 25u64 }
 
 fn push_f32(mut out: std.bytes.Bytes, v: f64) {
     out.push_u32_le(v.to_f32().to_bits())
@@ -265,7 +292,20 @@ fn factor_at(values: Vec<f64>, i: u64, fallback: f64) -> f64 {
     if i < values.len() { values[i] } else { fallback }
 }
 
-// Serialise a model (v4). Bank textures are normalised to RGBA8
+// Effective clip list for baking: authored clips when present,
+// else the legacy single clip synthesised from channels/duration.
+pub fn model_clips(model: GltfModel) -> Vec<GltfClip> {
+    if !model.clips.is_empty() { return model.clips.clone() }
+    let out = Vec.new<GltfClip>()
+    if !model.channels.is_empty() || model.duration > 0.0 {
+        out.push(GltfClip { name: "",
+            duration: model.duration,
+            channels: model.channels.clone() })
+    }
+    out
+}
+
+// Serialise a model (v5). Bank textures are normalised to RGBA8
 // (alpha 255 when the source had fewer channels); morphs included
 // when present. The legacy single-texture section is written
 // empty: the primary base colour lives in the bank like every
@@ -275,9 +315,15 @@ pub fn asset_bake(model: GltfModel) -> Vec<u8> {
     let morph_entries = model.morph_verts.len()
     let child_total: u64 = 0
     for node in model.nodes { child_total = child_total + node.children.len() }
+    let clips = model_clips(model)
+    let channel_total: u64 = 0
     let channel_data_len: u64 = 0
-    for ch in model.channels {
-        channel_data_len = channel_data_len + ch.times.len() + ch.values.len()
+    for clip in clips {
+        channel_total = channel_total + clip.channels.len()
+        for ch in clip.channels {
+            channel_data_len = channel_data_len
+                + ch.times.len() + ch.values.len()
+        }
     }
     let bank_bytes = model_bank_bytes(model)
     let est = asset_header_bytes() + verts * 64u64
@@ -313,7 +359,7 @@ pub fn asset_bake(model: GltfModel) -> Vec<u8> {
     sizes[sec_children()] = child_total * 4u64
     sizes[sec_skin_joints()] = model.skin_joints.len() * 4u64
     sizes[sec_inverse_bind()] = model.inverse_bind.len() * 64u64
-    sizes[sec_channel_headers()] = model.channels.len() * 32u64
+    sizes[sec_channel_headers()] = channel_total * 32u64
     sizes[sec_channel_data()] = channel_data_len * 4u64
     sizes[sec_morph_row_ptr()] = (model.morph_count + 1u64) * 4u64
     sizes[sec_morph_verts()] = morph_entries * 4u64
@@ -325,6 +371,13 @@ pub fn asset_bake(model: GltfModel) -> Vec<u8> {
         * asset_bank_header_bytes()
     sizes[sec_bank_pixels()] = bank_bytes
     sizes[sec_morph_names()] = morph_name_bytes
+    let clip_name_bytes: u64 = 0
+    for clip in clips {
+        clip_name_bytes = clip_name_bytes + 4u64 + clip.name.len()
+    }
+    sizes[sec_clip_headers()] = clips.len()
+        * asset_clip_header_bytes()
+    sizes[sec_clip_names()] = clip_name_bytes
     let offsets = Vec.filled<u64>(asset_sections(), 0u64)
     let cursor = asset_header_bytes()
     for s in 0..asset_sections() {
@@ -348,7 +401,7 @@ pub fn asset_bake(model: GltfModel) -> Vec<u8> {
     out.push_u32_le(model.skin_joints.len().to_u32())
     out.push_u32_le(model.nodes.len().to_u32())
     out.push_u32_le(model.mat_colors.len().to_u32())
-    out.push_u32_le(model.channels.len().to_u32())
+    out.push_u32_le(channel_total.to_u32())
     out.push_u32_le(model.morph_count.to_u32())
     out.push_u32_le(morph_entries.to_u32())
     out.push_u32_le(model.tex_w.to_u32())
@@ -372,7 +425,8 @@ pub fn asset_bake(model: GltfModel) -> Vec<u8> {
     out.push_u32_le(model.textures.len().to_u32())
     out.push_u32_le(pbr_map_material(model).to_u32())
     out.push_u32_le(0u32)
-    out.push_u64_le(0u64)
+    out.push_u32_le(clips.len().to_u32())
+    out.push_u32_le(0u32)
     // Positions / normals / uvs.
     pad16(mut out)
     for p in model.positions {
@@ -450,26 +504,35 @@ pub fn asset_bake(model: GltfModel) -> Vec<u8> {
     for m in model.inverse_bind {
         for c in 0..16u64 { push_f32(mut out, m.m[c]) }
     }
-    // Channels: headers then f32 data (times, values per channel).
+    // Channels: headers then f32 data (times, values per
+    // channel), flattened across clips; header spare field 0
+    // carries the clip index (v5; zero in older files).
     pad16(mut out)
     let data_off: u64 = 0
-    for ch in model.channels {
-        let path_code = if ch.path == "translation" { 0u64 }
-            else if ch.path == "rotation" { 1u64 } else { 2u64 }
-        out.push_u32_le(ch.node.to_u32())
-        out.push_u32_le(path_code.to_u32())
-        out.push_u32_le(ch.comps.to_u32())
-        out.push_u32_le(ch.times.len().to_u32())
-        out.push_u32_le(data_off.to_u32())
-        out.push_u32_le((data_off + ch.times.len()).to_u32())
-        out.push_u32_le(0u32)
-        out.push_u32_le(0u32)
-        data_off = data_off + ch.times.len() + ch.values.len()
+    for ci in 0..clips.len() {
+        for ch in clips[ci].channels {
+            let path_code = if ch.path == "translation" { 0u64 }
+                else if ch.path == "rotation" { 1u64 }
+                else { 2u64 }
+            out.push_u32_le(ch.node.to_u32())
+            out.push_u32_le(path_code.to_u32())
+            out.push_u32_le(ch.comps.to_u32())
+            out.push_u32_le(ch.times.len().to_u32())
+            out.push_u32_le(data_off.to_u32())
+            out.push_u32_le(
+                (data_off + ch.times.len()).to_u32())
+            out.push_u32_le(ci.to_u32())
+            out.push_u32_le(0u32)
+            data_off = data_off + ch.times.len()
+                + ch.values.len()
+        }
     }
     pad16(mut out)
-    for ch in model.channels {
-        for t in ch.times { push_f32(mut out, t) }
-        for v in ch.values { push_f32(mut out, v) }
+    for clip in clips {
+        for ch in clip.channels {
+            for t in ch.times { push_f32(mut out, t) }
+            for v in ch.values { push_f32(mut out, v) }
+        }
     }
     // Morph CSR.
     pad16(mut out)
@@ -496,22 +559,33 @@ pub fn asset_bake(model: GltfModel) -> Vec<u8> {
         out.push_u32_le(nm.len().to_u32())
         out.push_str(nm)
     }
-    // Texture bank: headers, then RGBA8 pixels concatenated.
+    // Texture bank: headers, then BC7 mip chains concatenated
+    // (format 1; header channels field = mip count). Raw
+    // in-memory textures compress here; already-BC7 textures
+    // (re-bake of a loaded asset) pass through byte-exact.
     // Header offset/len are relative to the pixels section.
     pad16(mut out)
     let bank_off: u64 = 0
     for tex in model.textures {
+        let mips = if tex.format == tex_format_bc7() {
+            tex.mips } else { bc7_mip_count(tex.w, tex.h) }
+        let len = bc7_chain_bytes(tex.w, tex.h, mips)
         out.push_u32_le(tex.w.to_u32())
         out.push_u32_le(tex.h.to_u32())
-        out.push_u32_le(4u32)
-        out.push_u32_le(0u32)
+        out.push_u32_le(mips.to_u32())
+        out.push_u32_le(tex_format_bc7().to_u32())
         out.push_u64_le(bank_off)
-        out.push_u64_le(tex.w * tex.h * 4u64)
-        bank_off = bank_off + tex.w * tex.h * 4u64
+        out.push_u64_le(len)
+        bank_off = bank_off + len
     }
     pad16(mut out)
     for tex in model.textures {
-        push_rgba(mut out, tex)
+        if tex.format == tex_format_bc7() {
+            out.push_bytes(tex.pixels.view_of())
+        } else {
+            let (chain, _mips) = bc7_compress_tex(tex)
+            out.push_bytes(chain.view_of())
+        }
     }
     // Morph names: u32 len + bytes, in morph-row order.
     pad16(mut out)
@@ -520,6 +594,23 @@ pub fn asset_bake(model: GltfModel) -> Vec<u8> {
             model.morph_names[i] } else { "" }
         out.push_u32_le(nm.len().to_u32())
         out.push_str(nm)
+    }
+    // Clip table + names (v5): authored multi-clip set.
+    pad16(mut out)
+    let chan_start: u64 = 0
+    for clip in clips {
+        push_f64(mut out, clip.duration)
+        out.push_u32_le(chan_start.to_u32())
+        out.push_u32_le(clip.channels.len().to_u32())
+        out.push_u32_le(0u32)
+        out.push_u32_le(0u32)
+        push_f64(mut out, 0.0)
+        chan_start = chan_start + clip.channels.len()
+    }
+    pad16(mut out)
+    for clip in clips {
+        out.push_u32_le(clip.name.len().to_u32())
+        out.push_str(clip.name)
     }
     std.bytes.Bytes.into_vec(move out)
 }

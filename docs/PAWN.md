@@ -37,9 +37,14 @@ AAA-ROADMAP.md).
   an unpowered cart, grounded to terrain, town-box push-out.
   Real vehicle physics (bbox3d dynamics) is the physics slice;
   the pawn contract does not change.
-- Pose is state + body drop + frozen walk phase (no sit/lie/
-  drive clip yet — animation slice). Eye height follows pose:
-  stand 1.70, drive 1.55, sit 1.30, lie 0.85 m.
+- Pose is state + body drop + frozen walk phase in play.
+  Sit/lie/drive clips now exist in the animation core
+  (authored bake clips or procedural rig poses, solver
+  entry, crossfade — docs/ANIMATION.md); wiring them into
+  play (and dropping `pawn_pose_drop` for clip poses,
+  whose hips are already lowered) is the integration step.
+  Eye height follows pose: stand 1.70, drive 1.55,
+  sit 1.30, lie 0.85 m.
 
 ## Play demo
 
@@ -87,6 +92,7 @@ vehicle-dist vehicle-speed cart-x cart-z rider-gap`.
 
 ## Not yet
 
-Sit/lie/drive animation clips + IK, enter/exit transitions,
-multi-seat vehicles, vehicle dynamics/collision beyond
-push-out, AI driving, mountable animals, save of pawn state.
+Play wiring of sit/lie/drive clips (core landed, see
+above), multi-seat vehicles, vehicle dynamics/collision
+beyond push-out, AI driving, mountable animals, save of
+pawn state.

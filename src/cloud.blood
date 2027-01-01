@@ -48,6 +48,24 @@ pub fn cloud_quality_light_steps(tier: u64) -> u64 {
     else { 8u64 }
 }
 
+// CLI tier: default low (0), med 1, off 99. Anything
+// unrecognised is low, never off: a typo must not silently
+// change the render, and the label printed in play logs is
+// the word, not the number (clouds=0 read as "off" on R9
+// while it meant low -- the black screen was the composite
+// bind-group clobber in gpu.blood, not this parse).
+pub fn cloud_tier_parse(name: str) -> u64 {
+    if name == "off" { 99u64 }
+    else if name == "med" { 1u64 }
+    else { 0u64 }
+}
+
+pub fn cloud_tier_label(tier: u64) -> str {
+    if tier >= 99u64 { "off" }
+    else if tier == 1u64 { "med" }
+    else { "low" }
+}
+
 pub fn cloud_quality_name(tier: u64) -> str {
     if tier == 0u64 { "low-16-quarter" }
     else if tier == 1u64 { "med-32-half" }
@@ -836,6 +854,17 @@ pub fn cloud_self_test() -> (u64, u64, str) {
         passed = passed + 1u64
     } else { failed = failed + 1u64 }
     log = "${log}ray-alpha=${up_over.alpha} col=(${up_over.col.r},${up_over.col.g},${up_over.col.b}) "
+    // CLI parse/label round-trip: default low, off is 99.
+    if cloud_tier_parse("off") == 99u64
+        && cloud_tier_parse("med") == 1u64
+        && cloud_tier_parse("low") == 0u64
+        && cloud_tier_parse("typo") == 0u64
+        && cloud_tier_label(0u64) == "low"
+        && cloud_tier_label(1u64) == "med"
+        && cloud_tier_label(99u64) == "off" {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+    log = "${log}tier-parse=ok "
     // WGSL module shape: one entry, one builtin position,
     // uniforms struct present (gpu.blood audit pattern).
     if count_sub(CLOUD_WGSL, "fn fs_cloud") == 1u64
@@ -851,5 +880,5 @@ pub fn cloud_self_test() -> (u64, u64, str) {
 test "cloud density hg transmittance soft-fade tiers smoke" {
     let (passed, failed, _log) = cloud_self_test()
     assert failed == 0u64
-    assert passed >= 8u64
+    assert passed >= 9u64
 }

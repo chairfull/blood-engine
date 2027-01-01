@@ -3,8 +3,8 @@
 // handles, but no bgpu_window -- see docs/PLAY.md). libX11 is
 // loaded at run time like bgpu loads Vulkan, so headless verbs
 // never touch it and a missing DISPLAY is a clean error, not a
-// loader failure. XWayland serves KDE/Wayland sessions; native
-// Wayland is a later slice behind this same WinInput shape.
+// loader failure. Native Wayland (src/wayland.blood) sits
+// behind this same WinInput shape; X11/XWayland is fallback.
 namespace atrium
 
 pub extern service X11Lib {
@@ -113,8 +113,10 @@ const LOADING_DIM: u64 = 0x9db8d8
 
 pub struct Window {
     fp: Vec<u64>
-    dpy: u64
-    win: u64
+    dpy: u64 // X11 Display* or wl_display* (backend)
+    win: u64 // X11 Window or wl_surface* (backend)
+    backend: u64 // 0 none, 1 x11, 2 wayland
+    wl: WlWindow
     w: u64
     h: u64
     grabbed: bool
@@ -236,9 +238,68 @@ fn x_sym(lib: u64, name: str) -> u64 needs { X11Lib } {
     }
 }
 
-// Open a window, or None with `why` set (no libX11 / no DISPLAY).
+pub const WINDOW_BACKEND_NONE: u64 = 0
+pub const WINDOW_BACKEND_X11: u64 = 1
+pub const WINDOW_BACKEND_WAYLAND: u64 = 2
+
+// Wayland opt-in until the GPU seam takes a backend param:
+// CANNIBAL_WAYLAND=1, or a Wayland-only session (no DISPLAY
+// for XWayland to serve). CANNIBAL_X11=1 forces X11.
+pub fn window_want_wayland() -> bool needs { std.sys.Env } {
+    let force_x11 = match std.sys.Env.var("CANNIBAL_X11") {
+        Option.Some(v) => v == "1",
+        Option.None => false,
+    }
+    if force_x11 { return false }
+    let opt_in = match std.sys.Env.var("CANNIBAL_WAYLAND") {
+        Option.Some(v) => v == "1",
+        Option.None => false,
+    }
+    if opt_in { return true }
+    let wl = match std.sys.Env.var("WAYLAND_DISPLAY") {
+        Option.Some(v) => v != "",
+        Option.None => false,
+    }
+    let x11 = match std.sys.Env.var("DISPLAY") {
+        Option.Some(v) => v != "",
+        Option.None => false,
+    }
+    wl && !x11
+}
+
+// Open a window: native Wayland when wanted (src/wayland.blood),
+// X11 otherwise and as fallback on any Wayland failure.
 pub fn window_open(w: u64, h: u64, title: str)
-    -> (Option<Window>, str) needs { X11Lib } {
+    -> (Option<Window>, str)
+    needs { X11Lib, WlLib, std.Unsafe, std.sys.Env } {
+    if window_want_wayland() {
+        let (opened, why) = wayland_open(w, h, title)
+        if opened is Option.Some(wl) {
+            let win = window_none(w, h)
+            win.backend = WINDOW_BACKEND_WAYLAND
+            win.dpy = wl.display
+            win.win = wl.surface
+            win.wl = move wl
+            win.lock_wanted = true
+            win.load_active = true
+            win.load_frac = 0.02
+            win.load_label = "Opening window"
+            window_grab(mut win)
+            return (.Some(win), "")
+        }
+        // Fall through to X11; if that also fails its `why`
+        // is returned with the Wayland reason appended.
+        let (xwin, xwhy) = window_open_x11(w, h, title)
+        if xwin is Option.Some(_) { return (xwin, "") }
+        return (.None, "wayland: ${why}; x11: ${xwhy}")
+    }
+    window_open_x11(w, h, title)
+}
+
+// Open an X11 window, or None with `why` set.
+pub fn window_open_x11(w: u64, h: u64, title: str)
+    -> (Option<Window>, str)
+    needs { X11Lib, WlLib, std.Unsafe } {
     let lib = X11Lib.dlopen(c_bytes("libX11.so.6"), 2i32)
     if lib == 0u64 {
         return (.None, "libX11.so.6 not loadable")
@@ -291,6 +352,7 @@ pub fn window_open(w: u64, h: u64, title: str)
     let kc = fp[X_KEYCODE]
     let window = Window {
         fp: fp, dpy: dpy, win: win, w: w, h: h,
+        backend: WINDOW_BACKEND_X11, wl: wl_window_none(),
         grabbed: false, wm_delete: wm_delete,
         code_w: X11Lib.keysym_to_keycode(kc, dpy, 0x77u64),
         code_a: X11Lib.keysym_to_keycode(kc, dpy, 0x61u64),
@@ -330,6 +392,7 @@ pub fn window_open(w: u64, h: u64, title: str)
 pub fn window_none(w: u64, h: u64) -> Window {
     Window {
         fp: Vec.new<u64>(), dpy: 0u64, win: 0u64, w: w, h: h,
+        backend: WINDOW_BACKEND_NONE, wl: wl_window_none(),
         grabbed: false, wm_delete: 0u64,
         code_w: 0u32, code_a: 0u32, code_s: 0u32, code_d: 0u32,
         code_shift_l: 0u32, code_shift_r: 0u32, code_esc: 0u32,
@@ -393,6 +456,9 @@ pub fn window_loading(mut win: Window, frac: f64, label: str)
     win.load_active = true
     win.load_frac = loading_frac_clamp(frac)
     win.load_label = label.clone()
+    // Wayland v1: no wl_shm loading frame; the surface stays
+    // unmapped/transparent (never black) until first present.
+    if win.backend == WINDOW_BACKEND_WAYLAND { return }
     if win.dpy == 0u64 || win.gc == 0u64 { return }
     let w = win.w
     let h = win.h
@@ -432,7 +498,11 @@ pub fn window_loading_done(mut win: Window) {
     win.load_frac = 1.0
 }
 
-pub fn window_grab(mut win: Window) needs { X11Lib } {
+pub fn window_grab(mut win: Window) needs { X11Lib, WlLib, std.Unsafe } {
+    if win.backend == WINDOW_BACKEND_WAYLAND {
+        win.grabbed = wayland_grab(mut win.wl)
+        return
+    }
     if win.dpy == 0u64 { return }
     // GrabAsync=1 both modes; confine to the window; CurrentTime=0.
     let mask: u32 = 4 + 8 + 64 // ButtonPress|Release|Motion
@@ -447,7 +517,12 @@ pub fn window_grab(mut win: Window) needs { X11Lib } {
     }
 }
 
-pub fn window_ungrab(mut win: Window) needs { X11Lib } {
+pub fn window_ungrab(mut win: Window) needs { X11Lib, WlLib, std.Unsafe } {
+    if win.backend == WINDOW_BACKEND_WAYLAND {
+        wayland_ungrab(mut win.wl)
+        win.grabbed = false
+        return
+    }
     if win.grabbed {
         let _ = X11Lib.ungrab_pointer(win.fp[X_UNGRAB], win.dpy,
             0u64)
@@ -456,7 +531,11 @@ pub fn window_ungrab(mut win: Window) needs { X11Lib } {
     let _ = X11Lib.flush(win.fp[X_FLUSH], win.dpy)
 }
 
-pub fn window_close(move win: Window) needs { X11Lib } {
+pub fn window_close(move win: Window) needs { X11Lib, WlLib, std.Unsafe } {
+    if win.backend == WINDOW_BACKEND_WAYLAND {
+        wayland_close(move win.wl)
+        return
+    }
     if win.dpy == 0u64 { return }
     if win.gc != 0u64 {
         let _ = X11Lib.free_gc(win.fp[X_FREE_GC], win.dpy,
@@ -536,7 +615,18 @@ fn action_index(win: Window, keycode: u32) -> u64 {
 }
 
 pub fn window_poll(mut win: Window, mut input: WinInput)
-    needs { X11Lib } {
+    needs { X11Lib, WlLib, std.Unsafe } {
+    if win.backend == WINDOW_BACKEND_WAYLAND {
+        wayland_poll(mut win.wl, mut input)
+        let s = wl_shared_snapshot(win.wl)
+        if s.conf_w > 0u64 && s.conf_h > 0u64
+            && (s.conf_w != win.w || s.conf_h != win.h) {
+            win.w = s.conf_w
+            win.h = s.conf_h
+            input.resized = true
+        }
+        return
+    }
     let ev = Vec.filled<u8>(192u64, 0u8)
     while X11Lib.pending(win.fp[X_PENDING], win.dpy) > 0i32 {
         let _ = X11Lib.next_event(win.fp[X_NEXT], win.dpy, mut ev)

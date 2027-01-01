@@ -23,5 +23,5 @@ Package {
     // X11 window/input via dlopen (src/window.blood): no link-time
     // libX11, headless verbs never load it.
     ffi: Ffi { symbols: ["@indirect", "dlopen", "dlsym",
-        "nanosleep"] }
+        "nanosleep", "cannibal_wl_*"] }
 }

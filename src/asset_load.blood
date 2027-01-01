@@ -17,16 +17,18 @@ pub fn asset_load(data: [u8]) -> Option<GltfModel> {
     for i in 0..8u64 {
         if data[i] != magic.byte(i) { return Option.None }
     }
-    // v4 (morph names), v3 (PBR slots + texture bank) and v2
-    // (single texture, 40 B materials) all load; anything else
-    // is rejected. Morph names are empty for v2/v3.
+    // v5 (authored multi-clip), v4 (morph names), v3 (PBR
+    // slots + texture bank) and v2 (single texture, 40 B
+    // materials) all load; anything else is rejected. Morph
+    // names are empty for v2/v3; clips are one unnamed clip
+    // before v5.
     let version = read_u32le(data, 8u64).to_u64()
-    if version != 2u64 && version != 3u64
-        && version != asset_version() {
+    if version < 2u64 || version > asset_version() {
         return Option.None
     }
     let sections = if version == 2u64 { asset_v2_sections() }
         else if version == 3u64 { asset_v3_sections() }
+        else if version == 4u64 { asset_v4_sections() }
         else { asset_sections() }
     if read_u32le(data, 20u64).to_u64() != sections {
         return Option.None
@@ -214,9 +216,11 @@ pub fn asset_load(data: [u8]) -> Option<GltfModel> {
         }
         model.inverse_bind.push(m)
     }
-    // Channels.
+    // Channels (flattened across clips; v5 header spare
+    // field 0 is the clip index).
     let (ch_off, _l) = sec_range(data, sec_channel_headers())
     let (cd_off, _m) = sec_range(data, sec_channel_data())
+    let chan_clip = Vec.new<u64>()
     for i in 0..channel_count {
         let at = ch_off + i * 32u64
         let path_code = read_u32le(data, at + 4u64)
@@ -232,6 +236,9 @@ pub fn asset_load(data: [u8]) -> Option<GltfModel> {
         for k in 0..(keys * comps) {
             values.push(read_f32le(data, cd_off + (values_off + k) * 4u64))
         }
+        chan_clip.push(if version >= 5u64 {
+            read_u32le(data, at + 24u64).to_u64()
+        } else { 0u64 })
         model.channels.push(GltfChannel {
             node: read_u32le(data, at).to_u64(),
             path: if path_code == 0u32 { "translation" }
@@ -240,6 +247,59 @@ pub fn asset_load(data: [u8]) -> Option<GltfModel> {
             values: values,
             comps: comps,
         })
+    }
+    // Clip table (v5) or one synthesised unnamed clip.
+    if version >= 5u64 {
+        let clip_count = read_u32le(data, meta + 56u64).to_u64()
+        let (cl_off, cl_len) = sec_range(data,
+            sec_clip_headers())
+        let (cn_off, cn_len) = sec_range(data,
+            sec_clip_names())
+        if cl_len < clip_count * asset_clip_header_bytes() {
+            return Option.None
+        }
+        let cn_end = cn_off + cn_len
+        let ccursor = cn_off
+        for ci in 0..clip_count {
+            let at = cl_off + ci * asset_clip_header_bytes()
+            let name = ""
+            if ccursor + 4u64 <= cn_end {
+                let nlen = read_u32le(data, ccursor).to_u64()
+                ccursor = ccursor + 4u64
+                if ccursor + nlen <= cn_end {
+                    let bytes = std.bytes.Bytes
+                        .with_capacity(nlen)
+                    for k in 0..nlen {
+                        bytes.push_byte(data[ccursor + k])
+                    }
+                    name = match try bytes.to_str() {
+                        Result.Ok(v) => v,
+                        Result.Err(_) => "",
+                    }
+                    ccursor = ccursor + nlen
+                } else { ccursor = cn_end }
+            }
+            let clip = GltfClip { name: name,
+                duration: read_f64le(data, at),
+                channels: Vec.new<GltfChannel>() }
+            for i in 0..channel_count {
+                if chan_clip[i] == ci {
+                    clip.channels.push(
+                        model.channels[i].clone())
+                }
+            }
+            model.clips.push(clip)
+        }
+    } else if !model.channels.is_empty()
+            || model.duration > 0.0 {
+        model.clips.push(GltfClip { name: "",
+            duration: model.duration,
+            channels: model.channels.clone() })
+    }
+    // Legacy mirror: channels/duration = clip 0.
+    if !model.clips.is_empty() {
+        model.channels = model.clips[0u64].channels.clone()
+        model.duration = model.clips[0u64].duration
     }
     // Morph CSR.
     let (rp_off, _n) = sec_range(data, sec_morph_row_ptr())
@@ -301,12 +361,14 @@ pub fn asset_load(data: [u8]) -> Option<GltfModel> {
             model.tex_pixels = std.bytes.Bytes.into_vec(move bytes)
             model.textures.push(TexImage {
                 w: tex_w, h: tex_h, channels: 4u64,
-                pixels: model.tex_pixels.clone() })
+                pixels: model.tex_pixels.clone(),
+                format: 0u64, mips: 1u64 })
         }
     } else {
-        // Texture bank: headers + RGBA8 pixels. Unknown pixel
-        // formats (BC7 reserved) reject the file rather than
-        // misread it.
+        // Texture bank: headers + pixels. Format 0 = RGBA8
+        // raw (older v3/v4 bakes), format 1 = BC7 mip chain
+        // (channels field = mip count). Unknown formats
+        // reject the file rather than misread it.
         let bank_count = read_u32le(data, meta + 44u64).to_u64()
         let (bh_off, bh_len) = sec_range(data, sec_bank_headers())
         let (bp_off, bp_len) = sec_range(data, sec_bank_pixels())
@@ -317,10 +379,19 @@ pub fn asset_load(data: [u8]) -> Option<GltfModel> {
             let at = bh_off + i * asset_bank_header_bytes()
             let w = read_u32le(data, at).to_u64()
             let h = read_u32le(data, at + 4u64).to_u64()
-            let format = read_u32le(data, at + 12u64)
+            let chan_field = read_u32le(data, at + 8u64).to_u64()
+            let format = read_u32le(data, at + 12u64).to_u64()
             let off = read_u64le(data, at + 16u64)
             let len = read_u64le(data, at + 24u64)
-            if format != 0u32 || len != w * h * 4u64
+            let mips = if format == tex_format_bc7() {
+                chan_field } else { 1u64 }
+            let expect = if format == tex_format_bc7() {
+                bc7_chain_bytes(w, h, mips)
+            } else if format == tex_format_raw() {
+                w * h * 4u64
+            } else { 0u64 }
+            if expect == 0u64 || len != expect
+                || mips == 0u64 || mips > bc7_mip_count(w, h)
                 || off > bp_len || len > bp_len - off {
                 return Option.None
             }
@@ -328,7 +399,8 @@ pub fn asset_load(data: [u8]) -> Option<GltfModel> {
             bytes.push_bytes(data[bp_off + off..bp_off + off + len])
             model.textures.push(TexImage {
                 w: w, h: h, channels: 4u64,
-                pixels: std.bytes.Bytes.into_vec(move bytes) })
+                pixels: std.bytes.Bytes.into_vec(move bytes),
+                format: format, mips: mips })
         }
         // Rebuild the legacy primary-texture view from the
         // tex_material base-colour slot.
@@ -343,7 +415,11 @@ pub fn asset_load(data: [u8]) -> Option<GltfModel> {
                 model.tex_w = tex.w
                 model.tex_h = tex.h
                 model.tex_channels = 4u64
-                model.tex_pixels = tex.pixels.clone()
+                model.tex_pixels = if tex.format
+                    == tex_format_bc7() {
+                    bc7_decode_level(tex.pixels.view_of(),
+                        tex.w, tex.h, 0u64)
+                } else { tex.pixels.clone() }
             }
         }
     }
@@ -387,6 +463,19 @@ test "baked asset roundtrips a synthetic model" {
         times: [0.0, 1.0], values: [0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0],
         comps: 4u64,
     })
+    // Authored multi-clip set (v5): walk + sit survive bake,
+    // legacy channels mirror clip 0.
+    model.clips.push(GltfClip { name: "Walk",
+        duration: 2.0, channels: model.channels.clone() })
+    let sit_channels = Vec.new<GltfChannel>()
+    sit_channels.push(GltfChannel {
+        node: 0u64, path: "translation",
+        times: [0.0, 0.5],
+        values: [0.0, 0.95, 0.0, 0.0, 0.48, 0.0],
+        comps: 3u64,
+    })
+    model.clips.push(GltfClip { name: "Sit_Chair",
+        duration: 0.5, channels: sit_channels })
     model.morph_count = 1u64
     model.morph_row_ptr.push(0u64); model.morph_row_ptr.push(1u64)
     model.morph_verts.push(1u64)
@@ -405,9 +494,11 @@ test "baked asset roundtrips a synthetic model" {
     // shared ORM image serving the MR + AO slots.
     model.textures.push(TexImage { w: 2u64, h: 1u64,
         channels: 3u64,
-        pixels: [10u8, 20u8, 30u8, 40u8, 50u8, 60u8] })
+        pixels: [10u8, 20u8, 30u8, 40u8, 50u8, 60u8],
+        format: 0u64, mips: 1u64 })
     model.textures.push(TexImage { w: 1u64, h: 1u64,
-        channels: 4u64, pixels: [200u8, 64u8, 230u8, 255u8] })
+        channels: 4u64, pixels: [200u8, 64u8, 230u8, 255u8],
+        format: 0u64, mips: 1u64 })
     let bytes = asset_bake(model)
     assert bytes[0u64] == 65u8
     let loaded = asset_load(bytes.view_of())
@@ -429,13 +520,25 @@ test "baked asset roundtrips a synthetic model" {
             assert m.mat_slot_normal[0u64] == -1i64
             assert m.mat_slot_ao[0u64] == 1i64
             assert m.textures.len() == 2u64
-            assert m.textures[1u64].pixels[0u64] == 200u8
-            assert m.textures[1u64].pixels[2u64] == 230u8
+            assert m.textures[1u64].format == tex_format_bc7()
+            let orm = bc7_decode_level(
+                m.textures[1u64].pixels.view_of(), 1u64, 1u64, 0u64)
+            assert orm[0u64] >= 198u8 && orm[0u64] <= 202u8
+            assert orm[2u64] >= 228u8 && orm[2u64] <= 232u8
             assert m.nodes[0u64].parent == -1i64
             assert m.nodes[0u64].rest_t.z == 3.0
             assert m.channels[0u64].path == "rotation"
             assert m.channels[0u64].values[5u64] == 1.0
             assert m.duration == 2.0
+            assert m.clips.len() == 2u64
+            assert m.clips[0u64].name == "Walk"
+            assert m.clips[1u64].name == "Sit_Chair"
+            assert m.clips[1u64].duration == 0.5
+            assert m.clips[1u64].channels.len() == 1u64
+            assert m.clips[1u64].channels[0u64].path
+                == "translation"
+            assert (m.clips[1u64].channels[0u64].values[4u64]
+                - 0.48).abs() < 0.000001
             assert m.morph_count == 1u64
             assert m.morph_verts[0u64] == 1u64
             assert m.morph_dpos[1u64] == -0.5f32
@@ -444,8 +547,9 @@ test "baked asset roundtrips a synthetic model" {
             assert m.morph_names[0u64] == "mouthSmile"
             assert m.tex_channels == 4u64
             assert m.tex_pixels.len() == 8u64
-            assert m.tex_pixels[3u64] == 255u8
-            assert m.tex_pixels[4u64] == 40u8
+            assert m.tex_pixels[3u64] >= 253u8
+            assert m.tex_pixels[4u64] >= 38u8
+            assert m.tex_pixels[4u64] <= 42u8
         },
         Option.None => { assert false },
     }

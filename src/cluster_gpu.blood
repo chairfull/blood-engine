@@ -1,0 +1,1213 @@
+// Nanite-lite GPU path (docs/NANITE.md v2): compute cluster
+// culling (frustum + normal cone + Hi-Z occlusion) writing
+// indirect indexed draw args, one multi-draw-indirect-count
+// for every surviving cluster. No mesh shaders, no 64-bit
+// atomics: GCN 1.0 / Vulkan 1.0 floor (32-bit atomic append).
+//
+// Shape: CPU picks each instance's LOD level by screen error
+// (cluster_pick_level, O(instances x levels), cheap) and packs
+// one work item per (instance, cluster at that level). The GPU
+// culls work items. Mixing levels inside an instance still
+// never happens (no DAG cut yet), so no cracks/double-draw.
+//
+// Hi-Z is two-pass in Nanite's shape, folded across frames:
+// frame N renders with the pyramid built from frame N-1's
+// depth (static/slow camera in the bench; a moving camera
+// needs the previous view-proj, noted in docs/NANITE.md).
+// Pyramid = max depth per 4x4 block, then 2x2 max downsample
+// mips in one storage buffer. A cluster is occluded when its
+// nearest depth is behind every occluder depth in its screen
+// rect's mip texels. First frame has no pyramid: frustum+cone
+// only, which is also the correctness fallback.
+//
+// Bench arms in one run (bench-cluster-gpu): all = every L0
+// cluster, no cull; cpu = cluster_select kept set uploaded as
+// args; gpu = compute cull + indirect. Same geometry, camera,
+// resolution, MSAA off (depth must be sampleable for Hi-Z;
+// MSAA depth resolve is a later slice).
+namespace atrium
+
+pub const CLUSTER_GPU_WORK_SIZE: u64 = 80
+pub const CLUSTER_GPU_PARAMS_SIZE: u64 = 256
+pub const CLUSTER_GPU_ARGS_SIZE: u64 = 20
+pub const CLUSTER_GPU_VERTEX_SIZE: u64 = 36
+pub const CLUSTER_GPU_HIZ_MAX_MIPS: u64 = 9
+
+pub struct ClusterGpuWork {
+    center: V3
+    radius: f64
+    cone_axis: V3
+    cone_cos: f64
+    offset: V3
+    scale: f64
+    first_index: u64
+    index_count: u64
+    cluster_id: u64
+    level: u64
+    instance: u64
+}
+
+// All levels' geometry in one vertex/index pool, flat-shaded
+// (verts duplicated per tri), per-cluster debug colour baked
+// in. cluster_first/cluster_count are index ranges per global
+// cluster id, contiguous per cluster: the indirect draw unit.
+pub struct ClusterGpuGeometry {
+    vertices: Vec<u8>
+    indices: Vec<u8>
+    cluster_first: Vec<u64>
+    cluster_count: Vec<u64>
+    tris: u64
+}
+
+fn cluster_gpu_palette(id: u64) -> Col {
+    let h1 = ((id * 2654435761u64) % 1024u64).to_f64() / 1024.0
+    let h2 = ((id * 2246822519u64) % 1024u64).to_f64() / 1024.0
+    let h3 = ((id * 3266489917u64) % 1024u64).to_f64() / 1024.0
+    col(0.25 + 0.75 * h1, 0.25 + 0.75 * h2, 0.25 + 0.75 * h3)
+}
+
+pub fn cluster_gpu_geometry(mesh: ClusterMesh)
+    -> ClusterGpuGeometry {
+    let verts = std.bytes.Bytes.new()
+    let idx = std.bytes.Bytes.new()
+    let first = Vec.filled<u64>(mesh.clusters.len(), 0u64)
+    let count = Vec.filled<u64>(mesh.clusters.len(), 0u64)
+    let vert_id: u64 = 0
+    let tris: u64 = 0
+    for id in 0..mesh.clusters.len() {
+        let level = mesh.clusters[id].level
+        let base = mesh.level_pos_start[level]
+        let tri_count = mesh.clusters[id].indices.len() / 3u64
+        first[id] = vert_id
+        count[id] = tri_count * 3u64
+        let c = cluster_gpu_palette(id)
+        for t in 0..tri_count {
+            let ia = mesh.clusters[id].indices[t * 3u64]
+            let ib = mesh.clusters[id].indices[t * 3u64 + 1u64]
+            let ic = mesh.clusters[id].indices[t * 3u64 + 2u64]
+            let a = mesh.level_pos[base + ia]
+            let b = mesh.level_pos[base + ib]
+            let cc = mesh.level_pos[base + ic]
+            let n = vnorm(vcross(vsub(b, a), vsub(cc, a)))
+            for p in [a, b, cc] {
+                gpu_push_f32(mut verts, p.x)
+                gpu_push_f32(mut verts, p.y)
+                gpu_push_f32(mut verts, p.z)
+                gpu_push_f32(mut verts, n.x)
+                gpu_push_f32(mut verts, n.y)
+                gpu_push_f32(mut verts, n.z)
+                gpu_push_f32(mut verts, c.r)
+                gpu_push_f32(mut verts, c.g)
+                gpu_push_f32(mut verts, c.b)
+                idx.push_u32_le(vert_id.to_u32())
+                vert_id = vert_id + 1u64
+            }
+            tris = tris + 1u64
+        }
+    }
+    ClusterGpuGeometry {
+        vertices: std.bytes.Bytes.into_vec(move verts),
+        indices: std.bytes.Bytes.into_vec(move idx),
+        cluster_first: first,
+        cluster_count: count,
+        tris: tris,
+    }
+}
+
+// Work items for instances at CPU-picked levels. Returns
+// (work, level histogram).
+pub fn cluster_gpu_work(mesh: ClusterMesh,
+    geo: ClusterGpuGeometry, view: ClusterView,
+    offsets: Vec<V3>, scale: f64)
+    -> (Vec<ClusterGpuWork>, Vec<u64>) {
+    let work = Vec.new<ClusterGpuWork>()
+    let hist = Vec.filled<u64>(cluster_level_count(mesh), 0u64)
+    for i in 0..offsets.len() {
+        let level = cluster_pick_level(mesh, view, offsets[i],
+            scale)
+        hist[level] = hist[level] + 1u64
+        let start = mesh.level_cluster_start[level]
+        let n = mesh.level_cluster_count[level]
+        for k in 0..n {
+            let id = start + k
+            work.push(ClusterGpuWork {
+                center: mesh.clusters[id].center,
+                radius: mesh.clusters[id].radius,
+                cone_axis: mesh.clusters[id].cone_axis,
+                cone_cos: mesh.clusters[id].cone_cos,
+                offset: offsets[i],
+                scale: scale,
+                first_index: geo.cluster_first[id],
+                index_count: geo.cluster_count[id],
+                cluster_id: id,
+                level: level,
+                instance: i,
+            })
+        }
+    }
+    (work, hist)
+}
+
+// Every L0 cluster of every instance (the draw-all arm).
+pub fn cluster_gpu_work_all(mesh: ClusterMesh,
+    geo: ClusterGpuGeometry, offsets: Vec<V3>, scale: f64)
+    -> Vec<ClusterGpuWork> {
+    let work = Vec.new<ClusterGpuWork>()
+    let n = mesh.level_cluster_count[0u64]
+    for i in 0..offsets.len() {
+        for k in 0..n {
+            let id = mesh.level_cluster_start[0u64] + k
+            work.push(ClusterGpuWork {
+                center: mesh.clusters[id].center,
+                radius: mesh.clusters[id].radius,
+                cone_axis: mesh.clusters[id].cone_axis,
+                cone_cos: mesh.clusters[id].cone_cos,
+                offset: offsets[i],
+                scale: scale,
+                first_index: geo.cluster_first[id],
+                index_count: geo.cluster_count[id],
+                cluster_id: id,
+                level: 0u64,
+                instance: i,
+            })
+        }
+    }
+    work
+}
+
+pub fn cluster_gpu_work_bytes(work: Vec<ClusterGpuWork>)
+    -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(
+        work.len() * CLUSTER_GPU_WORK_SIZE)
+    for i in 0..work.len() {
+        let w = work[i]
+        gpu_push_f32(mut out, w.center.x)
+        gpu_push_f32(mut out, w.center.y)
+        gpu_push_f32(mut out, w.center.z)
+        gpu_push_f32(mut out, w.radius)
+        gpu_push_f32(mut out, w.cone_axis.x)
+        gpu_push_f32(mut out, w.cone_axis.y)
+        gpu_push_f32(mut out, w.cone_axis.z)
+        gpu_push_f32(mut out, w.cone_cos)
+        gpu_push_f32(mut out, w.offset.x)
+        gpu_push_f32(mut out, w.offset.y)
+        gpu_push_f32(mut out, w.offset.z)
+        gpu_push_f32(mut out, w.scale)
+        out.push_u32_le(w.first_index.to_u32())
+        out.push_u32_le(w.index_count.to_u32())
+        out.push_u32_le(w.cluster_id.to_u32())
+        out.push_u32_le(w.level.to_u32())
+        out.push_u32_le(w.instance.to_u32())
+        out.push_u32_le(0u32)
+        out.push_u32_le(0u32)
+        out.push_u32_le(0u32)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// Cull params uniform (256 B contract, WGSL mirror below):
+// view_proj mat4, eye+ focal, right+tan_h, up+tan_v,
+// fwd+near, misc (work_count, cone_cull, hiz_enable, bias),
+// screen (w, h, hiz_w, hiz_h), hiz (mips, far, 0, 0),
+// mip_offsets u32[9] padded to 12, pad to 256.
+pub fn cluster_gpu_params_bytes(view: ClusterView,
+    view_proj: Mat4, work_count: u64, hiz_enable: bool,
+    hiz_w: u64, hiz_h: u64, hiz_mips: u64,
+    mip_offsets: Vec<u64>, far: f64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(
+        CLUSTER_GPU_PARAMS_SIZE)
+    push_mat(mut out, view_proj)
+    gpu_push_f32(mut out, view.eye.x)
+    gpu_push_f32(mut out, view.eye.y)
+    gpu_push_f32(mut out, view.eye.z)
+    gpu_push_f32(mut out, view.focal)
+    gpu_push_f32(mut out, view.right.x)
+    gpu_push_f32(mut out, view.right.y)
+    gpu_push_f32(mut out, view.right.z)
+    gpu_push_f32(mut out, view.w * 0.5 / view.focal)
+    gpu_push_f32(mut out, view.up.x)
+    gpu_push_f32(mut out, view.up.y)
+    gpu_push_f32(mut out, view.up.z)
+    gpu_push_f32(mut out, view.h * 0.5 / view.focal)
+    gpu_push_f32(mut out, view.fwd.x)
+    gpu_push_f32(mut out, view.fwd.y)
+    gpu_push_f32(mut out, view.fwd.z)
+    gpu_push_f32(mut out, view.near)
+    out.push_u32_le(work_count.to_u32())
+    out.push_u32_le(if view.cone_cull { 1u32 } else { 0u32 })
+    out.push_u32_le(if hiz_enable { 1u32 } else { 0u32 })
+    gpu_push_f32(mut out, 0.0005)
+    gpu_push_f32(mut out, view.w)
+    gpu_push_f32(mut out, view.h)
+    out.push_u32_le(hiz_w.to_u32())
+    out.push_u32_le(hiz_h.to_u32())
+    out.push_u32_le(hiz_mips.to_u32())
+    gpu_push_f32(mut out, far)
+    out.push_u32_le(0u32)
+    out.push_u32_le(0u32)
+    for i in 0..12u64 {
+        let v = if i < mip_offsets.len() {
+            mip_offsets[i] } else { 0u64 }
+        out.push_u32_le(v.to_u32())
+    }
+    while out.len() < CLUSTER_GPU_PARAMS_SIZE {
+        out.push_byte(0u8)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// Hi-Z pyramid layout: base = quarter res, 2x2 max mips to
+// 1x1. Returns (total f32 count, mip offsets, mip count).
+pub fn cluster_gpu_hiz_layout(w: u64, h: u64)
+    -> (u64, Vec<u64>, u64) {
+    let mw = std.num.max(w / 4u64, 1u64)
+    let mh = std.num.max(h / 4u64, 1u64)
+    let offsets = Vec.new<u64>()
+    let total: u64 = 0
+    loop {
+        offsets.push(total)
+        total = total + mw * mh
+        if (mw == 1u64 && mh == 1u64)
+            || offsets.len() >= CLUSTER_GPU_HIZ_MAX_MIPS {
+            break
+        }
+        mw = std.num.max(mw / 2u64, 1u64)
+        mh = std.num.max(mh / 2u64, 1u64)
+    }
+    (total, offsets, offsets.len())
+}
+
+// CPU reference cull: same frustum+cone math as the compute
+// shader (and cluster_select). Returns kept work indices.
+// The cpu bench arm and the equivalence test use this.
+pub fn cluster_gpu_cpu_cull(work: Vec<ClusterGpuWork>,
+    view: ClusterView) -> Vec<u64> {
+    let kept = Vec.new<u64>()
+    let tan_h = view.w * 0.5 / view.focal
+    let tan_v = view.h * 0.5 / view.focal
+    let norm_h = (1.0 + tan_h * tan_h).sqrt()
+    let norm_v = (1.0 + tan_v * tan_v).sqrt()
+    for i in 0..work.len() {
+        let w = work[i]
+        let center = vadd(w.offset, vscale(w.center, w.scale))
+        let r = w.radius * w.scale
+        let rel = vsub(center, view.eye)
+        let cz = vdot(rel, view.fwd)
+        let cx = vdot(rel, view.right)
+        let cy = vdot(rel, view.up)
+        if cz < view.near - r
+            || cx + tan_h * cz < -r * norm_h
+            || -cx + tan_h * cz < -r * norm_h
+            || cy + tan_v * cz < -r * norm_v
+            || -cy + tan_v * cz < -r * norm_v {
+            continue
+        }
+        if view.cone_cull && w.cone_cos > -0.999 {
+            let to_eye = vsub(view.eye, center)
+            let dist = vlen(to_eye)
+            if dist > r && dist > 0.000001 {
+                let sin_cone = (1.0 - w.cone_cos * w.cone_cos)
+                    .sqrt()
+                let facing = vdot(w.cone_axis,
+                    vscale(to_eye, 1.0 / dist))
+                if facing < -sin_cone - w.cone_cos * r / dist {
+                    continue
+                }
+            }
+        }
+        kept.push(i)
+    }
+    kept
+}
+
+// CPU Hi-Z reference: max-downsample a depth buffer (row
+// major, 0..1, smaller = nearer) into the pyramid layout.
+// Occlusion rule mirrors the shader: nearest cluster depth
+// behind the rect's max occluder depth (+ bias) = occluded.
+pub fn cluster_gpu_hiz_build_cpu(depth: Vec<f64>, w: u64,
+    h: u64) -> (Vec<f64>, Vec<u64>, u64, u64) {
+    let bw = std.num.max(w / 4u64, 1u64)
+    let bh = std.num.max(h / 4u64, 1u64)
+    let (total, offsets, mips) = cluster_gpu_hiz_layout(w, h)
+    let pyr = Vec.filled<f64>(total, 1.0)
+    for y in 0..bh {
+        for x in 0..bw {
+            let m: f64 = 0.0
+            for dy in 0..4u64 {
+                for dx in 0..4u64 {
+                    let sx = std.num.min(x * 4u64 + dx, w - 1u64)
+                    let sy = std.num.min(y * 4u64 + dy, h - 1u64)
+                    let d = depth[sy * w + sx]
+                    if d > m { m = d }
+                }
+            }
+            pyr[y * bw + x] = m
+        }
+    }
+    let mw = bw
+    let mh = bh
+    for mip in 1..mips {
+        let pw = mw
+        let ph = mh
+        mw = std.num.max(mw / 2u64, 1u64)
+        mh = std.num.max(mh / 2u64, 1u64)
+        for y in 0..mh {
+            for x in 0..mw {
+                let m: f64 = 0.0
+                for dy in 0..2u64 {
+                    for dx in 0..2u64 {
+                        let sx = std.num.min(x * 2u64 + dx,
+                            pw - 1u64)
+                        let sy = std.num.min(y * 2u64 + dy,
+                            ph - 1u64)
+                        let d = pyr[offsets[mip - 1u64]
+                            + sy * pw + sx]
+                        if d > m { m = d }
+                    }
+                }
+                pyr[offsets[mip] + y * mw + x] = m
+            }
+        }
+    }
+    (pyr, offsets, bw, bh)
+}
+
+pub const CLUSTER_GPU_WGSL: str = "
+struct Params {
+    view_proj: mat4x4<f32>,
+    eye_focal: vec4<f32>,
+    right_tanh: vec4<f32>,
+    up_tanv: vec4<f32>,
+    fwd_near: vec4<f32>,
+    misc: vec4<u32>,
+    screen: vec4<f32>,
+    hiz: vec4<f32>,
+    mip_offsets: array<vec4<u32>, 3>,
+}
+struct Work {
+    center_radius: vec4<f32>,
+    cone: vec4<f32>,
+    offset_scale: vec4<f32>,
+    draw: vec4<u32>,
+    misc: vec4<u32>,
+}
+struct DrawArgs {
+    index_count: u32,
+    instance_count: u32,
+    first_index: u32,
+    base_vertex: i32,
+    first_instance: u32,
+}
+struct Counters {
+    visible: atomic<u32>,
+    culled_frustum: atomic<u32>,
+    culled_cone: atomic<u32>,
+    culled_hiz: atomic<u32>,
+    tris_visible: atomic<u32>,
+    pad0: u32,
+    pad1: u32,
+    pad2: u32,
+}
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read> work: array<Work>;
+@group(0) @binding(2) var<storage, read_write> args: array<DrawArgs>;
+@group(0) @binding(3) var<storage, read_write> counters: Counters;
+@group(0) @binding(4) var<storage, read_write> hiz: array<f32>;
+@group(0) @binding(5) var depth_tex: texture_depth_2d;
+
+fn mip_offset(mip: u32) -> u32 {
+    return params.mip_offsets[mip / 4u][mip % 4u];
+}
+
+fn hiz_occluded(center: vec3<f32>, radius: f32) -> bool {
+    let eye = params.eye_focal.xyz;
+    let fwd = params.fwd_near.xyz;
+    let rel = center - eye;
+    let cz = dot(rel, fwd);
+    if (cz <= radius + params.fwd_near.w) { return false; }
+    let clip = params.view_proj * vec4<f32>(center, 1.0);
+    if (clip.w <= 0.0) { return false; }
+    let ndc = clip.xy / clip.w;
+    if (abs(ndc.x) > 1.2 || abs(ndc.y) > 1.2) { return false; }
+    let focal = params.eye_focal.w;
+    let r_px = radius * focal / max(cz - radius, 0.01);
+    let cx_px = (ndc.x * 0.5 + 0.5) * params.screen.x;
+    let cy_px = (0.5 - ndc.y * 0.5) * params.screen.y;
+    // Mip whose texel (4 * 2^mip screen px) covers the rect.
+    var mip = 0u;
+    var texel = 4.0;
+    let mips = u32(params.hiz.x);
+    while (mip + 1u < mips && texel < r_px * 2.0) {
+        mip = mip + 1u;
+        texel = texel * 2.0;
+    }
+    let bw = max(u32(params.screen.z) >> mip, 1u);
+    let bh = max(u32(params.screen.w) >> mip, 1u);
+    let x0 = clamp(i32((cx_px - r_px) / texel), 0, i32(bw) - 1);
+    let x1 = clamp(i32((cx_px + r_px) / texel), 0, i32(bw) - 1);
+    let y0 = clamp(i32((cy_px - r_px) / texel), 0, i32(bh) - 1);
+    let y1 = clamp(i32((cy_px + r_px) / texel), 0, i32(bh) - 1);
+    let base = mip_offset(mip);
+    var occ = 0.0;
+    occ = max(occ, hiz[base + u32(y0) * bw + u32(x0)]);
+    occ = max(occ, hiz[base + u32(y0) * bw + u32(x1)]);
+    occ = max(occ, hiz[base + u32(y1) * bw + u32(x0)]);
+    occ = max(occ, hiz[base + u32(y1) * bw + u32(x1)]);
+    // Nearest point depth (standard 0..1, smaller = nearer).
+    let near_pt = center - fwd * radius;
+    let nclip = params.view_proj * vec4<f32>(near_pt, 1.0);
+    if (nclip.w <= 0.0) { return false; }
+    let nearest = nclip.z / nclip.w;
+    return nearest > occ + 0.0005;
+}
+
+@compute @workgroup_size(64)
+fn cs_cull(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = gid.x;
+    if (i >= params.misc.x) { return; }
+    let w = work[i];
+    let scale = w.offset_scale.w;
+    let center = w.offset_scale.xyz + w.center_radius.xyz * scale;
+    let r = w.center_radius.w * scale;
+    let eye = params.eye_focal.xyz;
+    let rel = center - eye;
+    let cz = dot(rel, params.fwd_near.xyz);
+    let cx = dot(rel, params.right_tanh.xyz);
+    let cy = dot(rel, params.up_tanv.xyz);
+    let tan_h = params.right_tanh.w;
+    let tan_v = params.up_tanv.w;
+    let norm_h = sqrt(1.0 + tan_h * tan_h);
+    let norm_v = sqrt(1.0 + tan_v * tan_v);
+    if (cz < params.fwd_near.w - r
+        || cx + tan_h * cz < -r * norm_h
+        || -cx + tan_h * cz < -r * norm_h
+        || cy + tan_v * cz < -r * norm_v
+        || -cy + tan_v * cz < -r * norm_v) {
+        atomicAdd(&counters.culled_frustum, 1u);
+        return;
+    }
+    if (params.misc.y != 0u && w.cone.w > -0.999) {
+        let to_eye = eye - center;
+        let dist = length(to_eye);
+        if (dist > r && dist > 0.000001) {
+            let sin_cone = sqrt(max(1.0 - w.cone.w * w.cone.w, 0.0));
+            let facing = dot(w.cone.xyz, to_eye / dist);
+            if (facing < -sin_cone - w.cone.w * r / dist) {
+                atomicAdd(&counters.culled_cone, 1u);
+                return;
+            }
+        }
+    }
+    if (params.misc.z != 0u && hiz_occluded(center, r)) {
+        atomicAdd(&counters.culled_hiz, 1u);
+        return;
+    }
+    let slot = atomicAdd(&counters.visible, 1u);
+    args[slot].index_count = w.draw.y;
+    args[slot].instance_count = 1u;
+    args[slot].first_index = w.draw.x;
+    args[slot].base_vertex = 0;
+    args[slot].first_instance = i;
+    atomicAdd(&counters.tris_visible, w.draw.y / 3u);
+}
+
+// Hi-Z build: dispatch per mip, params.misc.x = mip index
+// (reuses the params uniform with a patched misc.x; the CPU
+// rewrites the 4 bytes between dispatches via separate
+// submits in the bench, or bind-group dynamic offsets in
+// play integration later).
+@compute @workgroup_size(8, 8)
+fn cs_hiz(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let mip = params.misc.x;
+    let bw = max(u32(params.screen.z) >> mip, 1u);
+    let bh = max(u32(params.screen.w) >> mip, 1u);
+    if (gid.x >= bw || gid.y >= bh) { return; }
+    var m = 0.0;
+    if (mip == 0u) {
+        for (var dy = 0u; dy < 4u; dy = dy + 1u) {
+            for (var dx = 0u; dx < 4u; dx = dx + 1u) {
+                let sx = min(gid.x * 4u + dx, u32(params.screen.x) - 1u);
+                let sy = min(gid.y * 4u + dy, u32(params.screen.y) - 1u);
+                m = max(m, textureLoad(depth_tex,
+                    vec2<i32>(i32(sx), i32(sy)), 0));
+            }
+        }
+    } else {
+        let pw = max(u32(params.screen.z) >> (mip - 1u), 1u);
+        let ph = max(u32(params.screen.w) >> (mip - 1u), 1u);
+        let src = mip_offset(mip - 1u);
+        for (var dy = 0u; dy < 2u; dy = dy + 1u) {
+            for (var dx = 0u; dx < 2u; dx = dx + 1u) {
+                let sx = min(gid.x * 2u + dx, pw - 1u);
+                let sy = min(gid.y * 2u + dy, ph - 1u);
+                m = max(m, hiz[src + sy * pw + sx]);
+            }
+        }
+    }
+    hiz[mip_offset(mip) + gid.y * bw + gid.x] = m;
+}
+
+struct VsIn {
+    @location(0) pos: vec3<f32>,
+    @location(1) nrm: vec3<f32>,
+    @location(2) col: vec3<f32>,
+}
+struct VsOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) col: vec3<f32>,
+    @location(1) nrm: vec3<f32>,
+}
+@vertex
+fn vs_cluster(v: VsIn,
+    @builtin(instance_index) inst: u32) -> VsOut {
+    let w = work[inst];
+    let world = w.offset_scale.xyz + v.pos * w.offset_scale.w;
+    var out: VsOut;
+    out.clip = params.view_proj * vec4<f32>(world, 1.0);
+    out.col = v.col;
+    out.nrm = v.nrm;
+    return out;
+}
+@fragment
+fn fs_cluster(v: VsOut) -> @location(0) vec4<f32> {
+    let light = normalize(vec3<f32>(0.45, 0.75, 0.65));
+    let shade = 0.30 + 0.70 * clamp(dot(normalize(v.nrm), light),
+        0.0, 1.0);
+    return vec4<f32>(v.col * shade, 1.0);
+}
+"
+
+fn cluster_gpu_read_u32(raw: Vec<u8>, at: u64) -> u64 {
+    raw[at].to_u64()
+        | (raw[at + 1u64].to_u64() << 8u64)
+        | (raw[at + 2u64].to_u64() << 16u64)
+        | (raw[at + 3u64].to_u64() << 24u64)
+}
+
+pub struct ClusterGpuArm {
+    name: str
+    frame_ms: f64
+    encode_ms: f64
+    wait_ms: f64
+    work_items: u64
+    visible: u64
+    culled_frustum: u64
+    culled_cone: u64
+    culled_hiz: u64
+    tris_visible: u64
+    cpu_ms: f64
+}
+
+pub struct ClusterGpuBench {
+    adapter: str
+    indirect_count: bool
+    setup_ms: f64
+    arms: Vec<ClusterGpuArm>
+    png: Vec<u8>
+}
+
+// Bench: all/cpu/gpu arms, same scene. Camera static (Hi-Z
+// pyramid from previous frame is exact). Returns arms + last
+// gpu-arm frame PNG.
+pub fn cluster_gpu_bench(mesh: ClusterMesh, offsets: Vec<V3>,
+    cam: Camera, w: u64, h: u64, frames: u64, hiz_on: bool)
+    -> ClusterGpuBench
+    needs { bgpu.Gpu, std.Log, std.sys.Env }
+    fails { bgpu.Error } {
+    let t_setup = std.perf.now_ns()
+    let instance = bgpu.Instance.from_env()
+    defer instance.close()
+    let adapter = instance.request_adapter()?
+    defer adapter.close()
+    let label = adapter_label(adapter.get_info())
+    // Indirect-count is a wgpu feature, not core WebGPU:
+    // request it when the adapter offers it (RADV does);
+    // otherwise the gpu arm falls back to a counter readback
+    // + counted multi-draw, labelled in the bench output.
+    let indirect_count = adapter.features().contains(
+        bgpu_types.Features.MULTI_DRAW_INDIRECT_COUNT)
+    let device = adapter.request_device(
+        required_features: if indirect_count {
+            bgpu_types.Features.MULTI_DRAW_INDIRECT_COUNT
+        } else { bgpu_types.Features.empty() },
+        required_limits: bgpu_types.Limits.downlevel_defaults()
+            .using_resolution(adapter.limits()))?
+    defer device.close()
+    device.keep_errors()
+
+    let view = cluster_view(cam, w, h, 1.0, true)
+    let far = 2000.0
+    let view_proj = mat_mul(
+        mat_perspective(38.0, w.to_f64() / h.to_f64(), 0.1, far),
+        mat_look_at(cam.eye, vadd(cam.eye, cam.fwd),
+            v3(0.0, 1.0, 0.0)))
+    let geo = cluster_gpu_geometry(mesh)
+    let (work, _hist) = cluster_gpu_work(mesh, geo, view,
+        offsets, 1.0)
+    let work_all = cluster_gpu_work_all(mesh, geo, offsets, 1.0)
+    let max_work = std.num.max(work.len(), work_all.len())
+    let (hiz_total, mip_offsets, hiz_mips)
+        = cluster_gpu_hiz_layout(w, h)
+    let hiz_w = std.num.max(w / 4u64, 1u64)
+    let hiz_h = std.num.max(h / 4u64, 1u64)
+
+    let vertex_buffer = device.create_buffer_init(
+        label: "cluster vertices", contents: geo.vertices,
+        usage: bgpu_types.BufferUsages.VERTEX)
+    let index_buffer = device.create_buffer_init(
+        label: "cluster indices", contents: geo.indices,
+        usage: bgpu_types.BufferUsages.INDEX)
+    // Work buffer holds the larger arm; rewritten per arm.
+    let work_buffer = device.create_buffer(
+        size: max_work * CLUSTER_GPU_WORK_SIZE,
+        usage: bgpu_types.BufferUsages.STORAGE
+            | bgpu_types.BufferUsages.COPY_DST)
+    let args_buffer = device.create_buffer(
+        size: max_work * CLUSTER_GPU_ARGS_SIZE,
+        usage: bgpu_types.BufferUsages.STORAGE
+            | bgpu_types.BufferUsages.INDIRECT
+            | bgpu_types.BufferUsages.COPY_DST
+            | bgpu_types.BufferUsages.COPY_SRC)
+    let counters_buffer = device.create_buffer(
+        size: 32u64,
+        usage: bgpu_types.BufferUsages.STORAGE
+            | bgpu_types.BufferUsages.INDIRECT
+            | bgpu_types.BufferUsages.COPY_DST
+            | bgpu_types.BufferUsages.COPY_SRC)
+    let hiz_buffer = device.create_buffer(
+        size: hiz_total * 4u64,
+        usage: bgpu_types.BufferUsages.STORAGE
+            | bgpu_types.BufferUsages.COPY_DST)
+    let params_buffer = device.create_buffer(
+        size: CLUSTER_GPU_PARAMS_SIZE,
+        usage: bgpu_types.BufferUsages.UNIFORM
+            | bgpu_types.BufferUsages.COPY_DST)
+
+    let size = bgpu_types.Extent3d { width: w.to_u32(),
+        height: h.to_u32(), depth_or_array_layers: 1 }
+    let target = device.create_texture(label: "cluster target",
+        size: size, format: bgpu_types.TextureFormat.Rgba8Unorm,
+        usage: bgpu_types.TextureUsages.RENDER_ATTACHMENT
+            | bgpu_types.TextureUsages.COPY_SRC)
+    let target_view = device.create_view(target)
+    let depth_tex = device.create_texture(label: "cluster depth",
+        size: size, format: bgpu_types.TextureFormat.Depth32Float,
+        usage: bgpu_types.TextureUsages.RENDER_ATTACHMENT
+            | bgpu_types.TextureUsages.TEXTURE_BINDING)
+    let depth_view = device.create_view(depth_tex)
+
+    let compute_stage = bgpu_types.ShaderStages.COMPUTE
+    let vertex_stage = bgpu_types.ShaderStages.VERTEX
+    let cull_layout = device.create_bind_group_layout(entries: [
+        bgpu_types.BindGroupLayoutEntry { binding: 0u32,
+            visibility: compute_stage | vertex_stage,
+            ty: .Buffer { ty: .Uniform,
+                has_dynamic_offset: false,
+                min_binding_size:
+                    .Some(CLUSTER_GPU_PARAMS_SIZE) } },
+        bgpu_types.BindGroupLayoutEntry { binding: 1u32,
+            visibility: compute_stage | vertex_stage,
+            ty: .Buffer { ty: .Storage { read_only: true },
+                has_dynamic_offset: false,
+                min_binding_size:
+                    .Some(CLUSTER_GPU_WORK_SIZE) } },
+        bgpu_types.BindGroupLayoutEntry { binding: 2u32,
+            visibility: compute_stage,
+            ty: .Buffer { ty: .Storage { read_only: false },
+                has_dynamic_offset: false,
+                min_binding_size:
+                    .Some(CLUSTER_GPU_ARGS_SIZE) } },
+        bgpu_types.BindGroupLayoutEntry { binding: 3u32,
+            visibility: compute_stage,
+            ty: .Buffer { ty: .Storage { read_only: false },
+                has_dynamic_offset: false,
+                min_binding_size: .Some(32u64) } },
+        bgpu_types.BindGroupLayoutEntry { binding: 4u32,
+            visibility: compute_stage,
+            ty: .Buffer { ty: .Storage { read_only: false },
+                has_dynamic_offset: false,
+                min_binding_size: .Some(4u64) } },
+        bgpu_types.BindGroupLayoutEntry { binding: 5u32,
+            visibility: compute_stage,
+            ty: .Texture { multisampled: false,
+                sample_type: .Depth, view_dimension: .D2 } },
+    ])
+    let cull_group = device.create_bind_group(
+        layout: cull_layout, entries: [
+        bgpu.BindGroupEntry { binding: 0u32,
+            resource: .Buffer(bgpu.BufferBinding {
+                buffer: params_buffer,
+                size: .Some(CLUSTER_GPU_PARAMS_SIZE) }) },
+        bgpu.BindGroupEntry { binding: 1u32,
+            resource: .Buffer(bgpu.BufferBinding {
+                buffer: work_buffer, size: .None }) },
+        bgpu.BindGroupEntry { binding: 2u32,
+            resource: .Buffer(bgpu.BufferBinding {
+                buffer: args_buffer, size: .None }) },
+        bgpu.BindGroupEntry { binding: 3u32,
+            resource: .Buffer(bgpu.BufferBinding {
+                buffer: counters_buffer,
+                size: .Some(32u64) }) },
+        bgpu.BindGroupEntry { binding: 4u32,
+            resource: .Buffer(bgpu.BufferBinding {
+                buffer: hiz_buffer, size: .None }) },
+        bgpu.BindGroupEntry { binding: 5u32,
+            resource: .TextureView(depth_view) },
+    ])
+    // Render layout carries only params+work: binding the
+    // depth texture (cull group binding 5) in the render pass
+    // while it is the depth attachment is a usage conflict.
+    let render_layout_entries = [
+        bgpu_types.BindGroupLayoutEntry { binding: 0u32,
+            visibility: vertex_stage,
+            ty: .Buffer { ty: .Uniform,
+                has_dynamic_offset: false,
+                min_binding_size:
+                    .Some(CLUSTER_GPU_PARAMS_SIZE) } },
+        bgpu_types.BindGroupLayoutEntry { binding: 1u32,
+            visibility: vertex_stage,
+            ty: .Buffer { ty: .Storage { read_only: true },
+                has_dynamic_offset: false,
+                min_binding_size:
+                    .Some(CLUSTER_GPU_WORK_SIZE) } },
+    ]
+    let render_group_layout = device.create_bind_group_layout(
+        entries: render_layout_entries)
+    let render_group = device.create_bind_group(
+        layout: render_group_layout, entries: [
+        bgpu.BindGroupEntry { binding: 0u32,
+            resource: .Buffer(bgpu.BufferBinding {
+                buffer: params_buffer,
+                size: .Some(CLUSTER_GPU_PARAMS_SIZE) }) },
+        bgpu.BindGroupEntry { binding: 1u32,
+            resource: .Buffer(bgpu.BufferBinding {
+                buffer: work_buffer, size: .None }) },
+    ])
+    let layout = device.create_pipeline_layout(
+        bind_group_layouts: [.Some(cull_layout)])
+    let render_layout = device.create_pipeline_layout(
+        bind_group_layouts: [.Some(render_group_layout)])
+    let module = device.create_shader_module(
+        source: .Wgsl(CLUSTER_GPU_WGSL))
+    let compilation = device.get_compilation_info(module)
+    for message in compilation.messages {
+        if message.message_type is .Error {
+            fail bgpu.Error { kind: .Validation,
+                message: "cluster shader: ${message.message}" }
+        }
+    }
+    let cull_pipeline = device.create_compute_pipeline(
+        label: "cluster cull", layout: .Some(layout),
+        module: module, entry_point: "cs_cull")
+    let hiz_pipeline = device.create_compute_pipeline(
+        label: "cluster hiz", layout: .Some(layout),
+        module: module, entry_point: "cs_hiz")
+    let attributes = bgpu.vertex_attributes([
+        (0, .Float32x3), (1, .Float32x3), (2, .Float32x3)])
+    let render_pipeline = device.create_render_pipeline(
+        label: "cluster main", layout: .Some(render_layout),
+        vertex: bgpu.VertexState { module: module,
+            entry_point: "vs_cluster",
+            buffers: [.Some(.{
+                array_stride: CLUSTER_GPU_VERTEX_SIZE,
+                attributes: attributes })] },
+        fragment: .Some(bgpu.FragmentState { module: module,
+            entry_point: "fs_cluster",
+            targets: [.Some(bgpu_types.ColorTargetState {
+                format: bgpu_types.TextureFormat.Rgba8Unorm })] }),
+        primitive: bgpu_types.PrimitiveState {
+            cull_mode: .None },
+        depth_stencil: .Some(bgpu_types.DepthStencilState {
+            format: bgpu_types.TextureFormat.Depth32Float,
+            depth_write_enabled: .Some(true),
+            depth_compare: .Some(.Less) }))
+    let setup_ms = (std.perf.now_ns() - t_setup).to_f64()
+        / 1000000.0
+
+    let arms = Vec.new<ClusterGpuArm>()
+    let arm_names = ["all", "cpu", "gpu"]
+    for arm_i in 0..3u64 {
+        let name = arm_names[arm_i]
+        let arm_work = if arm_i == 0u64 { work_all } else { work }
+        device.write_buffer(work_buffer, 0u64,
+            cluster_gpu_work_bytes(arm_work))
+        // CPU arm: select once (static camera), upload args;
+        // cpu_ms is the per-frame select cost it replaces.
+        let cpu_ms: f64 = 0.0
+        let cpu_kept: u64 = 0
+        if arm_i == 1u64 {
+            let reps: u64 = 50
+            let t0 = std.perf.now_ns()
+            let kept = Vec.new<u64>()
+            for _r in 0..reps {
+                kept = cluster_gpu_cpu_cull(arm_work, view)
+            }
+            cpu_ms = (std.perf.now_ns() - t0).to_f64()
+                / reps.to_f64() / 1000000.0
+            let args = std.bytes.Bytes.new()
+            let tris: u64 = 0
+            for k in 0..kept.len() {
+                let wi = arm_work[kept[k]]
+                args.push_u32_le(wi.index_count.to_u32())
+                args.push_u32_le(1u32)
+                args.push_u32_le(wi.first_index.to_u32())
+                args.push_u32_le(0u32)
+                args.push_u32_le(kept[k].to_u32())
+                tris = tris + wi.index_count / 3u64
+            }
+            cpu_kept = kept.len()
+            device.write_buffer(args_buffer, 0u64,
+                std.bytes.Bytes.into_vec(move args))
+            let counters = std.bytes.Bytes.new()
+            counters.push_u32_le(kept.len().to_u32())
+            counters.push_u32_le(0u32)
+            counters.push_u32_le(0u32)
+            counters.push_u32_le(0u32)
+            counters.push_u32_le(tris.to_u32())
+            counters.push_u32_le(0u32)
+            counters.push_u32_le(0u32)
+            counters.push_u32_le(0u32)
+            device.write_buffer(counters_buffer, 0u64,
+                std.bytes.Bytes.into_vec(move counters))
+        }
+        if arm_i == 0u64 {
+            let args = std.bytes.Bytes.new()
+            let tris: u64 = 0
+            for k in 0..arm_work.len() {
+                let wi = arm_work[k]
+                args.push_u32_le(wi.index_count.to_u32())
+                args.push_u32_le(1u32)
+                args.push_u32_le(wi.first_index.to_u32())
+                args.push_u32_le(0u32)
+                args.push_u32_le(k.to_u32())
+                tris = tris + wi.index_count / 3u64
+            }
+            device.write_buffer(args_buffer, 0u64,
+                std.bytes.Bytes.into_vec(move args))
+            let counters = std.bytes.Bytes.new()
+            counters.push_u32_le(arm_work.len().to_u32())
+            counters.push_u32_le(0u32)
+            counters.push_u32_le(0u32)
+            counters.push_u32_le(0u32)
+            counters.push_u32_le(tris.to_u32())
+            counters.push_u32_le(0u32)
+            counters.push_u32_le(0u32)
+            counters.push_u32_le(0u32)
+            device.write_buffer(counters_buffer, 0u64,
+                std.bytes.Bytes.into_vec(move counters))
+        }
+        let timed = std.num.max(frames, 1u64)
+        let frame_total: f64 = 0.0
+        let encode_total: f64 = 0.0
+        let wait_total: f64 = 0.0
+        for frame_i in 0..(timed + 1u64) {
+            let t_frame = std.perf.now_ns()
+            if arm_i == 2u64 {
+                // Params per frame: Hi-Z on from frame 1
+                // (pyramid built at end of frame 0).
+                device.write_buffer(params_buffer, 0u64,
+                    cluster_gpu_params_bytes(view, view_proj,
+                        arm_work.len(),
+                        hiz_on && frame_i > 0u64,
+                        hiz_w, hiz_h, hiz_mips, mip_offsets,
+                        far))
+            } else {
+                device.write_buffer(params_buffer, 0u64,
+                    cluster_gpu_params_bytes(view, view_proj,
+                        arm_work.len(), false,
+                        hiz_w, hiz_h, hiz_mips, mip_offsets,
+                        far))
+            }
+            let draw_count = if arm_i == 0u64 { arm_work.len() } else if arm_i == 1u64 { cpu_kept } else { arm_work.len() }
+            if arm_i == 2u64 && !indirect_count {
+                // Fallback: cull submit, counter readback,
+                // counted multi-draw. Correct, slower; the
+                // bench line labels indirect_count=false.
+                let enc0 = device.create_command_encoder()
+                enc0.clear_buffer(counters_buffer)
+                let pass0 = enc0.begin_compute_pass()
+                pass0.set_pipeline(cull_pipeline)
+                pass0.set_bind_group(0u32, cull_group)
+                pass0.dispatch_workgroups(
+                    ((arm_work.len() + 63u64) / 64u64).to_u32())
+                pass0.end(mut enc0)
+                let _s0 = device.submit([enc0.finish()])
+                let raw0 = device.download_buffer(
+                    counters_buffer, 0u64, .Some(4u64))?
+                draw_count = cluster_gpu_read_u32(raw0, 0u64)
+            }
+            let encoder = device.create_command_encoder()
+            if arm_i == 2u64 && indirect_count {
+                encoder.clear_buffer(counters_buffer)
+                let pass = encoder.begin_compute_pass()
+                pass.set_pipeline(cull_pipeline)
+                pass.set_bind_group(0u32, cull_group)
+                pass.dispatch_workgroups(
+                    ((arm_work.len() + 63u64) / 64u64).to_u32())
+                pass.end(mut encoder)
+            }
+            let colour = bgpu.RenderPassColorAttachment {
+                view: target_view,
+                ops: bgpu_types.Operations {
+                    load: .Clear(bgpu_types.Color {
+                        r: 0.10, g: 0.12, b: 0.16, a: 1.0 }) } }
+            let pass = encoder.begin_render_pass(
+                color_attachments: [.Some(colour)],
+                depth_stencil_attachment: .Some(
+                    bgpu.RenderPassDepthStencilAttachment {
+                        view: depth_view,
+                        depth_ops: .Some(
+                            bgpu_types.Operations {
+                                load: .Clear(1.0) }) }))
+            pass.set_pipeline(render_pipeline)
+            pass.set_bind_group(0u32, render_group)
+            pass.set_vertex_buffer(0u32, vertex_buffer)
+            pass.set_index_buffer(index_buffer, .Uint32)
+            if indirect_count {
+                pass.multi_draw_indexed_indirect_count(
+                    args_buffer, 0u64, counters_buffer, 0u64,
+                    arm_work.len().to_u32())
+            } else if draw_count > 0u64 {
+                pass.multi_draw_indexed_indirect(
+                    args_buffer, 0u64, draw_count.to_u32())
+            }
+            pass.end(mut encoder)
+            let _submitted = device.submit([encoder.finish()])
+            let t_wait = std.perf.now_ns()
+            try { let _status = device.poll()? }
+                catch { _e => () }
+            if frame_i > 0u64 {
+                encode_total = encode_total
+                    + (t_wait - t_frame).to_f64() / 1000000.0
+                wait_total = wait_total
+                    + (std.perf.now_ns() - t_wait).to_f64()
+                    / 1000000.0
+                frame_total = frame_total
+                    + (std.perf.now_ns() - t_frame).to_f64()
+                    / 1000000.0
+            }
+            // Build Hi-Z from this frame's depth for the next
+            // (gpu arm only). One submit per mip: params
+            // misc.x carries the mip index, patched between
+            // submits so storage hazards are submit-ordered.
+            if arm_i == 2u64 && hiz_on {
+                for mip in 0..hiz_mips {
+                    let patched = cluster_gpu_params_bytes(
+                        view, view_proj, mip, false,
+                        hiz_w, hiz_h, hiz_mips, mip_offsets,
+                        far)
+                    device.write_buffer(params_buffer, 0u64,
+                        patched)
+                    let enc2 = device.create_command_encoder()
+                    let pass2 = enc2.begin_compute_pass()
+                    pass2.set_pipeline(hiz_pipeline)
+                    pass2.set_bind_group(0u32, cull_group)
+                    let mw = std.num.max(hiz_w >> mip, 1u64)
+                    let mh = std.num.max(hiz_h >> mip, 1u64)
+                    pass2.dispatch_workgroups(
+                        ((mw + 7u64) / 8u64).to_u32(),
+                        ((mh + 7u64) / 8u64).to_u32())
+                    pass2.end(mut enc2)
+                    let _s2 = device.submit([enc2.finish()])
+                    try { let _st = device.poll()? }
+                        catch { _e => () }
+                }
+            }
+        }
+        // Read counters back (last frame, gpu arm; cpu/all
+        // arms report their uploaded counts).
+        let raw = device.download_buffer(counters_buffer,
+            0u64, .Some(32u64))?
+        arms.push(ClusterGpuArm {
+            name: name.clone(),
+            frame_ms: frame_total / timed.to_f64(),
+            encode_ms: encode_total / timed.to_f64(),
+            wait_ms: wait_total / timed.to_f64(),
+            work_items: arm_work.len(),
+            visible: cluster_gpu_read_u32(raw, 0u64),
+            culled_frustum: cluster_gpu_read_u32(raw, 4u64),
+            culled_cone: cluster_gpu_read_u32(raw, 8u64),
+            culled_hiz: cluster_gpu_read_u32(raw, 12u64),
+            tris_visible: cluster_gpu_read_u32(raw, 16u64),
+            cpu_ms: cpu_ms,
+        })
+    }
+    // Last frame (gpu arm) to PNG.
+    let row = (w * 4u64 + 255u64) / 256u64 * 256u64
+    let readback = device.create_buffer(size: row * h,
+        usage: bgpu_types.BufferUsages.COPY_DST
+            | bgpu_types.BufferUsages.MAP_READ)
+    let encoder = device.create_command_encoder()
+    encoder.copy_texture_to_buffer(
+        bgpu_types.TexelCopyTextureInfo { texture: target },
+        bgpu_types.TexelCopyBufferInfo { buffer: readback,
+            layout: bgpu_types.TexelCopyBufferLayout {
+                bytes_per_row: .Some(row.to_u32()) } },
+        size)
+    let _submitted = device.submit([encoder.finish()])
+    let padded = device.read_buffer(readback)?
+    let pixels = Vec.with_capacity<u8>(w * h * 4u64)
+    for y in 0..h {
+        for x in 0..(w * 4u64) {
+            pixels.push(padded[y * row + x])
+        }
+    }
+    let errors = device.take_errors()
+    if errors.len() > 0u64 {
+        fail errors[0u64].clone()
+    }
+    ClusterGpuBench {
+        adapter: label,
+        indirect_count: indirect_count,
+        setup_ms: setup_ms,
+        arms: arms,
+        png: png_rgba(w, h, pixels),
+    }
+}
+
+// ---- tests ------------------------------------------------------
+
+fn cluster_gpu_audit(src: str,
+    entries: Vec<(bnaga.ShaderStage, str)>) -> str {
+    let m = try { bnaga.lower(bnaga.wgsl.parse(src,
+        bnaga.wgsl.Options { capabilities: 0 })?)? }
+        catch { e => return "parse/lower: ${e.render(src, "cluster")}" }
+    let info = try { bnaga.validate(m,
+        bnaga.ValidationOptions { capabilities: 0 })? }
+        catch { e => return "validate: ${e.report().render(src, "cluster")}" }
+    for (stage, name) in entries {
+        let o = bnaga.spv.Options { minor: 0,
+            flags: bnaga.spv.FORCE_POINT_SIZE
+                | bnaga.spv.LABEL_VARYINGS,
+            capabilities: .Some([
+                bnaga.spv.CAP_SHADER, 0u32,
+                bnaga.spv.CAP_SAMPLED_1D, bnaga.spv.CAP_IMAGE_1D,
+                bnaga.spv.CAP_IMAGE_QUERY,
+                bnaga.spv.CAP_DERIVATIVE_CONTROL,
+                bnaga.spv.CAP_STORAGE_IMAGE_EXTENDED_FORMATS]),
+            bounds: bnaga.back.BoundsChecks {
+                index: .Restrict, buffer: .Restrict,
+                image_load: .Restrict,
+                binding_array: .Unchecked } }
+        let entry = bnaga.EntryPointName {
+            stage, name: name.clone() }
+        let words = try { bnaga.spv.write(m, info, o,
+            .Some(entry))? }
+            catch { e => return "spv $name: ${e.text()}" }
+        if words.len() < 6u64 { return "spv $name: empty" }
+    }
+    "ok"
+}
+
+test "cluster gpu shader validates and writes spirv 1.0" {
+    let r = cluster_gpu_audit(CLUSTER_GPU_WGSL, [
+        (.Compute, "cs_cull"), (.Compute, "cs_hiz"),
+        (.Vertex, "vs_cluster"), (.Fragment, "fs_cluster")])
+    if r != "ok" { assert r == "ok" }
+    // Layout contracts mirror the WGSL structs.
+    assert CLUSTER_GPU_WORK_SIZE == 5u64 * 16u64
+    assert CLUSTER_GPU_ARGS_SIZE == 5u64 * 4u64
+    assert CLUSTER_GPU_PARAMS_SIZE % 256u64 == 0u64
+    assert CLUSTER_GPU_VERTEX_SIZE == 9u64 * 4u64
+}
+
+test "cluster gpu packing sizes and index ranges" {
+    let (positions, indices) = cluster_grid_fixture(16u64, 16.0)
+    let mesh = cluster_build(positions, indices)
+    let geo = cluster_gpu_geometry(mesh)
+    assert geo.tris > mesh.source_tris
+    assert geo.vertices.len()
+        == geo.tris * 3u64 * CLUSTER_GPU_VERTEX_SIZE
+    assert geo.indices.len() == geo.tris * 3u64 * 4u64
+    // Cluster index ranges tile the pool exactly.
+    let covered: u64 = 0
+    for id in 0..mesh.clusters.len() {
+        assert geo.cluster_first[id] == covered
+        assert geo.cluster_count[id]
+            == mesh.clusters[id].src_tris.len() * 3u64
+        covered = covered + geo.cluster_count[id]
+    }
+    assert covered == geo.tris * 3u64
+    let offsets = Vec.new<V3>()
+    offsets.push(v3(0.0, 0.0, 0.0))
+    offsets.push(v3(30.0, 0.0, 0.0))
+    let cam = camera_look(v3(0.0, 14.0, 14.0),
+        v3(0.0, 0.0, 0.0), 38.0, 1080u64)
+    let view = cluster_view(cam, 1920u64, 1080u64, 1.0, true)
+    let (work, hist) = cluster_gpu_work(mesh, geo, view,
+        offsets, 1.0)
+    let hist_total: u64 = 0
+    for i in 0..hist.len() { hist_total = hist_total + hist[i] }
+    assert hist_total == 2u64
+    assert cluster_gpu_work_bytes(work).len()
+        == work.len() * CLUSTER_GPU_WORK_SIZE
+    let (total, mip_offsets, mips)
+        = cluster_gpu_hiz_layout(1920u64, 1080u64)
+    assert mips >= 8u64
+    assert mip_offsets[0u64] == 0u64
+    assert total > 480u64 * 270u64
+    let params = cluster_gpu_params_bytes(view,
+        mat_identity(), work.len(), true, 480u64, 270u64,
+        mips, mip_offsets, 2000.0)
+    assert params.len() == CLUSTER_GPU_PARAMS_SIZE
+}
+
+test "cluster gpu cpu cull matches cluster_select" {
+    let (positions, indices) = cluster_grid_fixture(32u64, 16.0)
+    let mesh = cluster_build(positions, indices)
+    let geo = cluster_gpu_geometry(mesh)
+    let offsets = Vec.new<V3>()
+    for i in 0..9u64 {
+        offsets.push(v3((i % 3u64).to_f64() * 20.0 - 20.0, 0.0,
+            (i / 3u64).to_f64() * 20.0 - 20.0))
+    }
+    let cam = camera_look(v3(0.0, 18.0, 26.0),
+        v3(0.0, 0.0, 0.0), 38.0, 1080u64)
+    let view = cluster_view(cam, 1920u64, 1080u64, 1.0, true)
+    let (work, _hist) = cluster_gpu_work(mesh, geo, view,
+        offsets, 1.0)
+    let kept = cluster_gpu_cpu_cull(work, view)
+    let kept_tris: u64 = 0
+    for k in 0..kept.len() {
+        kept_tris = kept_tris + work[kept[k]].index_count / 3u64
+    }
+    // Reference: per-instance cluster_select sums.
+    let ref_clusters: u64 = 0
+    let ref_tris: u64 = 0
+    let buf = Vec.new<u64>()
+    for i in 0..offsets.len() {
+        let pick = cluster_select(mesh, view, offsets[i], 1.0,
+            mut buf)
+        ref_clusters = ref_clusters + pick.clusters_kept
+        ref_tris = ref_tris + pick.tris_kept
+    }
+    assert kept.len() == ref_clusters
+    assert kept_tris == ref_tris
+    assert kept.len() < work.len()
+}
+
+test "cluster gpu hiz cpu pyramid max and occlusion rule" {
+    // 8x8 depth: near wall (0.2) left half, far (0.9) right.
+    let depth = Vec.new<f64>()
+    for _y in 0..8u64 {
+        for x in 0..8u64 {
+            depth.push(if x < 4u64 { 0.2 } else { 0.9 })
+        }
+    }
+    let (pyr, offsets, bw, bh)
+        = cluster_gpu_hiz_build_cpu(depth, 8u64, 8u64)
+    assert bw == 2u64 && bh == 2u64
+    // Base texels: left column max of wall block, right far.
+    assert pyr[0u64] == 0.2
+    assert pyr[1u64] == 0.9
+    // Coarsest mip is the global max.
+    assert pyr[pyr.len() - 1u64] == 0.9
+    assert offsets[0u64] == 0u64
+    // Occlusion rule: nearest 0.5 behind wall texel max 0.2
+    // is occluded; nearest 0.1 in front is not; behind the
+    // far texel (0.9) at 0.95 is occluded, at 0.5 is not.
+    assert 0.5 > pyr[0u64] + 0.0005
+    assert !(0.1 > pyr[0u64] + 0.0005)
+    assert 0.95 > pyr[1u64] + 0.0005
+    assert !(0.5 > pyr[1u64] + 0.0005)
+}

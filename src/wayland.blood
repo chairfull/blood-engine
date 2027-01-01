@@ -1,0 +1,1072 @@
+// Native Wayland window + input: libwayland-client via dlopen,
+// same WinInput shape as the X11 path (src/window.blood owns
+// dispatch + fallback). No link-time dependency; headless verbs
+// never load it.
+//
+// Protocol surface: wl_compositor + xdg-shell (xdg_wm_base /
+// xdg_surface / xdg_toplevel) + wl_seat pointer/keyboard +
+// zwp_relative_pointer_v1 + zwp_pointer_constraints_v1 (locked
+// pointer = mouse lock). Core interfaces come from
+// libwayland-client symbols; xdg/zwp interfaces are not in
+// libwayland, so their wl_interface/wl_message tables are built
+// in malloc'd memory exactly as wayland-scanner emits them
+// (leaked for process life: interfaces must outlive proxies).
+// Requests go through wl_proxy_marshal_array (no varargs).
+// Events land in @c_fn listeners writing a std.hot-boxed
+// WlShared; anything needing a request back (ack_configure,
+// pong, seat binds, keymap fd close) is deferred to
+// wayland_poll, so callbacks never call libwayland re-entrantly.
+//
+// Opt-in until the GPU seam takes a backend parameter:
+// window_open tries Wayland when CANNIBAL_WAYLAND=1 or the
+// session is Wayland-only (WAYLAND_DISPLAY set, DISPLAY unset),
+// and falls back to X11 on any failure. CANNIBAL_X11=1 forces
+// X11. Surface handles for bgpu: win.dpy = wl_display*,
+// win.win = wl_surface* (RawWindowHandle.Wayland).
+namespace atrium
+
+pub extern service WlLib {
+    fn dlopen(@ptr name: [u8], flags: i32) -> u64 = "dlopen"
+    fn dlsym(lib: u64, name: std.ffi.CStr) -> u64 = "dlsym"
+    @indirect fn display_connect(fp: u64, name: u64) -> u64
+    @indirect fn display_disconnect(fp: u64, dpy: u64)
+    @indirect fn display_get_registry(fp: u64, dpy: u64) -> u64
+    @indirect fn display_roundtrip(fp: u64, dpy: u64) -> i32
+    @indirect fn display_dispatch_pending(fp: u64, dpy: u64) -> i32
+    @indirect fn display_flush(fp: u64, dpy: u64) -> i32
+    @indirect fn proxy_add_listener(fp: u64, proxy: u64,
+        listener: u64, data: u64) -> i32
+    @indirect fn proxy_marshal_array(fp: u64, proxy: u64,
+        opcode: u32, iface: u64, version: u32, flags: u32,
+        @ptr args: [u64]) -> u64
+    @indirect fn proxy_destroy(fp: u64, proxy: u64)
+    @indirect fn malloc(fp: u64, size: u64) -> u64
+    @indirect fn close_fd(fp: u64, fd: i32) -> i32
+    // Listener callback addresses (our own @c_fn thunks below).
+    @c_symbol("cannibal_wl_registry_global")
+    priv fn cb_registry_global()
+        -> std.ffi.CFn<fn(u64, u64, u32, u64, u32)>
+    @c_symbol("cannibal_wl_noop")
+    priv fn cb_noop() -> std.ffi.CFn<fn(u64, u64)>
+    @c_symbol("cannibal_wl_ping")
+    priv fn cb_ping() -> std.ffi.CFn<fn(u64, u64, u32)>
+    @c_symbol("cannibal_wl_xdg_configure")
+    priv fn cb_xdg_configure() -> std.ffi.CFn<fn(u64, u64, u32)>
+    @c_symbol("cannibal_wl_toplevel_configure")
+    priv fn cb_toplevel_configure()
+        -> std.ffi.CFn<fn(u64, u64, i32, i32, u64)>
+    @c_symbol("cannibal_wl_toplevel_close")
+    priv fn cb_toplevel_close() -> std.ffi.CFn<fn(u64, u64)>
+    @c_symbol("cannibal_wl_seat_caps")
+    priv fn cb_seat_caps() -> std.ffi.CFn<fn(u64, u64, u32)>
+    @c_symbol("cannibal_wl_pointer_enter")
+    priv fn cb_pointer_enter()
+        -> std.ffi.CFn<fn(u64, u64, u32, u64, i32, i32)>
+    @c_symbol("cannibal_wl_pointer_motion")
+    priv fn cb_pointer_motion()
+        -> std.ffi.CFn<fn(u64, u64, u32, i32, i32)>
+    @c_symbol("cannibal_wl_pointer_button")
+    priv fn cb_pointer_button()
+        -> std.ffi.CFn<fn(u64, u64, u32, u32, u32, u32)>
+    @c_symbol("cannibal_wl_keyboard_keymap")
+    priv fn cb_keyboard_keymap()
+        -> std.ffi.CFn<fn(u64, u64, u32, i32, u32)>
+    @c_symbol("cannibal_wl_keyboard_key")
+    priv fn cb_keyboard_key()
+        -> std.ffi.CFn<fn(u64, u64, u32, u32, u32, u32)>
+    @c_symbol("cannibal_wl_relative_motion")
+    priv fn cb_relative_motion()
+        -> std.ffi.CFn<fn(u64, u64, u32, u32, i32, i32, i32, i32)>
+}
+
+// fp table indices.
+const WL_CONNECT: u64 = 0
+const WL_DISCONNECT: u64 = 1
+const WL_GET_REGISTRY: u64 = 2
+const WL_ROUNDTRIP: u64 = 3
+const WL_DISPATCH: u64 = 4
+const WL_FLUSH: u64 = 5
+const WL_ADD_LISTENER: u64 = 6
+const WL_MARSHAL: u64 = 7
+const WL_PROXY_DESTROY: u64 = 8
+const WL_MALLOC: u64 = 9
+const WL_CLOSE_FD: u64 = 10
+
+// Held-key bits in WlShared.held (evdev-mapped).
+pub const WL_HELD_W: u64 = 0
+pub const WL_HELD_A: u64 = 1
+pub const WL_HELD_S: u64 = 2
+pub const WL_HELD_D: u64 = 3
+pub const WL_HELD_SHIFT: u64 = 4
+pub const WL_HELD_SPACE: u64 = 5
+
+// State callbacks write / poll reads. Scalars only: Storable
+// for the std.hot box whose handle is the listener `data`.
+pub struct WlShared {
+    // Registry globals (name, advertised version).
+    comp_name: u32
+    comp_ver: u32
+    xdg_name: u32
+    xdg_ver: u32
+    seat_name: u32
+    seat_ver: u32
+    rel_name: u32
+    rel_ver: u32
+    con_name: u32
+    con_ver: u32
+    // Deferred work for wayland_poll.
+    ping_serial: u32
+    ping_pending: bool
+    ack_serial: u32
+    ack_pending: bool
+    seat_caps: u32
+    seat_caps_pending: bool
+    keymap_fd: i32
+    // Input accumulation.
+    held: u64          // WL_HELD_* bits
+    action_edges: u64  // action_latch indices 0..8, pending
+    mouse_dx: f64
+    mouse_dy: f64
+    mouse_x: f64
+    mouse_y: f64
+    mouse_down: bool
+    click: bool
+    pointer_serial: u32
+    // Window state.
+    conf_w: u64
+    conf_h: u64
+    closed: bool
+    locked: bool
+}
+
+pub fn wl_shared_new() -> WlShared {
+    WlShared {
+        comp_name: 0u32, comp_ver: 0u32, xdg_name: 0u32,
+        xdg_ver: 0u32, seat_name: 0u32, seat_ver: 0u32,
+        rel_name: 0u32, rel_ver: 0u32, con_name: 0u32,
+        con_ver: 0u32, ping_serial: 0u32, ping_pending: false,
+        ack_serial: 0u32, ack_pending: false, seat_caps: 0u32,
+        seat_caps_pending: false, keymap_fd: -1i32, held: 0u64,
+        action_edges: 0u64, mouse_dx: 0.0, mouse_dy: 0.0,
+        mouse_x: 0.0, mouse_y: 0.0, mouse_down: false,
+        click: false, pointer_serial: 0u32, conf_w: 0u64,
+        conf_h: 0u64, closed: false, locked: false,
+    }
+}
+
+// evdev keycode -> held bit (99 = none). Linux input-event-codes.
+pub fn wl_held_bit(code: u32) -> u64 {
+    if code == 17u32 { return WL_HELD_W }
+    if code == 30u32 { return WL_HELD_A }
+    if code == 31u32 { return WL_HELD_S }
+    if code == 32u32 { return WL_HELD_D }
+    if code == 42u32 || code == 54u32 { return WL_HELD_SHIFT }
+    if code == 57u32 { return WL_HELD_SPACE }
+    99u64
+}
+
+// evdev keycode -> action_latch index (window.blood order:
+// V O E F P F5 F9 Esc Q), 99 = none.
+pub fn wl_action_index(code: u32) -> u64 {
+    if code == 47u32 { return 0u64 }
+    if code == 24u32 { return 1u64 }
+    if code == 18u32 { return 2u64 }
+    if code == 33u32 { return 3u64 }
+    if code == 25u32 { return 4u64 }
+    if code == 63u32 { return 5u64 }
+    if code == 67u32 { return 6u64 }
+    if code == 1u32 { return 7u64 }
+    if code == 16u32 { return 8u64 }
+    99u64
+}
+
+pub fn wl_fixed(v: i32) -> f64 { v.to_f64() / 256.0 }
+
+// Apply one keyboard key event to shared state (pure; the
+// callback and the tests both call this).
+pub fn wl_apply_key(mut s: WlShared, code: u32, down: bool) {
+    let bit = wl_held_bit(code)
+    if bit != 99u64 {
+        if down { s.held = s.held | (1u64 << bit.to_u32()) }
+        else { s.held = s.held & ~(1u64 << bit.to_u32()) }
+    }
+    if down {
+        let ai = wl_action_index(code)
+        if ai != 99u64 {
+            s.action_edges = s.action_edges | (1u64 << ai.to_u32())
+        }
+    }
+}
+
+// Registry global: record the globals we bind. Interface name
+// compared by caller-read string so this stays pure/testable.
+pub fn wl_apply_global(mut s: WlShared, name: u32,
+    iface: str, version: u32) {
+    if iface == "wl_compositor" {
+        s.comp_name = name; s.comp_ver = version
+    } else if iface == "xdg_wm_base" {
+        s.xdg_name = name; s.xdg_ver = version
+    } else if iface == "wl_seat" {
+        s.seat_name = name; s.seat_ver = version
+    } else if iface == "zwp_relative_pointer_manager_v1" {
+        s.rel_name = name; s.rel_ver = version
+    } else if iface == "zwp_pointer_constraints_v1" {
+        s.con_name = name; s.con_ver = version
+    }
+}
+
+fn wl_cstr_read(addr: u64) -> str needs { std.Unsafe } {
+    if addr == 0u64 { return "" }
+    let bytes = Vec.new<u8>()
+    provide { std.Unsafe } {
+        let p = std.ffi.Ptr.from_raw<u8>(addr)
+        let i: u64 = 0
+        while i < 128u64 {
+            let b = p.read_at(i)
+            if b == 0u8 { break }
+            bytes.push(b)
+            i = i + 1u64
+        }
+    }
+    std.text.from_utf8_lossy(bytes)
+}
+
+// ---- Listener callbacks (data = std.hot box handle) ----
+
+@c_fn("cannibal_wl_noop")
+pub fn wl_cb_noop(_data: u64, _proxy: u64) {}
+
+@c_fn("cannibal_wl_registry_global")
+pub fn wl_cb_registry_global(data: u64, _proxy: u64,
+    name: u32, iface: u64, version: u32) {
+    let text = provide { std.Unsafe } { wl_cstr_read(iface) }
+    let _ = std.hot.try_with_box_mut<WlShared, bool>(data,
+        |mut s: WlShared| -> bool {
+            wl_apply_global(mut s, name, text, version)
+            true
+        })
+}
+
+@c_fn("cannibal_wl_ping")
+pub fn wl_cb_ping(data: u64, _proxy: u64, serial: u32) {
+    let _ = std.hot.try_with_box_mut<WlShared, bool>(data,
+        |mut s: WlShared| -> bool {
+            s.ping_serial = serial
+            s.ping_pending = true
+            true
+        })
+}
+
+@c_fn("cannibal_wl_xdg_configure")
+pub fn wl_cb_xdg_configure(data: u64, _proxy: u64,
+    serial: u32) {
+    let _ = std.hot.try_with_box_mut<WlShared, bool>(data,
+        |mut s: WlShared| -> bool {
+            s.ack_serial = serial
+            s.ack_pending = true
+            true
+        })
+}
+
+@c_fn("cannibal_wl_toplevel_configure")
+pub fn wl_cb_toplevel_configure(data: u64, _proxy: u64,
+    w: i32, h: i32, _states: u64) {
+    let _ = std.hot.try_with_box_mut<WlShared, bool>(data,
+        |mut s: WlShared| -> bool {
+            if w > 0i32 { s.conf_w = w.to_u64() }
+            if h > 0i32 { s.conf_h = h.to_u64() }
+            true
+        })
+}
+
+@c_fn("cannibal_wl_toplevel_close")
+pub fn wl_cb_toplevel_close(data: u64, _proxy: u64) {
+    let _ = std.hot.try_with_box_mut<WlShared, bool>(data,
+        |mut s: WlShared| -> bool { s.closed = true; true })
+}
+
+@c_fn("cannibal_wl_seat_caps")
+pub fn wl_cb_seat_caps(data: u64, _proxy: u64, caps: u32) {
+    let _ = std.hot.try_with_box_mut<WlShared, bool>(data,
+        |mut s: WlShared| -> bool {
+            s.seat_caps = caps
+            s.seat_caps_pending = true
+            true
+        })
+}
+
+@c_fn("cannibal_wl_pointer_enter")
+pub fn wl_cb_pointer_enter(data: u64, _proxy: u64,
+    serial: u32, _surface: u64, x: i32, y: i32) {
+    let _ = std.hot.try_with_box_mut<WlShared, bool>(data,
+        |mut s: WlShared| -> bool {
+            s.pointer_serial = serial
+            s.mouse_x = wl_fixed(x)
+            s.mouse_y = wl_fixed(y)
+            true
+        })
+}
+
+@c_fn("cannibal_wl_pointer_motion")
+pub fn wl_cb_pointer_motion(data: u64, _proxy: u64,
+    _time: u32, x: i32, y: i32) {
+    let _ = std.hot.try_with_box_mut<WlShared, bool>(data,
+        |mut s: WlShared| -> bool {
+            let nx = wl_fixed(x)
+            let ny = wl_fixed(y)
+            // Absolute delta only when not locked: locked
+            // pointer freezes absolute position and relative
+            // motion carries the look delta instead.
+            if !s.locked {
+                s.mouse_dx = s.mouse_dx + nx - s.mouse_x
+                s.mouse_dy = s.mouse_dy + ny - s.mouse_y
+            }
+            s.mouse_x = nx
+            s.mouse_y = ny
+            true
+        })
+}
+
+@c_fn("cannibal_wl_pointer_button")
+pub fn wl_cb_pointer_button(data: u64, _proxy: u64,
+    serial: u32, _time: u32, button: u32, state: u32) {
+    let _ = std.hot.try_with_box_mut<WlShared, bool>(data,
+        |mut s: WlShared| -> bool {
+            s.pointer_serial = serial
+            if button == 272u32 { // BTN_LEFT
+                s.mouse_down = state == 1u32
+                if state == 1u32 { s.click = true }
+            }
+            true
+        })
+}
+
+@c_fn("cannibal_wl_keyboard_keymap")
+pub fn wl_cb_keyboard_keymap(data: u64, _proxy: u64,
+    _format: u32, fd: i32, _size: u32) {
+    // evdev codes are layout-independent for our keys; the
+    // keymap itself is not read. fd closed in poll.
+    let _ = std.hot.try_with_box_mut<WlShared, bool>(data,
+        |mut s: WlShared| -> bool { s.keymap_fd = fd; true })
+}
+
+@c_fn("cannibal_wl_keyboard_key")
+pub fn wl_cb_keyboard_key(data: u64, _proxy: u64,
+    _serial: u32, _time: u32, code: u32, state: u32) {
+    let _ = std.hot.try_with_box_mut<WlShared, bool>(data,
+        |mut s: WlShared| -> bool {
+            wl_apply_key(mut s, code, state == 1u32)
+            true
+        })
+}
+
+@c_fn("cannibal_wl_relative_motion")
+pub fn wl_cb_relative_motion(data: u64, _proxy: u64,
+    _hi: u32, _lo: u32, dx: i32, dy: i32,
+    _dxu: i32, _dyu: i32) {
+    let _ = std.hot.try_with_box_mut<WlShared, bool>(data,
+        |mut s: WlShared| -> bool {
+            if s.locked {
+                s.mouse_dx = s.mouse_dx + wl_fixed(dx)
+                s.mouse_dy = s.mouse_dy + wl_fixed(dy)
+            }
+            true
+        })
+}
+
+// ---- wl_interface construction (xdg / zwp) ----
+
+// One wl_message: name ptr, signature ptr, types ptr (24 B).
+// One wl_interface: name, version(i32)+pad, method_count,
+// methods, event_count, events (48 B with padding).
+pub const WL_MESSAGE_SIZE: u64 = 24
+pub const WL_INTERFACE_SIZE: u64 = 48
+
+fn wl_write_u64(addr: u64, v: u64) needs { std.Unsafe } {
+    provide { std.Unsafe } {
+        std.ffi.MutPtr.from_raw<u64>(addr).write(v)
+    }
+}
+
+fn wl_write_u32(addr: u64, v: u32) needs { std.Unsafe } {
+    provide { std.Unsafe } {
+        std.ffi.MutPtr.from_raw<u32>(addr).write(v)
+    }
+}
+
+// Build a types array (one wl_interface* per arg, 0 = none).
+fn wl_types(fp: Vec<u64>, entries: Vec<u64>) -> u64
+    needs { WlLib, std.Unsafe } {
+    if entries.is_empty() { return 0u64 }
+    let mem = WlLib.malloc(fp[WL_MALLOC],
+        entries.len() * 8u64)
+    if mem == 0u64 { return 0u64 }
+    for i in 0..entries.len() {
+        wl_write_u64(mem + i * 8u64, entries[i])
+    }
+    mem
+}
+
+// Build one wl_message array from (name, signature, types).
+fn wl_messages(fp: Vec<u64>, names: Vec<u64>, sigs: Vec<u64>,
+    types: Vec<u64>) -> u64 needs { WlLib, std.Unsafe } {
+    if names.is_empty() { return 0u64 }
+    let mem = WlLib.malloc(fp[WL_MALLOC],
+        names.len() * WL_MESSAGE_SIZE)
+    if mem == 0u64 { return 0u64 }
+    for i in 0..names.len() {
+        let at = mem + i * WL_MESSAGE_SIZE
+        wl_write_u64(at, names[i])
+        wl_write_u64(at + 8u64, sigs[i])
+        wl_write_u64(at + 16u64, types[i])
+    }
+    mem
+}
+
+fn wl_interface(fp: Vec<u64>, name: u64, version: u32,
+    methods: u64, method_count: u64, events: u64,
+    event_count: u64) -> u64 needs { WlLib, std.Unsafe } {
+    let mem = WlLib.malloc(fp[WL_MALLOC], WL_INTERFACE_SIZE)
+    if mem == 0u64 { return 0u64 }
+    wl_write_u64(mem, name)
+    wl_write_u32(mem + 8u64, version)
+    wl_write_u32(mem + 12u64, 0u32)
+    wl_write_u64(mem + 16u64, method_count)
+    wl_write_u64(mem + 24u64, methods)
+    wl_write_u64(mem + 32u64, event_count)
+    wl_write_u64(mem + 40u64, events)
+    mem
+}
+
+fn cstr_addr(s: std.ffi.CStr) -> u64 { s.as_ptr() }
+
+// xdg-shell + pointer protocol interfaces. Returns
+// (wm_base, xdg_surface, toplevel, rel_mgr, rel_pointer,
+// constraints, locked_pointer) or all-zero on malloc failure.
+// surface_iface / pointer_iface / region_iface are the core
+// libwayland symbols, referenced from types arrays.
+pub fn wl_build_interfaces(fp: Vec<u64>, surface_iface: u64,
+    pointer_iface: u64, region_iface: u64)
+    -> (u64, u64, u64, u64, u64, u64, u64)
+    needs { WlLib, std.Unsafe } {
+    // Placeholder interfaces first (types arrays reference
+    // each other); method/event tables filled in below by
+    // rewriting the same allocations is not possible through
+    // wl_interface() alone, so build leaves first.
+    // xdg_positioner (only referenced, never bound by us).
+    let pos_methods = wl_messages(fp,
+        [cstr_addr(c"destroy"), cstr_addr(c"set_size"),
+         cstr_addr(c"set_anchor_rect"), cstr_addr(c"set_anchor"),
+         cstr_addr(c"set_gravity"),
+         cstr_addr(c"set_constraint_adjustment"),
+         cstr_addr(c"set_offset")],
+        [cstr_addr(c""), cstr_addr(c"ii"), cstr_addr(c"iiii"),
+         cstr_addr(c"u"), cstr_addr(c"u"), cstr_addr(c"u"),
+         cstr_addr(c"ii")],
+        [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64])
+    let positioner = wl_interface(fp,
+        cstr_addr(c"xdg_positioner"), 1u32, pos_methods, 7u64,
+        0u64, 0u64)
+    // xdg_toplevel.
+    let top_methods = wl_messages(fp,
+        [cstr_addr(c"destroy"), cstr_addr(c"set_parent"),
+         cstr_addr(c"set_title"), cstr_addr(c"set_app_id"),
+         cstr_addr(c"show_window_menu"), cstr_addr(c"move"),
+         cstr_addr(c"resize"), cstr_addr(c"set_max_size"),
+         cstr_addr(c"set_min_size"), cstr_addr(c"set_maximized"),
+         cstr_addr(c"unset_maximized"),
+         cstr_addr(c"set_fullscreen"),
+         cstr_addr(c"unset_fullscreen"),
+         cstr_addr(c"set_minimized")],
+        [cstr_addr(c""), cstr_addr(c"?o"), cstr_addr(c"s"),
+         cstr_addr(c"s"), cstr_addr(c"ouii"), cstr_addr(c"ou"),
+         cstr_addr(c"ouu"), cstr_addr(c"ii"), cstr_addr(c"ii"),
+         cstr_addr(c""), cstr_addr(c""), cstr_addr(c"?o"),
+         cstr_addr(c""), cstr_addr(c"")],
+        [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64,
+         0u64, 0u64, 0u64, 0u64, 0u64, 0u64])
+    let top_events = wl_messages(fp,
+        [cstr_addr(c"configure"), cstr_addr(c"close")],
+        [cstr_addr(c"iia"), cstr_addr(c"")], [0u64, 0u64])
+    let toplevel = wl_interface(fp,
+        cstr_addr(c"xdg_toplevel"), 1u32, top_methods, 14u64,
+        top_events, 2u64)
+    // xdg_surface.
+    let surf_types_popup = wl_types(fp,
+        [0u64, 0u64, 0u64])
+    let surf_methods = wl_messages(fp,
+        [cstr_addr(c"destroy"), cstr_addr(c"get_toplevel"),
+         cstr_addr(c"get_popup"),
+         cstr_addr(c"set_window_geometry"),
+         cstr_addr(c"ack_configure")],
+        [cstr_addr(c""), cstr_addr(c"n"), cstr_addr(c"n?oo"),
+         cstr_addr(c"iiii"), cstr_addr(c"u")],
+        [0u64, wl_types(fp, [toplevel]), surf_types_popup,
+         0u64, 0u64])
+    let surf_events = wl_messages(fp,
+        [cstr_addr(c"configure")], [cstr_addr(c"u")], [0u64])
+    let xdg_surface = wl_interface(fp,
+        cstr_addr(c"xdg_surface"), 1u32, surf_methods, 5u64,
+        surf_events, 1u64)
+    // xdg_wm_base.
+    let wm_methods = wl_messages(fp,
+        [cstr_addr(c"destroy"), cstr_addr(c"create_positioner"),
+         cstr_addr(c"get_xdg_surface"), cstr_addr(c"pong")],
+        [cstr_addr(c""), cstr_addr(c"n"), cstr_addr(c"no"),
+         cstr_addr(c"u")],
+        [0u64, wl_types(fp, [positioner]),
+         wl_types(fp, [xdg_surface, surface_iface]), 0u64])
+    let wm_events = wl_messages(fp,
+        [cstr_addr(c"ping")], [cstr_addr(c"u")], [0u64])
+    let wm_base = wl_interface(fp, cstr_addr(c"xdg_wm_base"),
+        1u32, wm_methods, 4u64, wm_events, 1u64)
+    // zwp_relative_pointer_v1 + manager.
+    let rel_events = wl_messages(fp,
+        [cstr_addr(c"relative_motion")],
+        [cstr_addr(c"uuiiii")], [0u64])
+    let rel_pointer = wl_interface(fp,
+        cstr_addr(c"zwp_relative_pointer_v1"), 1u32,
+        wl_messages(fp, [cstr_addr(c"destroy")],
+            [cstr_addr(c"")], [0u64]), 1u64, rel_events, 1u64)
+    let rel_mgr = wl_interface(fp,
+        cstr_addr(c"zwp_relative_pointer_manager_v1"), 1u32,
+        wl_messages(fp,
+            [cstr_addr(c"destroy"),
+             cstr_addr(c"get_relative_pointer")],
+            [cstr_addr(c""), cstr_addr(c"no")],
+            [0u64, wl_types(fp, [rel_pointer, pointer_iface])]),
+        2u64, 0u64, 0u64)
+    // zwp_locked_pointer_v1 + constraints.
+    let locked = wl_interface(fp,
+        cstr_addr(c"zwp_locked_pointer_v1"), 1u32,
+        wl_messages(fp,
+            [cstr_addr(c"destroy"),
+             cstr_addr(c"set_cursor_position_hint"),
+             cstr_addr(c"set_region")],
+            [cstr_addr(c""), cstr_addr(c"ff"),
+             cstr_addr(c"?o")],
+            [0u64, 0u64, wl_types(fp, [region_iface])]),
+        3u64,
+        wl_messages(fp,
+            [cstr_addr(c"locked"), cstr_addr(c"unlocked")],
+            [cstr_addr(c""), cstr_addr(c"")], [0u64, 0u64]),
+        2u64)
+    let lock_types = wl_types(fp,
+        [locked, surface_iface, pointer_iface, region_iface,
+         0u64])
+    let constraints = wl_interface(fp,
+        cstr_addr(c"zwp_pointer_constraints_v1"), 1u32,
+        wl_messages(fp,
+            [cstr_addr(c"destroy"), cstr_addr(c"lock_pointer"),
+             cstr_addr(c"confine_pointer")],
+            [cstr_addr(c""), cstr_addr(c"noo?ou"),
+             cstr_addr(c"noo?ou")],
+            [0u64, lock_types, lock_types]),
+        3u64, 0u64, 0u64)
+    if wm_base == 0u64 || xdg_surface == 0u64
+        || toplevel == 0u64 {
+        return (0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+    }
+    (wm_base, xdg_surface, toplevel, rel_mgr, rel_pointer,
+     constraints, locked)
+}
+
+// ---- Window state ----
+
+pub struct WlWindow {
+    fp: Vec<u64>
+    display: u64
+    registry: u64
+    compositor: u64
+    wm_base: u64
+    seat: u64
+    seat_ver: u32
+    rel_mgr: u64
+    constraints: u64
+    surface: u64
+    xdg_surface: u64
+    toplevel: u64
+    pointer: u64
+    keyboard: u64
+    rel_pointer: u64
+    locked_pointer: u64
+    state: u64 // std.hot box handle (WlShared)
+    // Listener tables + interface allocations stay alive here.
+    listeners: Vec<Vec<u64>>
+    ifaces: Vec<u64>
+    pointer_iface: u64
+    keyboard_iface: u64
+    rel_pointer_iface: u64
+    locked_iface: u64
+}
+
+pub fn wl_window_none() -> WlWindow {
+    WlWindow {
+        fp: Vec.new<u64>(), display: 0u64, registry: 0u64,
+        compositor: 0u64, wm_base: 0u64, seat: 0u64,
+        seat_ver: 0u32, rel_mgr: 0u64, constraints: 0u64,
+        surface: 0u64, xdg_surface: 0u64, toplevel: 0u64,
+        pointer: 0u64, keyboard: 0u64, rel_pointer: 0u64,
+        locked_pointer: 0u64, state: 0u64,
+        listeners: Vec.new<Vec<u64>>(), ifaces: Vec.new<u64>(),
+        pointer_iface: 0u64, keyboard_iface: 0u64,
+        rel_pointer_iface: 0u64, locked_iface: 0u64,
+    }
+}
+
+fn wl_sym(lib: u64, name: str) -> u64 needs { WlLib } {
+    match name {
+        "wl_display_connect" =>
+            WlLib.dlsym(lib, c"wl_display_connect"),
+        "wl_display_disconnect" =>
+            WlLib.dlsym(lib, c"wl_display_disconnect"),
+        "wl_display_get_registry" =>
+            WlLib.dlsym(lib, c"wl_display_get_registry"),
+        "wl_display_roundtrip" =>
+            WlLib.dlsym(lib, c"wl_display_roundtrip"),
+        "wl_display_dispatch_pending" =>
+            WlLib.dlsym(lib, c"wl_display_dispatch_pending"),
+        "wl_display_flush" =>
+            WlLib.dlsym(lib, c"wl_display_flush"),
+        "wl_proxy_add_listener" =>
+            WlLib.dlsym(lib, c"wl_proxy_add_listener"),
+        "wl_proxy_marshal_array" =>
+            WlLib.dlsym(lib, c"wl_proxy_marshal_array"),
+        "wl_proxy_destroy" =>
+            WlLib.dlsym(lib, c"wl_proxy_destroy"),
+        "wl_compositor_interface" =>
+            WlLib.dlsym(lib, c"wl_compositor_interface"),
+        "wl_surface_interface" =>
+            WlLib.dlsym(lib, c"wl_surface_interface"),
+        "wl_seat_interface" =>
+            WlLib.dlsym(lib, c"wl_seat_interface"),
+        "wl_pointer_interface" =>
+            WlLib.dlsym(lib, c"wl_pointer_interface"),
+        "wl_keyboard_interface" =>
+            WlLib.dlsym(lib, c"wl_keyboard_interface"),
+        "wl_region_interface" =>
+            WlLib.dlsym(lib, c"wl_region_interface"),
+        _ => 0u64,
+    }
+}
+
+fn wl_marshal(wl: WlWindow, proxy: u64, opcode: u32,
+    iface: u64, version: u32, args: Vec<u64>) -> u64
+    needs { WlLib } {
+    WlLib.proxy_marshal_array(wl.fp[WL_MARSHAL], proxy, opcode,
+        iface, version, 0u32, args)
+}
+
+fn wl_bind(wl: WlWindow, name: u32, iface_name: u64,
+    iface: u64, version: u32) -> u64 needs { WlLib } {
+    // wl_registry.bind: "usun" name, interface, version, new_id.
+    wl_marshal(wl, wl.registry, 0u32, iface, version,
+        [name.to_u64(), iface_name, version.to_u64(), 0u64])
+}
+
+
+// Copy a listener table into malloc'd memory (stable address,
+// leaked with the window). Returns the struct address.
+fn wl_cstr_dup(fp: Vec<u64>, text: str) -> u64
+    needs { WlLib, std.Unsafe } {
+    let mem = WlLib.malloc(fp[WL_MALLOC], text.len() + 1u64)
+    if mem == 0u64 { return 0u64 }
+    for i in 0..text.len() {
+        provide { std.Unsafe } {
+            std.ffi.MutPtr.from_raw<u8>(mem + i).write(text.byte(i))
+        }
+    }
+    provide { std.Unsafe } {
+        std.ffi.MutPtr.from_raw<u8>(mem + text.len()).write(0u8)
+    }
+    mem
+}
+
+fn wl_listener_mem(fp: Vec<u64>, table: Vec<u64>) -> u64
+    needs { WlLib, std.Unsafe } {
+    let mem = WlLib.malloc(fp[WL_MALLOC],
+        std.num.max(table.len(), 1u64) * 8u64)
+    if mem == 0u64 { return 0u64 }
+    for i in 0..table.len() {
+        wl_write_u64(mem + i * 8u64, table[i])
+    }
+    mem
+}
+
+fn wl_listen(mut wl: WlWindow, proxy: u64, table: Vec<u64>)
+    needs { WlLib, std.Unsafe } {
+    let mem = wl_listener_mem(wl.fp, table)
+    if mem == 0u64 { return }
+    let _ = WlLib.proxy_add_listener(wl.fp[WL_ADD_LISTENER],
+        proxy, mem, wl.state)
+}
+
+// Open a native Wayland window. (None, why) on any failure;
+// caller falls back to X11.
+pub fn wayland_open(w: u64, h: u64, title: str)
+    -> (Option<WlWindow>, str) needs { WlLib, std.Unsafe } {
+    let lib = WlLib.dlopen(c_bytes("libwayland-client.so.0"),
+        2i32)
+    if lib == 0u64 {
+        return (.None, "libwayland-client.so.0 not loadable")
+    }
+    let libc = WlLib.dlopen(c_bytes("libc.so.6"), 2i32)
+    if libc == 0u64 { return (.None, "libc.so.6 not loadable") }
+    let names = ["wl_display_connect", "wl_display_disconnect",
+        "wl_display_get_registry", "wl_display_roundtrip",
+        "wl_display_dispatch_pending", "wl_display_flush",
+        "wl_proxy_add_listener", "wl_proxy_marshal_array",
+        "wl_proxy_destroy"]
+    let fp = Vec.new<u64>()
+    for name in names {
+        let addr = wl_sym(lib, name)
+        if addr == 0u64 {
+            return (.None, "libwayland missing ${name}")
+        }
+        fp.push(addr)
+    }
+    fp.push(WlLib.dlsym(libc, c"malloc"))
+    fp.push(WlLib.dlsym(libc, c"close"))
+    if fp[WL_MALLOC] == 0u64 || fp[WL_CLOSE_FD] == 0u64 {
+        return (.None, "libc missing malloc/close")
+    }
+    let comp_iface = wl_sym(lib, "wl_compositor_interface")
+    let surface_iface = wl_sym(lib, "wl_surface_interface")
+    let seat_iface = wl_sym(lib, "wl_seat_interface")
+    let pointer_iface = wl_sym(lib, "wl_pointer_interface")
+    let keyboard_iface = wl_sym(lib, "wl_keyboard_interface")
+    let region_iface = wl_sym(lib, "wl_region_interface")
+    if comp_iface == 0u64 || surface_iface == 0u64
+        || seat_iface == 0u64 || pointer_iface == 0u64
+        || keyboard_iface == 0u64 {
+        return (.None, "libwayland missing core interfaces")
+    }
+    let display = WlLib.display_connect(fp[WL_CONNECT], 0u64)
+    if display == 0u64 {
+        return (.None,
+            "wl_display_connect failed (WAYLAND_DISPLAY?)")
+    }
+    let wl = wl_window_none()
+    wl.fp = fp
+    wl.display = display
+    wl.pointer_iface = pointer_iface
+    wl.keyboard_iface = keyboard_iface
+    wl.state = std.hot.box_new(wl_shared_new())
+    wl.registry = WlLib.display_get_registry(
+        wl.fp[WL_GET_REGISTRY], display)
+    if wl.registry == 0u64 {
+        wayland_close(move wl)
+        return (.None, "wl_display_get_registry failed")
+    }
+    wl_listen(mut wl, wl.registry,
+        [WlLib.cb_registry_global().raw(),
+         WlLib.cb_noop().raw()])
+    let _ = WlLib.display_roundtrip(wl.fp[WL_ROUNDTRIP],
+        display)
+    let shared = wl_shared_snapshot(wl)
+    if shared.comp_name == 0u32 || shared.xdg_name == 0u32 {
+        wayland_close(move wl)
+        return (.None,
+            "compositor lacks wl_compositor/xdg_wm_base")
+    }
+    let (wm_iface, xdg_surf_iface, top_iface, rel_mgr_iface,
+        rel_ptr_iface, con_iface, locked_iface) =
+        wl_build_interfaces(wl.fp, surface_iface, pointer_iface,
+            region_iface)
+    if wm_iface == 0u64 {
+        wayland_close(move wl)
+        return (.None, "xdg interface build failed (malloc)")
+    }
+    wl.rel_pointer_iface = rel_ptr_iface
+    wl.locked_iface = locked_iface
+    wl.ifaces = [wm_iface, xdg_surf_iface, top_iface,
+        rel_mgr_iface, rel_ptr_iface, con_iface, locked_iface]
+    let comp_ver = std.num.min(shared.comp_ver, 4u32)
+    wl.compositor = wl_bind(wl, shared.comp_name,
+        cstr_addr(c"wl_compositor"), comp_iface, comp_ver)
+    wl.wm_base = wl_bind(wl, shared.xdg_name,
+        cstr_addr(c"xdg_wm_base"), wm_iface, 1u32)
+    if shared.seat_name != 0u32 {
+        wl.seat_ver = std.num.min(shared.seat_ver, 5u32)
+        wl.seat = wl_bind(wl, shared.seat_name,
+            cstr_addr(c"wl_seat"), seat_iface, wl.seat_ver)
+        if wl.seat != 0u64 {
+            wl_listen(mut wl, wl.seat,
+                [WlLib.cb_seat_caps().raw(),
+                 WlLib.cb_noop().raw()])
+        }
+    }
+    if shared.rel_name != 0u32 && rel_mgr_iface != 0u64 {
+        wl.rel_mgr = wl_bind(wl, shared.rel_name,
+            cstr_addr(c"zwp_relative_pointer_manager_v1"),
+            rel_mgr_iface, 1u32)
+    }
+    if shared.con_name != 0u32 && con_iface != 0u64 {
+        wl.constraints = wl_bind(wl, shared.con_name,
+            cstr_addr(c"zwp_pointer_constraints_v1"),
+            con_iface, 1u32)
+    }
+    if wl.compositor == 0u64 || wl.wm_base == 0u64 {
+        wayland_close(move wl)
+        return (.None, "registry bind failed")
+    }
+    wl_listen(mut wl, wl.wm_base, [WlLib.cb_ping().raw()])
+    // wl_compositor.create_surface (opcode 0, "n").
+    wl.surface = wl_marshal(wl, wl.compositor, 0u32,
+        surface_iface, comp_ver, [0u64])
+    if wl.surface == 0u64 {
+        wayland_close(move wl)
+        return (.None, "create_surface failed")
+    }
+    // xdg_wm_base.get_xdg_surface (opcode 2, "no").
+    wl.xdg_surface = wl_marshal(wl, wl.wm_base, 2u32,
+        xdg_surf_iface, 1u32, [0u64, wl.surface])
+    if wl.xdg_surface == 0u64 {
+        wayland_close(move wl)
+        return (.None, "get_xdg_surface failed")
+    }
+    wl_listen(mut wl, wl.xdg_surface,
+        [WlLib.cb_xdg_configure().raw()])
+    // xdg_surface.get_toplevel (opcode 1, "n").
+    wl.toplevel = wl_marshal(wl, wl.xdg_surface, 1u32,
+        top_iface, 1u32, [0u64])
+    if wl.toplevel == 0u64 {
+        wayland_close(move wl)
+        return (.None, "get_toplevel failed")
+    }
+    wl_listen(mut wl, wl.toplevel,
+        [WlLib.cb_toplevel_configure().raw(),
+         WlLib.cb_toplevel_close().raw()])
+    // set_title (2, "s"), set_app_id (3, "s").
+    let _ = wl_marshal(wl, wl.toplevel, 2u32, 0u64, 1u32,
+        [wl_cstr_dup(wl.fp, title)])
+    let _ = wl_marshal(wl, wl.toplevel, 3u32, 0u64, 1u32,
+        [cstr_addr(c"cannibal")])
+    // Initial commit -> configure; ack + commit again.
+    let _ = wl_marshal(wl, wl.surface, 6u32, 0u64, comp_ver,
+        Vec.new<u64>())
+    let _ = WlLib.display_roundtrip(wl.fp[WL_ROUNDTRIP],
+        display)
+    wayland_service(mut wl)
+    let _ = wl_marshal(wl, wl.surface, 6u32, 0u64, comp_ver,
+        Vec.new<u64>())
+    let _ = WlLib.display_flush(wl.fp[WL_FLUSH], display)
+    let _ = w
+    let _ = h
+    (.Some(wl), "")
+}
+
+pub fn wl_shared_snapshot(wl: WlWindow) -> WlShared {
+    match std.hot.try_with_box<WlShared, WlShared>(wl.state,
+        |s: WlShared| -> WlShared { s }) {
+        Option.Some(s) => s,
+        Option.None => wl_shared_new(),
+    }
+}
+
+// Deferred request-back work: pong, ack_configure, seat
+// pointer/keyboard binds, keymap fd close. Called from poll
+// and once during open.
+pub fn wayland_service(mut wl: WlWindow)
+    needs { WlLib, std.Unsafe } {
+    let s = wl_shared_snapshot(wl)
+    if s.ping_pending && wl.wm_base != 0u64 {
+        let _ = wl_marshal(wl, wl.wm_base, 3u32, 0u64, 1u32,
+            [s.ping_serial.to_u64()])
+    }
+    if s.ack_pending && wl.xdg_surface != 0u64 {
+        let _ = wl_marshal(wl, wl.xdg_surface, 4u32, 0u64, 1u32,
+            [s.ack_serial.to_u64()])
+    }
+    if s.keymap_fd >= 0i32 {
+        let _ = WlLib.close_fd(wl.fp[WL_CLOSE_FD], s.keymap_fd)
+    }
+    if s.seat_caps_pending && wl.seat != 0u64 {
+        // wl_seat capability bits: pointer 1, keyboard 2.
+        if s.seat_caps & 1u32 != 0u32 && wl.pointer == 0u64 {
+            wl.pointer = wl_marshal(wl, wl.seat, 0u32,
+                wl.pointer_iface, wl.seat_ver, [0u64])
+            if wl.pointer != 0u64 {
+                let noop = WlLib.cb_noop().raw()
+                wl_listen(mut wl, wl.pointer,
+                    [WlLib.cb_pointer_enter().raw(), noop,
+                     WlLib.cb_pointer_motion().raw(),
+                     WlLib.cb_pointer_button().raw(), noop, noop,
+                     noop, noop, noop, noop, noop])
+                if wl.rel_mgr != 0u64
+                    && wl.rel_pointer_iface != 0u64 {
+                    wl.rel_pointer = wl_marshal(wl, wl.rel_mgr,
+                        1u32, wl.rel_pointer_iface, 1u32,
+                        [0u64, wl.pointer])
+                    if wl.rel_pointer != 0u64 {
+                        wl_listen(mut wl, wl.rel_pointer,
+                            [WlLib.cb_relative_motion().raw()])
+                    }
+                }
+            }
+        }
+        if s.seat_caps & 2u32 != 0u32 && wl.keyboard == 0u64 {
+            wl.keyboard = wl_marshal(wl, wl.seat, 1u32,
+                wl.keyboard_iface, wl.seat_ver, [0u64])
+            if wl.keyboard != 0u64 {
+                let noop = WlLib.cb_noop().raw()
+                wl_listen(mut wl, wl.keyboard,
+                    [WlLib.cb_keyboard_keymap().raw(), noop,
+                     noop, WlLib.cb_keyboard_key().raw(), noop,
+                     noop])
+            }
+        }
+    }
+    let _ = std.hot.try_with_box_mut<WlShared, bool>(wl.state,
+        |mut sh: WlShared| -> bool {
+            sh.ping_pending = false
+            sh.ack_pending = false
+            sh.seat_caps_pending = false
+            sh.keymap_fd = -1i32
+            true
+        })
+    let _ = WlLib.display_flush(wl.fp[WL_FLUSH], wl.display)
+}
+
+// Drain events into WinInput. Returns (resized_w, resized_h)
+// via shared configure size; caller compares with win.w/h.
+pub fn wayland_poll(mut wl: WlWindow, mut input: WinInput)
+    needs { WlLib, std.Unsafe } {
+    let _ = WlLib.display_dispatch_pending(wl.fp[WL_DISPATCH],
+        wl.display)
+    wayland_service(mut wl)
+    let s = wl_shared_snapshot(wl)
+    input.w = s.held & (1u64 << WL_HELD_W.to_u32()) != 0u64
+    input.a = s.held & (1u64 << WL_HELD_A.to_u32()) != 0u64
+    input.s = s.held & (1u64 << WL_HELD_S.to_u32()) != 0u64
+    input.d = s.held & (1u64 << WL_HELD_D.to_u32()) != 0u64
+    input.shift = s.held & (1u64 << WL_HELD_SHIFT.to_u32())
+        != 0u64
+    input.space = s.held & (1u64 << WL_HELD_SPACE.to_u32())
+        != 0u64
+    if s.action_edges & 1u64 != 0u64 {
+        input.toggle_view = true
+    }
+    if s.action_edges & 2u64 != 0u64 {
+        input.cycle_outfit = true
+    }
+    if s.action_edges & 4u64 != 0u64 { input.interact = true }
+    if s.action_edges & 8u64 != 0u64 { input.possess = true }
+    if s.action_edges & 16u64 != 0u64 {
+        input.toggle_profile = true
+    }
+    if s.action_edges & 32u64 != 0u64 { input.save_game = true }
+    if s.action_edges & 64u64 != 0u64 { input.load_game = true }
+    if s.action_edges & 128u64 != 0u64 {
+        input.toggle_lock = true
+    }
+    if s.action_edges & 256u64 != 0u64 { input.quit = true }
+    if s.closed { input.quit = true }
+    input.mouse_dx = input.mouse_dx + s.mouse_dx
+    input.mouse_dy = input.mouse_dy + s.mouse_dy
+    input.mouse_x = s.mouse_x
+    input.mouse_y = s.mouse_y
+    input.mouse_down = s.mouse_down
+    if s.click { input.click = true }
+    let _ = std.hot.try_with_box_mut<WlShared, bool>(wl.state,
+        |mut sh: WlShared| -> bool {
+            sh.action_edges = 0u64
+            sh.mouse_dx = 0.0
+            sh.mouse_dy = 0.0
+            sh.click = false
+            true
+        })
+}
+
+// Mouse lock: zwp_pointer_constraints lock_pointer (persistent
+// lifetime = 2). No constraints global -> lock is a no-op and
+// absolute-motion deltas carry look (documented degradation).
+pub fn wayland_grab(mut wl: WlWindow) -> bool
+    needs { WlLib, std.Unsafe } {
+    if wl.constraints == 0u64 || wl.pointer == 0u64
+        || wl.surface == 0u64 {
+        return false
+    }
+    if wl.locked_pointer != 0u64 { return true }
+    wl.locked_pointer = wl_marshal(wl, wl.constraints, 1u32,
+        wl.locked_iface, 1u32,
+        [0u64, wl.surface, wl.pointer, 0u64, 2u64])
+    if wl.locked_pointer == 0u64 { return false }
+    let noop = WlLib.cb_noop().raw()
+    wl_listen(mut wl, wl.locked_pointer, [noop, noop])
+    let _ = std.hot.try_with_box_mut<WlShared, bool>(wl.state,
+        |mut sh: WlShared| -> bool { sh.locked = true; true })
+    let _ = WlLib.display_flush(wl.fp[WL_FLUSH], wl.display)
+    true
+}
+
+pub fn wayland_ungrab(mut wl: WlWindow) needs { WlLib } {
+    if wl.locked_pointer != 0u64 {
+        // zwp_locked_pointer.destroy (opcode 0, destroy flag
+        // via proxy_destroy after the request).
+        let _ = wl_marshal(wl, wl.locked_pointer, 0u32, 0u64,
+            1u32, Vec.new<u64>())
+        WlLib.proxy_destroy(wl.fp[WL_PROXY_DESTROY],
+            wl.locked_pointer)
+        wl.locked_pointer = 0u64
+    }
+    let _ = std.hot.try_with_box_mut<WlShared, bool>(wl.state,
+        |mut sh: WlShared| -> bool { sh.locked = false; true })
+    if wl.display != 0u64 {
+        let _ = WlLib.display_flush(wl.fp[WL_FLUSH], wl.display)
+    }
+}
+
+pub fn wayland_close(move wl: WlWindow) needs { WlLib } {
+    if wl.display == 0u64 { return }
+    wayland_ungrab(mut wl)
+    let proxies = [wl.rel_pointer, wl.keyboard, wl.pointer,
+        wl.toplevel, wl.xdg_surface, wl.surface, wl.seat,
+        wl.rel_mgr, wl.constraints, wl.wm_base, wl.compositor,
+        wl.registry]
+    for p in proxies {
+        if p != 0u64 {
+            WlLib.proxy_destroy(wl.fp[WL_PROXY_DESTROY], p)
+        }
+    }
+    WlLib.display_disconnect(wl.fp[WL_DISCONNECT], wl.display)
+    let _ = std.hot.try_box_drop<WlShared>(wl.state)
+}
+
+test "wayland evdev key mapping + fixed point" {
+    assert wl_held_bit(17u32) == WL_HELD_W
+    assert wl_held_bit(42u32) == WL_HELD_SHIFT
+    assert wl_held_bit(54u32) == WL_HELD_SHIFT
+    assert wl_held_bit(999u32) == 99u64
+    assert wl_action_index(1u32) == 7u64 // Esc
+    assert wl_action_index(47u32) == 0u64 // V
+    assert wl_action_index(63u32) == 5u64 // F5
+    assert wl_fixed(256i32) == 1.0
+    assert wl_fixed(-128i32) == -0.5
+    let s = wl_shared_new()
+    wl_apply_key(mut s, 17u32, true)
+    wl_apply_key(mut s, 47u32, true)
+    assert s.held & 1u64 != 0u64
+    assert s.action_edges & 1u64 != 0u64
+    wl_apply_key(mut s, 17u32, false)
+    assert s.held & 1u64 == 0u64
+    // Action release does not queue another edge.
+    let edges = s.action_edges
+    wl_apply_key(mut s, 47u32, false)
+    assert s.action_edges == edges
+}
+
+test "wayland registry globals recorded, others ignored" {
+    let s = wl_shared_new()
+    wl_apply_global(mut s, 3u32, "wl_compositor", 5u32)
+    wl_apply_global(mut s, 4u32, "xdg_wm_base", 6u32)
+    wl_apply_global(mut s, 5u32, "wl_shm", 1u32)
+    wl_apply_global(mut s, 6u32,
+        "zwp_pointer_constraints_v1", 1u32)
+    assert s.comp_name == 3u32 && s.comp_ver == 5u32
+    assert s.xdg_name == 4u32 && s.xdg_ver == 6u32
+    assert s.con_name == 6u32
+    assert s.seat_name == 0u32
+    assert WL_INTERFACE_SIZE == 48u64
+    assert WL_MESSAGE_SIZE == 24u64
+}

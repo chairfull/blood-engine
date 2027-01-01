@@ -2070,7 +2070,7 @@ pub fn play_loop(doc: StampDoc, tile: TerrainTile, w: u64,
     npc_count: u64, move model: GltfModel,
     light_count: u64, hour: f64, cycle: bool, dynres_on: bool,
     cloud_tier: u64, move win: Window)
-    needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, X11Lib, AudioLib, bgpu.Gpu, std.Log }
+    needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, X11Lib, WlLib, PadLib, std.Unsafe, AudioLib, bgpu.Gpu, std.Log }
     fails { std.sys.IoError } {
     let hour = hour // owned copy; --cycle advances it
     if win.dpy == 0u64 {
@@ -2183,7 +2183,7 @@ pub fn play_loop(doc: StampDoc, tile: TerrainTile, w: u64,
     window_loading(mut win, 1.0, "Ready")
     window_loading_done(mut win)
     errdefer gpu_play_close(move gpu)
-    out("play ${win.w}x${win.h} adapter=\"${gpu.adapter_label}\" msaa=${gpu.msaa_count} present=${gpu.present_label} tris=${tris} npcs=${world.npcs.len()} quests=${quests.quests.len()} quest-errors=${quests.errors.len()} lights=${light_count} clouds=${cloud_tier} time=${hour} cycle=${cycle} audio=${audio_out.label} pad=${if pad.present { pad.path } else { "none" }} dynres=${dynres_on} crates=${phys.crates.len()} WASD + mouse, Shift run, Space jump, E use (sit/drive/talk), F possess, V view, O outfit, P profile, F5 save, F9 load, Esc mouse lock, Q quit\n")?
+    out("play ${win.w}x${win.h} adapter=\"${gpu.adapter_label}\" msaa=${gpu.msaa_count} present=${gpu.present_label} tris=${tris} npcs=${world.npcs.len()} quests=${quests.quests.len()} quest-errors=${quests.errors.len()} lights=${light_count} clouds=${cloud_tier_label(cloud_tier)} time=${hour} cycle=${cycle} audio=${audio_out.label} pad=${if pad.present { pad.path } else { "none" }} dynres=${dynres_on} crates=${phys.crates.len()} WASD + mouse, Shift run, Space jump, E use (sit/drive/talk), F possess, V view, O outfit, P profile, F5 save, F9 load, Esc mouse lock, Q quit\n")?
     let input = win_input_new()
     let sim = sim_new()
     let frames: u64 = 0
@@ -2220,7 +2220,7 @@ pub fn play_loop(doc: StampDoc, tile: TerrainTile, w: u64,
         input.save_game = false
         input.load_game = false
         window_poll(mut win, mut input)
-        pad_merge(pad, mut input)
+        pad_merge(mut pad, mut input)
         if input.toggle_profile {
             profile_on = !profile_on
             input.toggle_profile = false
@@ -2577,7 +2577,7 @@ pub fn play_loop(doc: StampDoc, tile: TerrainTile, w: u64,
         frame_total_ms / frames.to_f64() } else { 0.0 }
     let mode = if max_frames > 0u64 {
         "proof(synthetic-input)" } else { "interactive" }
-    out("play exit mode=${mode} frames=${frames} ticks=${player.ticks} pos=(${player.x},${player.z}) yaw=${player.yaw} dist=${player.dist} npcs=${world.npcs.len()} npc-arrivals=${world.arrivals} pawn=${pawn_controlled_name(pawns)} possesses=${pawns.possesses} mounts=${pawns.mounts} dismounts=${pawns.dismounts} npc-mounts=${pawns.npc_mounts} quests-done=${quest_done_count(quests)}/${quests.quests.len()} quest-events=${quests.events.len()} memories=${quests.memories.len()} frame-mean ${mean} ms p50 ${frame_percentile(frame_times, 0.50)} p95 ${frame_percentile(frame_times, 0.95)} p99 ${frame_percentile(frame_times, 0.99)} frame-worst ${frame_worst_ms} ms present=${gpu.present_label} lights=${light_count} time=${hour} anim-evals=${anim.evals} anim-cache=${anim.cache_uses}/${anim.cache.hits + anim.cache.misses} anim-buckets=${anim.cache.keys.len()} anim-transitions=${play_anim_transitions(anim)} shadow-redraws=${gpu.shadow_redraws} shadow-skips=${gpu.shadow_skips} cluster-assign ${gpu.light_assign_ms} ms ${gpu_breakdown(gpu)} clouds=${cloud_tier} audio=${audio_out.label} audio-blocks=${audio_out.blocks_written} particles=${particles.pos.len()} crates=${phys.crates.len()} joints=${phys.joints} phys-step ${phys.step_ms} ms dynres-scale=${dynres.scale} adapter=\"${gpu.adapter_label}\"\n")?
+    out("play exit mode=${mode} frames=${frames} ticks=${player.ticks} pos=(${player.x},${player.z}) yaw=${player.yaw} dist=${player.dist} npcs=${world.npcs.len()} npc-arrivals=${world.arrivals} pawn=${pawn_controlled_name(pawns)} possesses=${pawns.possesses} mounts=${pawns.mounts} dismounts=${pawns.dismounts} npc-mounts=${pawns.npc_mounts} quests-done=${quest_done_count(quests)}/${quests.quests.len()} quest-events=${quests.events.len()} memories=${quests.memories.len()} frame-mean ${mean} ms p50 ${frame_percentile(frame_times, 0.50)} p95 ${frame_percentile(frame_times, 0.95)} p99 ${frame_percentile(frame_times, 0.99)} frame-worst ${frame_worst_ms} ms present=${gpu.present_label} lights=${light_count} time=${hour} anim-evals=${anim.evals} anim-cache=${anim.cache_uses}/${anim.cache.hits + anim.cache.misses} anim-buckets=${anim.cache.keys.len()} anim-transitions=${play_anim_transitions(anim)} shadow-redraws=${gpu.shadow_redraws} shadow-skips=${gpu.shadow_skips} cluster-assign ${gpu.light_assign_ms} ms ${gpu_breakdown(gpu)} clouds=${cloud_tier_label(cloud_tier)} audio=${audio_out.label} audio-blocks=${audio_out.blocks_written} particles=${particles.pos.len()} crates=${phys.crates.len()} joints=${phys.joints} phys-step ${phys.step_ms} ms dynres-scale=${dynres.scale} adapter=\"${gpu.adapter_label}\"\n")?
     out(prof_report(prof))?
     audio_close(mut audio_out)
     gpu_play_close(move gpu)

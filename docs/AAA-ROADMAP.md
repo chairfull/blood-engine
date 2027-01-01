@@ -43,13 +43,13 @@ lands with its acceptance test measured on R9 + generic build.
 
 | System | Current | AAA gap |
 |---|---|---|
-| Animation/face | **Animation v1: 1D/2D blend trees, additive look/aim, root motion, foot IK + look-at, foot-plant transition solver, ACL-style packing + quantised pose cache (`anim-test`, docs/ANIMATION.md)**; face blending v1 (docs/FACE-HAIR.md) | Authored multi-clip bake, ragdoll, hand/weapon IK; anim + face R9 verdicts owed |
+| Animation/face | **Animation v1: 1D/2D blend trees, additive look/aim, root motion, foot IK + look-at, foot-plant transition solver, ACL-style packing + quantised pose cache (`anim-test`, docs/ANIMATION.md)**; face blending v1 (docs/FACE-HAIR.md); **authored multi-clip bake v5 (idle/walk/run/sit by name), mount pose clips + dialogue gestures + solver entry (docs/ANIMATION.md)** | Ragdoll, hand/weapon IK, play wiring of mount/gesture; anim + face R9 verdicts owed |
 | Hair | 460 cards, strand grooves, **elliptical GGX + shifted KK, deep-opacity approx, card LOD tiers + shell impostor (docs/FACE-HAIR.md)** | True deep opacity maps, guide/wisp strand skinning, per-instance hair in play, hair shadows |
 | Lighting | Lighting v1: 3 cascades + static cache/stagger, clustered point/spot/area (256, CPU froxels), day/night, sky-probe ambient (docs/LIGHTING.md) | GI probes, volumetrics, shadowed spots, true LTC tables, albedo set relight |
 | Materials | PBR v1: MR/normal/AO maps + slots/bank, GGX + procedural env, shot-pbr grid (docs/PBR.md) | BC7 bake, per-material residency, anisotropy, SSS, decals |
 | Streaming | Cells v1: 4x4x2 regions, budget tiers FULL/HLOD/evict, bake-on-demand, portal prefetch+swap (`stream-test`, docs/STREAMING.md) | **Streaming everything**: async bake/upload, portal stencil, texture streaming, nav/physics per cell, no loading bars |
 | Geometry | Whole meshes, per-instance draws | **Nanite-lite clusters** (docs/NANITE.md): v1 CPU partition/LOD/select landed; GPU cull + indirect + DAG cut gated on R9 dense-scene bench |
-| Pawn/mount | Pawn v1: controller possesses any pawn (capsule/NPC/cart/seat), one mount verb chair/bed/vehicle, NPC sits (docs/PAWN.md) | Sit/lie/drive clips+IK, multi-seat, vehicle dynamics, AI driving |
+| Pawn/mount | Pawn v1: controller possesses any pawn (capsule/NPC/cart/seat), one mount verb chair/bed/vehicle, NPC sits (docs/PAWN.md) | Play wiring of sit/lie/drive clips (core landed), multi-seat, vehicle dynamics, AI driving |
 | NPC root | Brains v1 + depth v1: types (worker/guard/social), memory, relationships, dialogue (`npc-test`, docs/SYSTEMS.md) | Dialogue trees, jobs beyond post, per-game type data, R9 census |
 | Quest | Quest v1: event bus, data quest documents (fetch+witness), storylets, witness memory (`quest-test`, docs/QUEST.md) | Dialogue trees, save, HTN execution |
 | Cinematics | Volumes v1: sphere/box areas enter/exit/stay, look-at cone+dwell, pad/sign demo in play (docs/QUEST.md) | Actor staging verbs, bark/dialogue presentation depth |

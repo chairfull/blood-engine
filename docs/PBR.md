@@ -42,7 +42,7 @@ image.
 roughness / metallic / normal-scale / ao-strength f64 + four
 slot i32). New sections: texture-bank headers (32 B each:
 w/h/channels/format u32, offset/len u64; format 0 = RGBA8
-raw, 1 = BC7 reserved) and bank pixels (RGBA8 concatenated).
+raw, 1 = BC7 mip chain, channels = mip count) and bank pixels.
 The v2 single-texture section is written empty; the loader
 rebuilds `tex_*` from the primary slot. **v2 files still
 load** (factors/slots synthesise: metal 0, one-image bank),
@@ -50,8 +50,8 @@ so the shipped `assets/*.atrium-asset` stay valid; unknown
 bank pixel formats reject the file rather than misread it.
 Details: docs/BAKE.md.
 
-Bake size is the honest cost: bank pixels are raw RGBA8
-until BC7 lands, so a fully-mapped character bakes large.
+Bank pixels are BC7 mip chains (docs/TEXSTREAM.md):
+~4x smaller than raw RGBA8 at equal mip coverage.
 `bake` prints materials, per-slot map counts, bank images
 and bank bytes beside src → baked bytes, so the cost is
 never silent. Measured numbers below.

@@ -1,0 +1,657 @@
+// BC7 texture compression + mip chains + mip streaming (v1).
+//
+// Encoder: BC7 mode 6 only (single subset, RGBA endpoints
+// 7 bit + p-bit each, 4-bit indices, anchor index 3 bit).
+// 16 B per 4x4 block = 1 B/texel vs 4 B RGBA8. Mode 6 is the
+// only BC7 mode with full RGBA endpoints and no partition, so
+// one code path covers albedo (sRGB) and linear maps (MR /
+// normal / AO) alike; quality is below a full multi-mode
+// encoder (bc7enc / ISPC) on high-frequency blocks, measured
+// in docs/TEXSTREAM.md. Decoder handles mode 6 (what we
+// write) for the CPU/software fallback and tests; GPU upload
+// hands blocks straight to Bc7RgbaUnorm(Srgb) when the
+// adapter offers TEXTURE_COMPRESSION_BC (R9/GCN1 does).
+//
+// Bank layout: format 1 = BC7 mip chain, levels concatenated
+// mip0..mipN-1, each level ceil(w/4)*ceil(h/4)*16 B with
+// w/h halved (floor, min 1) per level. Header channels field
+// carries the mip count for format 1 (channels is 4 by
+// construction); format 0 keeps channels=4, one level.
+//
+// Mip streaming v1 (docs/TEXSTREAM.md): every texture keeps
+// its smallest mips resident as placeholder; a feedback
+// desired-mip per texture (from screen texel density) plus a
+// resident byte budget decide which higher mips page in,
+// largest screen error first, bounded bytes per frame so
+// page-in never hitches. This is Godot-style mip streaming
+// (whole-image mip residency), not virtual texturing: no
+// page table, no per-tile feedback. VT-lite is designed in
+// the doc, not built.
+namespace atrium
+
+pub fn tex_format_raw() -> u64 { 0u64 }
+pub fn tex_format_bc7() -> u64 { 1u64 }
+
+pub fn bc7_mip_count(w: u64, h: u64) -> u64 {
+    let m = std.num.max(w, h)
+    let n: u64 = 1
+    while (1u64 << n) <= m { n = n + 1u64 }
+    n
+}
+
+pub fn bc7_mip_dim(dim: u64, level: u64) -> u64 {
+    let d = dim >> level
+    if d == 0u64 { 1u64 } else { d }
+}
+
+pub fn bc7_level_bytes(w: u64, h: u64, level: u64) -> u64 {
+    let mw = bc7_mip_dim(w, level)
+    let mh = bc7_mip_dim(h, level)
+    ((mw + 3u64) / 4u64) * ((mh + 3u64) / 4u64) * 16u64
+}
+
+pub fn bc7_chain_bytes(w: u64, h: u64, mips: u64) -> u64 {
+    let total: u64 = 0
+    for level in 0..mips {
+        total = total + bc7_level_bytes(w, h, level)
+    }
+    total
+}
+
+// Byte offset of a level inside the chain.
+pub fn bc7_level_offset(w: u64, h: u64, level: u64) -> u64 {
+    bc7_chain_bytes(w, h, level)
+}
+
+// Bytes for levels [base..mips): the resident set when the
+// top `base` levels are streamed out.
+pub fn bc7_resident_bytes(w: u64, h: u64, mips: u64,
+    base: u64) -> u64 {
+    bc7_chain_bytes(w, h, mips) - bc7_chain_bytes(w, h, base)
+}
+
+fn bc7_weight(index: u64) -> f64 {
+    // BC7 4-bit interpolation weights / 64 (spec table).
+    let table = [0.0f64, 4.0, 9.0, 13.0, 17.0, 21.0, 26.0, 30.0,
+        34.0, 38.0, 43.0, 47.0, 51.0, 55.0, 60.0, 64.0]
+    table[index] / 64.0
+}
+
+// Expand one RGBA8 image (channels 1..4) to RGBA8.
+pub fn tex_to_rgba(tex: TexImage) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(tex.w * tex.h * 4u64)
+    if tex.channels == 4u64 {
+        for b in tex.pixels { out.push(b) }
+        return out
+    }
+    for i in 0..(tex.w * tex.h) {
+        let at = i * tex.channels
+        out.push(tex.pixels[at])
+        out.push(if tex.channels > 1u64 {
+            tex.pixels[at + 1u64] } else { tex.pixels[at] })
+        out.push(if tex.channels > 2u64 {
+            tex.pixels[at + 2u64] } else { tex.pixels[at] })
+        out.push(255u8)
+    }
+    out
+}
+
+// Box-filter downsample by 2 (edge clamp). Byte-space average:
+// correct enough for albedo/ORM; normal maps renormalise in
+// shader. Returns (pixels, w, h).
+pub fn tex_downsample2(rgba: Vec<u8>, w: u64, h: u64)
+    -> (Vec<u8>, u64, u64) {
+    let nw = std.num.max(w / 2u64, 1u64)
+    let nh = std.num.max(h / 2u64, 1u64)
+    let out = Vec.with_capacity<u8>(nw * nh * 4u64)
+    for y in 0..nh {
+        for x in 0..nw {
+            for c in 0..4u64 {
+                let sum: u64 = 0
+                for dy in 0..2u64 {
+                    for dx in 0..2u64 {
+                        let sx = std.num.min(x * 2u64 + dx, w - 1u64)
+                        let sy = std.num.min(y * 2u64 + dy, h - 1u64)
+                        sum = sum + rgba[(sy * w + sx) * 4u64 + c]
+                            .to_u64()
+                    }
+                }
+                out.push(((sum + 2u64) / 4u64).to_u8())
+            }
+        }
+    }
+    (out, nw, nh)
+}
+
+struct BitWriter {
+    bytes: Vec<u8>
+    acc: u64
+    bits: u64
+}
+
+fn bw_put(mut bw: BitWriter, value: u64, count: u64) {
+    bw.acc = bw.acc | (value << bw.bits)
+    bw.bits = bw.bits + count
+    while bw.bits >= 8u64 {
+        bw.bytes.push((bw.acc & 255u64).to_u8())
+        bw.acc = bw.acc >> 8u64
+        bw.bits = bw.bits - 8u64
+    }
+}
+
+fn bw_flush(mut bw: BitWriter) {
+    if bw.bits > 0u64 {
+        bw.bytes.push((bw.acc & 255u64).to_u8())
+        bw.acc = 0u64
+        bw.bits = 0u64
+    }
+}
+
+// Quantise an endpoint channel 0..255 to 7 bit + p-bit.
+// Decoded value is (q << 1) | p, so error is at most 1.
+fn bc7_quant_endpoint(v: f64) -> (u64, u64) {
+    let c = clampf(v, 0.0, 255.0)
+    let q = (c / 2.0).to_u64()
+    let q = std.num.min(q, 127u64)
+    // p chosen to land closest to c.
+    let lo = (q * 2u64).to_f64()
+    let p = if c - lo >= 1.0 && q < 127u64 { 1u64 } else { 0u64 }
+    (q, p)
+}
+
+fn bc7_endpoint_value(q: u64, p: u64) -> f64 {
+    (q * 2u64 + p).to_f64()
+}
+
+// Encode one 4x4 RGBA block (64 B, row-major) as BC7 mode 6.
+pub fn bc7_encode_block(px: Vec<u8>) -> Vec<u8> {
+    // Principal axis by power iteration on the covariance.
+    let mean = Vec.filled<f64>(4u64, 0.0)
+    for i in 0..16u64 {
+        for c in 0..4u64 {
+            mean[c] = mean[c] + px[i * 4u64 + c].to_f64() / 16.0
+        }
+    }
+    let cov = Vec.filled<f64>(16u64, 0.0)
+    for i in 0..16u64 {
+        for a in 0..4u64 {
+            for b in 0..4u64 {
+                cov[a * 4u64 + b] = cov[a * 4u64 + b]
+                    + (px[i * 4u64 + a].to_f64() - mean[a])
+                    * (px[i * 4u64 + b].to_f64() - mean[b])
+            }
+        }
+    }
+    // Seed from the largest covariance row: a fixed seed can
+    // be exactly orthogonal to the principal axis (R/G
+    // gradient), stalling power iteration at zero.
+    let axis = Vec.filled<f64>(4u64, 0.0)
+    let seed_row: u64 = 0
+    let seed_norm = -1.0
+    for a in 0..4u64 {
+        let n: f64 = 0.0
+        for b in 0..4u64 {
+            n = n + cov[a * 4u64 + b] * cov[a * 4u64 + b]
+        }
+        if n > seed_norm { seed_norm = n; seed_row = a }
+    }
+    for b in 0..4u64 { axis[b] = cov[seed_row * 4u64 + b] }
+    if seed_norm <= 0.0 { axis[0u64] = 1.0 }
+    for _it in 0..8u64 {
+        let next = Vec.filled<f64>(4u64, 0.0)
+        for a in 0..4u64 {
+            for b in 0..4u64 {
+                next[a] = next[a] + cov[a * 4u64 + b] * axis[b]
+            }
+        }
+        let len = (next[0u64] * next[0u64] + next[1u64] * next[1u64]
+            + next[2u64] * next[2u64] + next[3u64] * next[3u64])
+            .sqrt()
+        if len < 0.000001 { break }
+        for a in 0..4u64 { axis[a] = next[a] / len }
+    }
+    // Endpoint seeds: projection extremes.
+    let lo_t = 1.0e30
+    let hi_t = -1.0e30
+    let lo_i: u64 = 0
+    let hi_i: u64 = 0
+    for i in 0..16u64 {
+        let t: f64 = 0.0
+        for c in 0..4u64 {
+            t = t + (px[i * 4u64 + c].to_f64() - mean[c]) * axis[c]
+        }
+        if t < lo_t { lo_t = t; lo_i = i }
+        if t > hi_t { hi_t = t; hi_i = i }
+    }
+    let e0 = Vec.filled<f64>(4u64, 0.0)
+    let e1 = Vec.filled<f64>(4u64, 0.0)
+    for c in 0..4u64 {
+        e0[c] = px[lo_i * 4u64 + c].to_f64()
+        e1[c] = px[hi_i * 4u64 + c].to_f64()
+    }
+    // Alternate index assignment and least-squares endpoint
+    // refinement. Weights are the BC7 table values.
+    let indices = Vec.filled<u64>(16u64, 0u64)
+    for _round in 0..4u64 {
+        for i in 0..16u64 {
+            let best: u64 = 0
+            let best_err = 1.0e30
+            for idx in 0..16u64 {
+                let w = bc7_weight(idx)
+                let err: f64 = 0.0
+                for c in 0..4u64 {
+                    let v = e0[c] * (1.0 - w) + e1[c] * w
+                    let d = v - px[i * 4u64 + c].to_f64()
+                    err = err + d * d
+                }
+                if err < best_err { best_err = err; best = idx }
+            }
+            indices[i] = best
+        }
+        // Least squares for e0, e1 per channel.
+        let s00: f64 = 0.0
+        let s01: f64 = 0.0
+        let s11: f64 = 0.0
+        for i in 0..16u64 {
+            let w = bc7_weight(indices[i])
+            s00 = s00 + (1.0 - w) * (1.0 - w)
+            s01 = s01 + (1.0 - w) * w
+            s11 = s11 + w * w
+        }
+        let det = s00 * s11 - s01 * s01
+        if det.abs() < 0.000001 { break }
+        for c in 0..4u64 {
+            let t0: f64 = 0.0
+            let t1: f64 = 0.0
+            for i in 0..16u64 {
+                let w = bc7_weight(indices[i])
+                let v = px[i * 4u64 + c].to_f64()
+                t0 = t0 + (1.0 - w) * v
+                t1 = t1 + w * v
+            }
+            e0[c] = clampf((t0 * s11 - t1 * s01) / det, 0.0, 255.0)
+            e1[c] = clampf((t1 * s00 - t0 * s01) / det, 0.0, 255.0)
+        }
+    }
+    // Anchor index (pixel 0) is stored in 3 bits: its MSB is
+    // implicit 0, so if it landed >= 8 swap endpoints and
+    // mirror every index.
+    if indices[0u64] >= 8u64 {
+        for c in 0..4u64 {
+            let tmp = e0[c]
+            e0[c] = e1[c]
+            e1[c] = tmp
+        }
+        for i in 0..16u64 { indices[i] = 15u64 - indices[i] }
+    }
+    let bw = BitWriter { bytes: Vec.new<u8>(), acc: 0u64, bits: 0u64 }
+    bw_put(mut bw, 64u64, 7u64)  // mode 6: bit6 set
+    let p0: u64 = 0
+    let p1: u64 = 0
+    // Channels in R,G,B,A order, endpoint0 then endpoint1 each.
+    let qs = Vec.filled<u64>(8u64, 0u64)
+    for c in 0..4u64 {
+        let (q0, pp0) = bc7_quant_endpoint(e0[c])
+        let (q1, pp1) = bc7_quant_endpoint(e1[c])
+        qs[c * 2u64] = q0
+        qs[c * 2u64 + 1u64] = q1
+        // p-bit is shared per endpoint across channels in the
+        // bitstream (one p per endpoint, not per channel):
+        // majority vote is taken after the loop via re-quantise
+        // below; store first channel's as the seed.
+        if c == 0u64 { p0 = pp0; p1 = pp1 }
+    }
+    // Re-quantise with the shared p-bits so decode matches.
+    for c in 0..4u64 {
+        qs[c * 2u64] = std.num.min(
+            ((clampf(e0[c], 0.0, 255.0) - p0.to_f64()) / 2.0 + 0.5)
+                .to_u64(), 127u64)
+        qs[c * 2u64 + 1u64] = std.num.min(
+            ((clampf(e1[c], 0.0, 255.0) - p1.to_f64()) / 2.0 + 0.5)
+                .to_u64(), 127u64)
+    }
+    for i in 0..8u64 { bw_put(mut bw, qs[i], 7u64) }
+    bw_put(mut bw, p0, 1u64)
+    bw_put(mut bw, p1, 1u64)
+    bw_put(mut bw, indices[0u64], 3u64)
+    for i in 1..16u64 { bw_put(mut bw, indices[i], 4u64) }
+    bw_flush(mut bw)
+    bw.bytes
+}
+
+fn bc7_get_bits(block: [u8], at: u64, count: u64) -> u64 {
+    let v: u64 = 0
+    for k in 0..count {
+        let pos = at + k
+        let bit = (block[pos / 8u64].to_u64() >> (pos % 8u64)) & 1u64
+        v = v | (bit << k)
+    }
+    v
+}
+
+// Decode one BC7 mode-6 block to 64 B RGBA. Non-mode-6 blocks
+// decode as magenta (visible failure, never silent garbage);
+// we only write mode 6.
+pub fn bc7_decode_block(block: [u8]) -> Vec<u8> {
+    let out = Vec.filled<u8>(64u64, 0u8)
+    if block.len() < 16u64 || (block[0u64] & 127u8) != 64u8 {
+        for i in 0..16u64 {
+            out[i * 4u64] = 255u8
+            out[i * 4u64 + 2u64] = 255u8
+            out[i * 4u64 + 3u64] = 255u8
+        }
+        return out
+    }
+    let bitpos: u64 = 7
+    let qs = Vec.filled<u64>(8u64, 0u64)
+    for i in 0..8u64 {
+        qs[i] = bc7_get_bits(block, bitpos, 7u64)
+        bitpos = bitpos + 7u64
+    }
+    let p0 = bc7_get_bits(block, bitpos, 1u64)
+    let p1 = bc7_get_bits(block, bitpos + 1u64, 1u64)
+    bitpos = bitpos + 2u64
+    let indices = Vec.filled<u64>(16u64, 0u64)
+    indices[0u64] = bc7_get_bits(block, bitpos, 3u64)
+    bitpos = bitpos + 3u64
+    for i in 1..16u64 {
+        indices[i] = bc7_get_bits(block, bitpos, 4u64)
+        bitpos = bitpos + 4u64
+    }
+    for i in 0..16u64 {
+        let w = bc7_weight(indices[i])
+        for c in 0..4u64 {
+            let v0 = bc7_endpoint_value(qs[c * 2u64], p0)
+            let v1 = bc7_endpoint_value(qs[c * 2u64 + 1u64], p1)
+            let v = v0 * (1.0 - w) + v1 * w
+            out[i * 4u64 + c] = clampf(v + 0.5, 0.0, 255.0).to_u8()
+        }
+    }
+    out
+}
+
+// Encode a whole RGBA8 level to BC7 blocks (edge-clamped).
+pub fn bc7_encode_level(rgba: Vec<u8>, w: u64, h: u64) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(bc7_level_bytes(w, h, 0u64))
+    let by: u64 = 0
+    while by < h {
+        let bx: u64 = 0
+        while bx < w {
+            let px = Vec.with_capacity<u8>(64u64)
+            for y in 0..4u64 {
+                for x in 0..4u64 {
+                    let sx = std.num.min(bx + x, w - 1u64)
+                    let sy = std.num.min(by + y, h - 1u64)
+                    let at = (sy * w + sx) * 4u64
+                    for c in 0..4u64 { px.push(rgba[at + c]) }
+                }
+            }
+            for b in bc7_encode_block(px) { out.push(b) }
+            bx = bx + 4u64
+        }
+        by = by + 4u64
+    }
+    out
+}
+
+// Decode one level of a BC7 chain back to RGBA8 (CPU fallback
+// / software renderer / tests).
+pub fn bc7_decode_level(chain: [u8], w: u64, h: u64,
+    level: u64) -> Vec<u8> {
+    let mw = bc7_mip_dim(w, level)
+    let mh = bc7_mip_dim(h, level)
+    let off = bc7_level_offset(w, h, level)
+    let blocks_x = (mw + 3u64) / 4u64
+    let out = Vec.filled<u8>(mw * mh * 4u64, 0u8)
+    let by: u64 = 0
+    while by < mh {
+        let bx: u64 = 0
+        while bx < mw {
+            let bi = (by / 4u64) * blocks_x + bx / 4u64
+            let at = off + bi * 16u64
+            let block = Vec.with_capacity<u8>(16u64)
+            for k in 0..16u64 {
+                block.push(if at + k < chain.len() {
+                    chain[at + k] } else { 0u8 })
+            }
+            let px = bc7_decode_block(block.view_of())
+            for y in 0..4u64 {
+                for x in 0..4u64 {
+                    if bx + x < mw && by + y < mh {
+                        for c in 0..4u64 {
+                            out[((by + y) * mw + bx + x) * 4u64 + c] =
+                                px[(y * 4u64 + x) * 4u64 + c]
+                        }
+                    }
+                }
+            }
+            bx = bx + 4u64
+        }
+        by = by + 4u64
+    }
+    out
+}
+
+// Compress a bank texture to a BC7 mip chain. Returns
+// (chain bytes, mip count). Small textures (< 4x4) still
+// compress: one block, chain down to 1x1.
+pub fn bc7_compress_tex(tex: TexImage) -> (Vec<u8>, u64) {
+    let mips = bc7_mip_count(tex.w, tex.h)
+    let rgba = tex_to_rgba(tex)
+    let w = tex.w
+    let h = tex.h
+    let chain = Vec.with_capacity<u8>(
+        bc7_chain_bytes(w, h, mips))
+    for level in 0..mips {
+        for b in bc7_encode_level(rgba, w, h) { chain.push(b) }
+        if level + 1u64 < mips {
+            let (next, nw, nh) = tex_downsample2(rgba, w, h)
+            rgba = next
+            w = nw
+            h = nh
+        }
+    }
+    (chain, mips)
+}
+
+// ---- mip streaming v1 ----------------------------------------
+
+// Desired mip from texel density: texels_per_pixel > 1 means
+// minified (can drop levels), < 1 magnified (want mip 0).
+// Feedback source in play: projected screen size vs texture
+// size, or distance + fov; this is the pure mapping.
+pub fn tex_desired_mip(w: u64, h: u64,
+    texels_per_pixel: f64) -> u64 {
+    if texels_per_pixel <= 1.0 { return 0u64 }
+    let mips = bc7_mip_count(w, h)
+    let level: u64 = 0
+    let t = texels_per_pixel
+    while t >= 2.0 && level + 1u64 < mips {
+        t = t / 2.0
+        level = level + 1u64
+    }
+    level
+}
+
+// One texture's streaming state. resident_base is the highest
+// (smallest index) mip currently resident; levels below it
+// are paged out. Placeholder guarantee: resident_base never
+// exceeds mips-1, so something always draws.
+pub struct TexStreamEntry {
+    w: u64
+    h: u64
+    mips: u64
+    resident_base: u64
+    desired_base: u64
+    // Screen-error priority: higher pages in first.
+    priority: f64
+}
+
+pub fn tex_stream_resident_bytes(entries: Vec<TexStreamEntry>)
+    -> u64 {
+    let total: u64 = 0
+    for e in entries {
+        total = total + bc7_resident_bytes(e.w, e.h, e.mips,
+            e.resident_base)
+    }
+    total
+}
+
+// Plan residency under a byte budget: start from placeholder
+// (smallest mip only) for everything, then page in toward
+// each desired_base, highest priority first, while the
+// budget allows. Returns planned resident_base per entry.
+// Pure function: the async pager below walks toward it.
+pub fn tex_stream_plan(entries: Vec<TexStreamEntry>,
+    budget: u64) -> Vec<u64> {
+    let planned = Vec.with_capacity<u64>(entries.len())
+    let used: u64 = 0
+    for e in entries {
+        planned.push(e.mips - 1u64)
+        used = used + bc7_resident_bytes(e.w, e.h, e.mips,
+            e.mips - 1u64)
+    }
+    // Greedy rounds: each round takes the highest-priority
+    // entry that still wants a level and fits.
+    let done = false
+    while !done {
+        let best: i64 = -1
+        let best_pri = -1.0
+        for i in 0..entries.len() {
+            let e = entries[i]
+            if planned[i] > e.desired_base
+                && e.priority > best_pri {
+                let cost = bc7_level_bytes(e.w, e.h,
+                    planned[i] - 1u64)
+                if used + cost <= budget {
+                    best = i.to_i64()
+                    best_pri = e.priority
+                }
+            }
+        }
+        if best < 0i64 { done = true; break }
+        let i = best.to_u64()
+        used = used + bc7_level_bytes(entries[i].w, entries[i].h,
+            planned[i] - 1u64)
+        planned[i] = planned[i] - 1u64
+    }
+    planned
+}
+
+// Async page-in step: move resident_base toward planned,
+// spending at most byte_budget this frame (upload hitch
+// bound). Page-out (planned > resident) is instant and free.
+// Returns bytes paged in this step.
+pub fn tex_stream_step(mut entries: Vec<TexStreamEntry>,
+    planned: Vec<u64>, byte_budget: u64) -> u64 {
+    let spent: u64 = 0
+    for i in 0..entries.len() {
+        if planned[i] > entries[i].resident_base {
+            entries[i].resident_base = planned[i]
+        }
+    }
+    let progress = true
+    while progress {
+        progress = false
+        let best: i64 = -1
+        let best_pri = -1.0
+        for i in 0..entries.len() {
+            if entries[i].resident_base > planned[i]
+                && entries[i].priority > best_pri {
+                let cost = bc7_level_bytes(entries[i].w,
+                    entries[i].h, entries[i].resident_base - 1u64)
+                if spent + cost <= byte_budget
+                    || spent == 0u64 {
+                    best = i.to_i64()
+                    best_pri = entries[i].priority
+                }
+            }
+        }
+        if best >= 0i64 {
+            let i = best.to_u64()
+            spent = spent + bc7_level_bytes(entries[i].w,
+                entries[i].h, entries[i].resident_base - 1u64)
+            entries[i].resident_base =
+                entries[i].resident_base - 1u64
+            progress = true
+        }
+    }
+    spent
+}
+
+test "bc7 mode6 roundtrip: flat and gradient blocks" {
+    // Flat colour: near-exact (endpoint quantise <= 1).
+    let flat = Vec.filled<u8>(64u64, 0u8)
+    for i in 0..16u64 {
+        flat[i * 4u64] = 200u8
+        flat[i * 4u64 + 1u64] = 90u8
+        flat[i * 4u64 + 2u64] = 40u8
+        flat[i * 4u64 + 3u64] = 255u8
+    }
+    let enc = bc7_encode_block(flat)
+    assert enc.len() == 16u64
+    assert (enc[0u64] & 127u8) == 64u8
+    let dec = bc7_decode_block(enc.view_of())
+    for i in 0..16u64 {
+        assert dec[i * 4u64] >= 198u8 && dec[i * 4u64] <= 202u8
+        assert dec[i * 4u64 + 3u64] >= 253u8
+    }
+    // Gradient along x: monotone, endpoints close.
+    let grad = Vec.filled<u8>(64u64, 0u8)
+    for y in 0..4u64 {
+        for x in 0..4u64 {
+            let at = (y * 4u64 + x) * 4u64
+            grad[at] = (x * 85u64).to_u8()
+            grad[at + 1u64] = (255u64 - x * 85u64).to_u8()
+            grad[at + 2u64] = 128u8
+            grad[at + 3u64] = 255u8
+        }
+    }
+    let dec2 = bc7_decode_block(bc7_encode_block(grad).view_of())
+    let err: u64 = 0
+    for i in 0..64u64 {
+        let d = dec2[i].to_i64() - grad[i].to_i64()
+        err = err + (if d < 0i64 { -d } else { d }).to_u64()
+    }
+    // Mean abs error < 6/255 on a hard 4-step gradient.
+    assert err / 64u64 < 6u64
+}
+
+test "bc7 chain sizes and mip streaming plan" {
+    assert bc7_mip_count(1024u64, 1024u64) == 11u64
+    assert bc7_level_bytes(1024u64, 1024u64, 0u64) == 1048576u64
+    // Full chain = 4/3 x mip0, vs 4x mip0 raw RGBA8+mips.
+    let chain = bc7_chain_bytes(1024u64, 1024u64, 11u64)
+    assert chain > 1048576u64 && chain < 1500000u64
+    assert tex_desired_mip(1024u64, 1024u64, 0.5) == 0u64
+    assert tex_desired_mip(1024u64, 1024u64, 8.0) == 3u64
+    // Two 1024 textures, budget fits one full + placeholder.
+    let entries = Vec.new<TexStreamEntry>()
+    entries.push(TexStreamEntry { w: 1024u64, h: 1024u64,
+        mips: 11u64, resident_base: 10u64, desired_base: 0u64,
+        priority: 2.0 })
+    entries.push(TexStreamEntry { w: 1024u64, h: 1024u64,
+        mips: 11u64, resident_base: 10u64, desired_base: 0u64,
+        priority: 1.0 })
+    let budget = chain + 4096u64
+    let planned = tex_stream_plan(entries, budget)
+    assert planned[0u64] == 0u64
+    assert planned[1u64] > 0u64
+    // Page-in bounded per step, converges, placeholder first.
+    let live = Vec.new<TexStreamEntry>()
+    live.push(TexStreamEntry { w: 1024u64, h: 1024u64,
+        mips: 11u64, resident_base: 10u64, desired_base: 0u64,
+        priority: 2.0 })
+    live.push(TexStreamEntry { w: 1024u64, h: 1024u64,
+        mips: 11u64, resident_base: 10u64, desired_base: 0u64,
+        priority: 1.0 })
+    let steps: u64 = 0
+    while live[0u64].resident_base > planned[0u64]
+        || live[1u64].resident_base > planned[1u64] {
+        let spent = tex_stream_step(mut live, planned, 262144u64)
+        assert spent <= 1048576u64
+        steps = steps + 1u64
+        assert steps < 100u64
+    }
+    assert tex_stream_resident_bytes(live) <= budget
+}

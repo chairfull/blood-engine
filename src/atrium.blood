@@ -14,11 +14,15 @@
 //   atrium play --world large   4x doc on streamed cells +
 //                               horizon ring (~1.9 km visible)
 //   atrium bench-cloud          volumetric cloud bench (cloud.blood)
+//   atrium bench-texstream [asset]  BC7 bank + mip streaming
+//                               memory/quality (TEXSTREAM.md)
 //   atrium replay [script|-] [doc]      headless input proof
 //   atrium stream-test [doc]  streaming cells proof (STREAMING.md)
 //   atrium play --stream  streamed cells + portal demo
 //   atrium bench-cluster [asset] [n]  Nanite-lite clusters/LOD
 //                               CPU select (docs/NANITE.md)
+//   atrium bench-cluster-gpu [asset] [n] [frames] [dist] [hiz]
+//                               compute cull + indirect arms
 //   atrium shot-cluster [path] [asset] [dist]  selected clusters,
 //                               debug colours, software render
 //   atrium shot-pbr [path] [w] [h] [gpu|sw]  material grid demo
@@ -277,7 +281,7 @@ pub fn main() fails { std.sys.IoError } {
     provide { std.Unsafe } {
      provide { std.sys.Host } {
        provide { bgpu.Gpu, std.Log.Null } {
-        provide { X11Lib, AudioLib } {
+        provide { X11Lib, AudioLib, WlLib, PadLib } {
         let args = std.os.args()
         let verb = if args.len() > 0u64 { args[0u64] } else { "help" }
         if verb == "shot" {
@@ -300,6 +304,12 @@ pub fn main() fails { std.sys.IoError } {
             let data = std.sys.Fs.read(asset)?
             let t0 = std.perf.now_ns()
             let model = gltf_parse(data)
+            let anim_added: u64 = 0
+            for ai in 4u64..args.len() {
+                let anim_data = std.sys.Fs.read(args[ai])?
+                anim_added = anim_added
+                    + gltf_add_animations(mut model, anim_data)
+            }
             let parse_ms = (std.perf.now_ns() - t0).to_f64() / 1000000.0
             if backend == "gpu" {
                 let joint_frames = Vec.new<Vec<Mat4>>()
@@ -351,6 +361,12 @@ pub fn main() fails { std.sys.IoError } {
             if atlas != "-" {
                 let atlas_data = std.sys.Fs.read(atlas)?
                 tex_ok = gltf_set_external_texture(mut model, atlas_data)
+            }
+            let anim_added: u64 = 0
+            for ai in 4u64..args.len() {
+                let anim_data = std.sys.Fs.read(args[ai])?
+                anim_added = anim_added
+                    + gltf_add_animations(mut model, anim_data)
             }
             let parse_ms = (std.perf.now_ns() - t0).to_f64() / 1000000.0
             if backend == "gpu" {
@@ -445,6 +461,8 @@ pub fn main() fails { std.sys.IoError } {
             out("bench-gltf ${n} frames 960x540 software: skin mean ${skin_total / n.to_f64()} ms, char-render mean ${render_total / n.to_f64()} ms (checksum ${checksum})\n")?
         } else if verb == "bake" {
             // bake [in.glb] [atlas|-] [out.atrium-asset]
+            // [anim.glb ...] -- extra animation-only GLBs
+            // append their named clips to the authored set
             let asset = if args.len() > 1u64 { args[1u64] } else { "assets/CesiumMan.glb" }
             let atlas = if args.len() > 2u64 { args[2u64] } else { "-" }
             let out_path = if args.len() > 3u64 { args[3u64] } else { "asset.atrium-asset" }
@@ -458,6 +476,12 @@ pub fn main() fails { std.sys.IoError } {
                 src_bytes = src_bytes + atlas_data.len()
                 tex_ok = gltf_set_external_texture(mut model, atlas_data)
             }
+            let anim_added: u64 = 0
+            for ai in 4u64..args.len() {
+                let anim_data = std.sys.Fs.read(args[ai])?
+                anim_added = anim_added
+                    + gltf_add_animations(mut model, anim_data)
+            }
             let parse_ms = (std.perf.now_ns() - t0).to_f64() / 1000000.0
             let t1 = std.perf.now_ns()
             let bytes = asset_bake(model)
@@ -465,7 +489,7 @@ pub fn main() fails { std.sys.IoError } {
             std.sys.Fs.write_atomic(out_path, bytes.view_of())?
             let (map_base, map_mr, map_normal, map_ao)
                 = model_map_counts(model)
-            out("bake ${out_path} from ${asset} atlas=${atlas} tex_ok=${tex_ok} verts=${model.positions.len()} tris=${model.indices.len() / 3u64} joints=${model.skin_joints.len()} morphs=${model.morph_count} morph-entries=${model.morph_verts.len()} materials=${model.mat_colors.len()} maps base=${map_base} mr=${map_mr} normal=${map_normal} ao=${map_ao} bank-images=${model.textures.len()} bank-bytes=${model_bank_bytes(model)} tex=${model.tex_w}x${model.tex_h} src ${src_bytes} bytes -> baked ${bytes.len()} bytes parse ${parse_ms} ms bake-write ${bake_ms} ms\n")?
+            out("bake ${out_path} from ${asset} atlas=${atlas} tex_ok=${tex_ok} verts=${model.positions.len()} tris=${model.indices.len() / 3u64} joints=${model.skin_joints.len()} clips=${model.clips.len()} anim-added=${anim_added} morphs=${model.morph_count} morph-entries=${model.morph_verts.len()} materials=${model.mat_colors.len()} maps base=${map_base} mr=${map_mr} normal=${map_normal} ao=${map_ao} bank-images=${model.textures.len()} bank-bytes=${model_bank_bytes(model)} tex=${model.tex_w}x${model.tex_h} src ${src_bytes} bytes -> baked ${bytes.len()} bytes parse ${parse_ms} ms bake-write ${bake_ms} ms\n")?
         } else if verb == "shot-baked" {
             // shot-baked [path] [asset] [atlas|-] [yaw] [mode] [w] [h]
             // Same framing as shot-studio; asset may be .glb or
@@ -722,11 +746,8 @@ pub fn main() fails { std.sys.IoError } {
                     ai = ai + 2u64
                 } else if a == "--clouds"
                     && ai + 1u64 < args.len() {
-                    cloud_tier = if args[ai + 1u64] == "off" {
-                        99u64
-                    } else if args[ai + 1u64] == "med" {
-                        1u64
-                    } else { 0u64 }
+                    cloud_tier = cloud_tier_parse(
+                        args[ai + 1u64])
                     ai = ai + 2u64
                 } else if a == "--time"
                     && ai + 1u64 < args.len() {
@@ -1122,6 +1143,62 @@ pub fn main() fails { std.sys.IoError } {
                 } else { 0.0 }
                 out("  dist=${d} m instances=${n} levels[${hist}] kept-clusters=${kept_clusters} kept-tris=${kept_tris} (${pct}% of L0-all ${baseline_tris}) culled frustum=${culled_frustum} cone=${culled_cone} select mean ${select_ms} ms/${n} instances (checksum ${checksum})\n")?
             }
+        } else if verb == "bench-cluster-gpu" {
+            // bench-cluster-gpu [asset] [n] [frames] [dist]
+            // [hiz 0|1]: Nanite-lite GPU path (docs/NANITE.md
+            // v2). Arms all/cpu/gpu, same grid scene/camera,
+            // 1920x1080, MSAA off (sampleable depth for Hi-Z).
+            let asset = if args.len() > 1u64 { args[1u64] }
+                else { "assets/CesiumMan.glb" }
+            let count = if args.len() > 2u64 {
+                parse_u64(args[2u64]) } else { 200u64 }
+            let n = if count == 0u64 { 200u64 } else { count }
+            let frames = if args.len() > 3u64 {
+                parse_u64(args[3u64]) } else { 30u64 }
+            let dist = if args.len() > 4u64 {
+                parse_f64(args[4u64]) } else { 25.0 }
+            let hiz_on = if args.len() > 5u64 {
+                args[5u64] != "0" } else { true }
+            let (model, load_ms) = load_any(asset, "-")?
+            let t0 = std.perf.now_ns()
+            let mesh = cluster_build(model.positions,
+                model.indices)
+            let build_ms = (std.perf.now_ns() - t0).to_f64()
+                / 1000000.0
+            let cols_f = n.to_f64().sqrt().ceil()
+            let cols = if cols_f < 1.0 { 1u64 }
+                else { cols_f.to_u64() }
+            let spacing = std.num.max(mesh.radius * 2.3, 1.0)
+            let offsets = Vec.new<V3>()
+            for i in 0..n {
+                let gx = (i % cols).to_f64()
+                    - (cols - 1u64).to_f64() * 0.5
+                let gz = (i / cols).to_f64()
+                    - (cols - 1u64).to_f64() * 0.5
+                offsets.push(v3(gx * spacing, 0.0,
+                    gz * spacing))
+            }
+            let cam = camera_look(
+                v3(0.0, mesh.center.y + dist * 0.35, dist),
+                v3(0.0, mesh.center.y, 0.0), 38.0, 1080u64)
+            let result = try {
+                cluster_gpu_bench(mesh, offsets, cam,
+                    1920u64, 1080u64,
+                    if frames == 0u64 { 30u64 } else { frames },
+                    hiz_on)?
+            } catch {
+                e => {
+                    out("gpu unavailable: ${e.message}\n")?
+                    return
+                }
+            }
+            out("bench-cluster-gpu ${asset} n=${n} dist=${dist} hiz=${hiz_on} indirect-count=${result.indirect_count} 1920x1080 adapter=\"${result.adapter}\" load ${load_ms} ms cluster-build ${build_ms} ms setup ${result.setup_ms} ms\n")?
+            for arm in result.arms {
+                out("  arm=${arm.name} work=${arm.work_items} visible=${arm.visible} culled frustum=${arm.culled_frustum} cone=${arm.culled_cone} hiz=${arm.culled_hiz} tris=${arm.tris_visible} frame-mean ${arm.frame_ms} ms (encode ${arm.encode_ms} + wait ${arm.wait_ms}) cpu-select ${arm.cpu_ms} ms\n")?
+            }
+            std.sys.Fs.write_atomic("bench-cluster-gpu.png",
+                result.png.view_of())?
+            out("  shot=bench-cluster-gpu.png ${result.png.len()} bytes\n")?
         } else if verb == "shot-cluster" {
             // shot-cluster [path] [asset] [dist]
             // Selected clusters in debug colours via the dynamic
@@ -1434,6 +1511,97 @@ pub fn main() fails { std.sys.IoError } {
             }
             out("profile frames=${frames} particles=${pool.pos.len()} voices=${audio_active_count(mixer)}\n")?
             out(prof_report(prof))?
+        } else if verb == "bench-texstream" {
+            // bench-texstream [asset.glb|.atrium-asset]:
+            // BC7 bank shrink, encode cost, decode error, and
+            // mip-streaming residency vs desired mip under
+            // budgets. Acceptance bench for docs/TEXSTREAM.md.
+            let asset = if args.len() > 1u64 { args[1u64] }
+                else { "assets/mpfb_female.glb" }
+            let data = std.sys.Fs.read(asset)?
+            let model = if asset.len() > 13u64
+                && asset[asset.len() - 13u64..] == ".atrium-asset" {
+                match asset_load(data.view_of()) {
+                    Option.Some(m) => m,
+                    Option.None => gltf_parse(data),
+                }
+            } else { gltf_parse(data) }
+            let raw_total: u64 = 0
+            let bc7_total: u64 = 0
+            let entries = Vec.new<TexStreamEntry>()
+            for tex in model.textures {
+                let raw = tex.w * tex.h * 4u64
+                let mips = bc7_mip_count(tex.w, tex.h)
+                let chain = bc7_chain_bytes(tex.w, tex.h, mips)
+                raw_total = raw_total + raw
+                bc7_total = bc7_total + chain
+                entries.push(TexStreamEntry {
+                    w: tex.w, h: tex.h, mips: mips,
+                    resident_base: mips - 1u64,
+                    desired_base: 0u64, priority: 1.0 })
+                out("tex ${tex.w}x${tex.h} mips=${mips} raw-rgba8=${raw} bc7-chain=${chain} ratio=${raw.to_f64() / chain.to_f64()}\n")?
+            }
+            let t0 = std.perf.now_ns()
+            let baked = asset_bake(model)
+            let bake_ms = (std.perf.now_ns() - t0).to_f64()
+                / 1000000.0
+            // Decode error on the largest texture, mip0.
+            let mae = 0.0
+            let big: i64 = -1
+            let big_area: u64 = 0
+            for i in 0..model.textures.len() {
+                let area = model.textures[i].w
+                    * model.textures[i].h
+                if area > big_area {
+                    big_area = area
+                    big = i.to_i64()
+                }
+            }
+            if big >= 0i64 {
+                let tex = model.textures[big.to_u64()]
+                let (chain, _m) = if tex.format
+                    == tex_format_bc7() {
+                    (tex.pixels.clone(), tex.mips)
+                } else { bc7_compress_tex(tex) }
+                let dec = bc7_decode_level(chain.view_of(),
+                    tex.w, tex.h, 0u64)
+                let src = if tex.format == tex_format_bc7() {
+                    dec.clone()
+                } else { tex_to_rgba(tex) }
+                let err: u64 = 0
+                for i in 0..src.len() {
+                    let d = dec[i].to_i64() - src[i].to_i64()
+                    err = err + (if d < 0i64 { -d } else { d })
+                        .to_u64()
+                }
+                mae = err.to_f64() / src.len().to_f64()
+            }
+            out("bench-texstream ${asset} textures=${model.textures.len()} raw-bank=${raw_total} bc7-bank=${bc7_total} shrink=${raw_total.to_f64() / std.num.max(bc7_total, 1u64).to_f64()}x baked-file=${baked.len()} bake-ms=${bake_ms} decode-mae=${mae}\n")?
+            for budget_mb in [4u64, 16u64, 64u64, 256u64] {
+                let budget = budget_mb * 1048576u64
+                let planned = tex_stream_plan(entries, budget)
+                let live = Vec.new<TexStreamEntry>()
+                for e in entries {
+                    live.push(TexStreamEntry {
+                        w: e.w, h: e.h, mips: e.mips,
+                        resident_base: e.mips - 1u64,
+                        desired_base: 0u64, priority: 1.0 })
+                }
+                let steps: u64 = 0
+                let settled = false
+                while !settled && steps < 1000u64 {
+                    let _spent = tex_stream_step(mut live,
+                        planned, 1048576u64)
+                    steps = steps + 1u64
+                    settled = true
+                    for i in 0..live.len() {
+                        if live[i].resident_base != planned[i] {
+                            settled = false
+                        }
+                    }
+                }
+                out("stream budget=${budget_mb}MiB resident=${tex_stream_resident_bytes(live)} pagein-steps-1MiB=${steps} planned-base=${planned}\n")?
+            }
         } else if verb == "bench-cloud" {
             // bench-cloud: volumetric cloud CPU bench +
             // quality-tier step counts (src/cloud.blood).
@@ -1463,7 +1631,7 @@ pub fn main() fails { std.sys.IoError } {
             let worst_ms = worst_ns.to_f64() / 1000000.0
             out("bench ${n} frames 960x540 software: mean ${mean_ms} ms, worst ${worst_ms} ms (checksum ${checksum})\n")?
         } else {
-            out("atrium — headless engine verbs:\n  shot [path] [time]  render one frame to PNG (default shot.png, t=0.35)\n  shot-gltf [path] [asset] [time] [sw|gpu]\n  shot-studio [path] [asset] [atlas|-] [yaw] [mode] [w] [h] [anim|-] [anim_index] [t] [hair] [sw|gpu]\n  shot-gpu [path] [asset] [atlas|-] [yaw] [mode] [w] [h] [anim|-] [anim_index] [t] [hair]\n  bench-gpu [frames] [asset] [atlas|-]  1920x1080 GPU frames\n  bench-gpu-crowd [n] [frames] [shot|-] [asset] [atlas|-]  N skinned instances, 1920x1080 GPU\n  bake [in.glb] [atlas|-] [out.atrium-asset]\n  shot-baked [path] [asset] [atlas|-] [yaw] [mode] [w] [h]\n  bench-load [in.glb] [atlas|-] [baked] [iters]\n  bench-skin [asset] [atlas|-] [iters]\n  bench-crowd [asset] [atlas|-] [count] [frames] [w] [h] [shot|-]\n  bench-cluster [asset] [n instances]  Nanite-lite CPU select sweep\n  bench-lights [n] [hour] [doc]  clustered lights/cascades CPU bench\n  play --lights N --time H [--cycle]  demo light rig + day/night\n  shot-pbr [path] [w] [h] [gpu|sw]  PBR material grid demo\n  shot-cluster [path] [asset] [dist]  selected clusters, debug colours\n  shot-terrain [path] [doc] [tile_n]\n  nav-test [doc] [tile_n]  grid A* over terrain walkable mask\n  play [--uncapped] [--npcs N] [--npc-asset path] [doc] [w] [h] [frames]  window: WASD + mouse, NPCs on nav paths (default 20, 0=none), Esc mouse lock, Q quit, frame HUD\n  replay [script|-] [doc]  headless step/input/expect proof\n  ui-test  headless 3D-native UI layout/raycast/projection proof\n  face-test [asset|-]  face/hair proof: sparse morphs, layers, visemes, hair LOD\n  shot-face [path] [asset] [atlas|-] [expr] [t] [hair-lod] [sw|gpu] [w] [h]  face closeup\n  stream-test [doc]  headless streaming cells: traversal/residency/bake/eviction/portal\n  quest-test [doc]  headless areas/look-at/event-bus/quest/storylet/memory replay\n  anim-test [asset|-]  blend/root/IK/look/transition/ACL headless proof\n  play --stream [doc] [w] [h] [frames]  streamed 4x4 cells x2 regions, portal at pad\n  systems-test        AAA systems v1 cores: audio/particles/save/phys/npc/platform/profile\n  audio-test | particles-test | save-test | phys-test | npc-test | platform-test\n  profile [frames]    CPU zones + pass ring over systems workload (P = HUD in play)\n  play --dynres       dynamic resolution controller (default off, R9 verdict owed)\n  play --world large  4x world, streamed cells + horizon ring (~1.9 km visible)\n  bench-cloud         volumetric cloud bench + quality steps\n  bench [frames]      render N frames, print mean frame ms\n  bench-gltf [frames] [asset]\n")?
+            out("atrium — headless engine verbs:\n  shot [path] [time]  render one frame to PNG (default shot.png, t=0.35)\n  shot-gltf [path] [asset] [time] [sw|gpu]\n  shot-studio [path] [asset] [atlas|-] [yaw] [mode] [w] [h] [anim|-] [anim_index] [t] [hair] [sw|gpu]\n  shot-gpu [path] [asset] [atlas|-] [yaw] [mode] [w] [h] [anim|-] [anim_index] [t] [hair]\n  bench-gpu [frames] [asset] [atlas|-]  1920x1080 GPU frames\n  bench-gpu-crowd [n] [frames] [shot|-] [asset] [atlas|-]  N skinned instances, 1920x1080 GPU\n  bake [in.glb] [atlas|-] [out.atrium-asset]\n  shot-baked [path] [asset] [atlas|-] [yaw] [mode] [w] [h]\n  bench-load [in.glb] [atlas|-] [baked] [iters]\n  bench-skin [asset] [atlas|-] [iters]\n  bench-crowd [asset] [atlas|-] [count] [frames] [w] [h] [shot|-]\n  bench-cluster [asset] [n instances]  Nanite-lite CPU select sweep\n  bench-cluster-gpu [asset] [n] [frames] [dist] [hiz]  compute cull + indirect arms (all/cpu/gpu)\n  bench-lights [n] [hour] [doc]  clustered lights/cascades CPU bench\n  play --lights N --time H [--cycle]  demo light rig + day/night\n  shot-pbr [path] [w] [h] [gpu|sw]  PBR material grid demo\n  shot-cluster [path] [asset] [dist]  selected clusters, debug colours\n  shot-terrain [path] [doc] [tile_n]\n  nav-test [doc] [tile_n]  grid A* over terrain walkable mask\n  play [--uncapped] [--npcs N] [--npc-asset path] [doc] [w] [h] [frames]  window: WASD + mouse, NPCs on nav paths (default 20, 0=none), Esc mouse lock, Q quit, frame HUD\n  replay [script|-] [doc]  headless step/input/expect proof\n  ui-test  headless 3D-native UI layout/raycast/projection proof\n  face-test [asset|-]  face/hair proof: sparse morphs, layers, visemes, hair LOD\n  shot-face [path] [asset] [atlas|-] [expr] [t] [hair-lod] [sw|gpu] [w] [h]  face closeup\n  stream-test [doc]  headless streaming cells: traversal/residency/bake/eviction/portal\n  quest-test [doc]  headless areas/look-at/event-bus/quest/storylet/memory replay\n  anim-test [asset|-]  blend/root/IK/look/transition/ACL headless proof\n  play --stream [doc] [w] [h] [frames]  streamed 4x4 cells x2 regions, portal at pad\n  systems-test        AAA systems v1 cores: audio/particles/save/phys/npc/platform/profile\n  audio-test | particles-test | save-test | phys-test | npc-test | platform-test\n  profile [frames]    CPU zones + pass ring over systems workload (P = HUD in play)\n  play --dynres       dynamic resolution controller (default off, R9 verdict owed)\n  play --world large  4x world, streamed cells + horizon ring (~1.9 km visible)\n  bench-cloud         volumetric cloud bench + quality steps\n  bench [frames]      render N frames, print mean frame ms\n  bench-gltf [frames] [asset]\n")?
         }
         }
        }

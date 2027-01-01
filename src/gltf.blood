@@ -390,23 +390,85 @@ fn parse_channels(root: Json, data: Vec<u8>, bin_start: u64,
     (channels, duration)
 }
 
+// All authored clips in a GLB, named (animations[i].name).
+pub fn gltf_parse_clips(root: Json, data: Vec<u8>,
+    bin_start: u64) -> Vec<GltfClip> {
+    let clips = Vec.new<GltfClip>()
+    let anims = json_get(root, "animations")
+    for i in 0..json_count(anims) {
+        let (channels, duration) = parse_channels(
+            root.clone(), data, bin_start, i)
+        if channels.is_empty() { continue }
+        clips.push(GltfClip {
+            name: json_str(json_get(json_at(anims, i),
+                "name")),
+            duration: duration, channels: channels })
+    }
+    clips
+}
+
+fn gltf_anim_root(data: Vec<u8>) -> (Json, u64) {
+    let json_len = read_u32le(data, 12u64).to_u64()
+    let json_bytes = Vec.new<u8>()
+    for i in 0..json_len { json_bytes.push(data[20u64 + i]) }
+    (json_parse(move json_bytes), 20u64 + json_len + 8u64)
+}
+
 // Replace the model's clip with one from an animation-only GLB
 // whose node indices match this model's rig (retargeted exports
 // keep the skeleton order). Returns false when it has no clip.
 pub fn gltf_apply_animation(mut model: GltfModel, data: Vec<u8>,
     anim_index: u64) -> bool {
     if data.len() < 20u64 { return false }
-    let json_len = read_u32le(data, 12u64).to_u64()
-    let json_bytes = Vec.new<u8>()
-    for i in 0..json_len { json_bytes.push(data[20u64 + i]) }
-    let root = json_parse(move json_bytes)
-    let bin_start = 20u64 + json_len + 8u64
-    let (channels, duration) = parse_channels(root, data, bin_start,
-        anim_index)
+    let (root, bin_start) = gltf_anim_root(data)
+    let (channels, duration) = parse_channels(root.clone(), data,
+        bin_start, anim_index)
     if channels.len() == 0u64 { return false }
-    model.channels = channels
+    let anims = json_get(root, "animations")
+    let name = if anim_index < json_count(anims) {
+        json_str(json_get(json_at(anims, anim_index), "name"))
+    } else { "" }
+    model.channels = channels.clone()
     model.duration = duration
+    let clip = GltfClip { name: name, duration: duration,
+        channels: channels }
+    if model.clips.is_empty() {
+        model.clips.push(clip)
+    } else {
+        model.clips[0u64] = clip
+    }
     true
+}
+
+// Append every clip from an animation-only GLB to the model's
+// authored set (same-named clip replaced). This is how a
+// walk/run/idle/sit set authored across files bakes into one
+// .atrium-asset. Returns clips added/replaced.
+pub fn gltf_add_animations(mut model: GltfModel,
+    data: Vec<u8>) -> u64 {
+    if data.len() < 20u64 { return 0u64 }
+    let (root, bin_start) = gltf_anim_root(data)
+    let incoming = gltf_parse_clips(root, data, bin_start)
+    let added: u64 = 0
+    for clip in incoming {
+        let replaced = false
+        if clip.name.len() > 0u64 {
+            for i in 0..model.clips.len() {
+                if model.clips[i].name == clip.name {
+                    model.clips[i] = clip.clone()
+                    replaced = true
+                    break
+                }
+            }
+        }
+        if !replaced { model.clips.push(clip.clone()) }
+        added = added + 1u64
+    }
+    if model.channels.is_empty() && !model.clips.is_empty() {
+        model.channels = model.clips[0u64].channels.clone()
+        model.duration = model.clips[0u64].duration
+    }
+    added
 }
 
 // Decode one glTF texture (embedded image only; external URIs
@@ -456,7 +518,7 @@ fn resolve_texture(root: Json, data: Vec<u8>, bin_start: u64,
             let pixels = Vec.new<u8>()
             for b in img.pixels { pixels.push(b) }
             textures.push(TexImage { w: w, h: h,
-                channels: channels, pixels: pixels })
+                channels: channels, pixels: pixels, format: 0u64, mips: 1u64 })
             let bank_index = (textures.len() - 1u64).to_i64()
             cache[image_index] = bank_index
             bank_index
@@ -632,9 +694,15 @@ pub fn gltf_parse(data: Vec<u8>) -> GltfModel {
         inverse_bind.push(m)
     }
 
-    // First animation clip (a separate animation-only GLB can
-    // replace it later via gltf_apply_animation).
-    let (channels, duration) = parse_channels(root.clone(), data, bin_start, 0u64)
+    // Authored animation set: every clip, named. Legacy
+    // channels/duration mirror clip 0; a separate
+    // animation-only GLB can replace/append later.
+    let clips = gltf_parse_clips(root.clone(), data, bin_start)
+    let channels = if clips.is_empty() {
+        Vec.new<GltfChannel>()
+    } else { clips[0u64].channels.clone() }
+    let duration = if clips.is_empty() { 0.0 }
+        else { clips[0u64].duration }
 
     // Materials: factors + texture slots for all (pbr.blood);
     // every image a slot references is decoded once into the
@@ -725,6 +793,7 @@ pub fn gltf_parse(data: Vec<u8>) -> GltfModel {
         inverse_bind: inverse_bind,
         channels: channels,
         duration: duration,
+        clips: clips,
         base_color: base_color,
         tri_material: tri_material,
         mat_colors: mat_colors,
@@ -773,7 +842,8 @@ pub fn gltf_set_external_texture(mut model: GltfModel, data: Vec<u8>)
             model.textures.push(TexImage {
                 w: model.tex_w, h: model.tex_h,
                 channels: model.tex_channels,
-                pixels: model.tex_pixels.clone() })
+                pixels: model.tex_pixels.clone(),
+                format: 0u64, mips: 1u64 })
             if model.tex_material < model.mat_slot_base.len() {
                 model.mat_slot_base[model.tex_material]
                     = (model.textures.len() - 1u64).to_i64()

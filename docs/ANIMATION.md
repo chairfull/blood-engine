@@ -48,10 +48,56 @@ Single-clip assets derive the set: idle = cycle-mean-damped
 clip stretched to 2.6 s breath, walk = clip as authored,
 run = 0.62× time-warp + 1.22× amplitude, strafe = walk
 cycle with lateral root track (body facing vs velocity is
-what reads as strafing), back = time-reversed cycle. An
-authored multi-clip bake replaces derivation clip-for-clip
-through the same `AnimClip` shape; derivation is the
-honest fallback, not authored content.
+what reads as strafing), back = time-reversed cycle.
+
+## Authored multi-clip bake
+
+Bake format v5 (docs/BAKE.md) carries every authored clip
+by name: a GLB with idle/walk/run/sit animations bakes the
+whole set, and `gltf_add_animations` appends clips from
+animation-only GLBs (same name replaces) before baking.
+`anim_clip_set` is the actor entry point: loco set +
+sit/lie/drive mount clips + `authored_mask` (1 idle, 2
+walk, 4 run, 8 sit, 16 lie, 32 drive). Name matching is
+normalised-contains over aliases (idle/stand, walk,
+run/sprint, strafeleft/right, backpedal, sit/seated/chair,
+lie/sleep/bed, drive/cart). Authored clips replace
+derivation clip-for-clip through the same `AnimClip`
+shape, root track extracted per clip; missing slots derive
+from the authored walk (or the legacy single clip).
+Legacy `channels`/`duration` mirror clip 0 everywhere.
+
+## Mount poses (sit / lie / drive)
+
+Authored sit/lie/drive clips win; otherwise a procedural
+pose clip is built from the rig by limb-direction targets
+(thighs forward + shins down + hips at seat height for
+chair/cart, whole-body pitch-back for bed, hands forward
+for drive, hands to thighs for chair) with a breath key.
+Pose origin is the ground under the seat and hips are
+already lowered in the pose — instance placement must not
+also apply `pawn_pose_drop` for these clips.
+`anim_state_set_pose` enters/leaves a pose: entry runs the
+foot-plant transition solver against the current loco clip
+(feet stay planted while hips drop), `anim_state_pose_step`
+eases the crossfade, `anim_state_pose_set` builds
+loco → mount crossfade → gesture → look → foot IK (IK
+fades out as the mount takes over). Play wiring is the
+integration step; the state API is headless-proven.
+
+## Dialogue gestures
+
+Additive layers over any base pose: nod, shake, shrug,
+wave, point, talk-hands (`anim_gesture_layer`, one-shot
+sin envelope ~1.1 s, talk loops). Arms are detected in
+the rig (lateral spine branches: upper arm/elbow/hand per
+side, T- and A-pose alike) and driven by limb-direction
+targets, no bone axes. `anim_gesture_for_line` maps a
+bark/dialogue line to a gesture by keyword (greeting →
+wave, directions → point, uncertainty → shrug, short
+negation → shake, else nod/talk) so NPC talk animates
+without authored data. `anim_state_gesture` plays one on
+an actor state.
 
 ## Additive layers: look / aim
 

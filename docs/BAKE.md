@@ -13,6 +13,16 @@ atrium bench-crowd asset atlas|- count frames w h shot|-
 atrium-runtime shot-baked|bench-crowd ...   # baked only, no parser/image linked
 ```
 
+## Format v5 (authored multi-clip; v2/v3/v4 still load)
+
+v5 adds a clip table + clip names section (26 sections):
+every authored animation clip bakes by name, channel
+headers carry their clip index in the former spare field,
+meta carries the clip count. The loader groups channels
+into `model.clips` and mirrors clip 0 into the legacy
+`channels`/`duration`. Older files load as one unnamed
+clip. See docs/ANIMATION.md for name-based clip selection.
+
 ## Format v4 (morph names; v2/v3 still load)
 
 v4 adds a morph-names section (u32 len + bytes per morph row,
@@ -25,11 +35,12 @@ are empty for older files.
 
 v3 adds metallic-roughness PBR (docs/PBR.md): materials grow
 to 72 B with factors + four texture-slot indices, and two
-sections carry the texture bank (headers + RGBA8 pixels,
-format field reserves BC7). The v2 texture section is written
-empty. The loader accepts v2 and v3; shipped v2 assets stay
-valid. Bank pixels are raw RGBA8 until BC7, so fully-mapped
-assets bake large — `bake` prints map counts and bank bytes.
+sections carry the texture bank (headers + pixels). The v2
+texture section is written empty. The loader accepts v2 and
+v3; shipped v2 assets stay valid. Bank pixels are now BC7
+mip chains (format 1, channels field = mip count; format 0
+raw RGBA8 from older bakes still loads) — docs/TEXSTREAM.md.
+`bake` prints map counts and bank bytes.
 
 ## Format v2 (historical)
 
@@ -48,7 +59,7 @@ place with no format change.
 | joints / weights | u16[4V] / f32[4V] |
 | indices / tri_material | u32[I] / u16[T] |
 | materials | v3: rgb/rough/metal/normal-scale/ao-strength f64 + 4 slot i32, 72 B each (v2: 40 B) |
-| texture bank | headers 32 B (w/h/channels/format, offset/len) + RGBA8 pixels; format 1=BC7 reserved |
+| texture bank | headers 32 B (w/h/channels/format, offset/len) + pixels; format 1=BC7 mip chain (channels=mips), 0=RGBA8 raw |
 | material names | u32 len + bytes per material (eye looks survive bake) |
 | nodes | 240 B each: parent/mesh/skin, child range, rest TRS + matrix f64 |
 | children / skin_joints | u32[] |
@@ -56,6 +67,7 @@ place with no format change.
 | channel headers + data | 32 B each + f32[] (times, values) |
 | morph CSR | row_ptr u32[M+1], entry_vert u32[E], entry_dpos f32[3E], entry_dnrm i16[3E] @1/16384 |
 | morph names | v4: u32 len + bytes per morph row |
+| clip headers + names | v5: 32 B each (duration, channel range) + u32 len/bytes names |
 | texture | RGBA8[w·h·4], raw |
 
 Fidelity: everything that was f32 in the GLB is bit-exact; node
@@ -63,9 +75,8 @@ TRS/matrix and material colours (JSON f64) are stored f64. Morph
 normal deltas are the one lossy field (i16, step 6.1e-5). Morphs
 are parsed from glTF dense + sparse accessors into CSR at bake
 time; the runtime applies them sparse, CPU and GPU
-(docs/FACE-HAIR.md). Reserved future work: mip chain / BC7
-texture section (raw RGBA is the size cost below), zero-copy
-section views.
+(docs/FACE-HAIR.md). BC7 + mips landed (docs/TEXSTREAM.md).
+Reserved future work: zero-copy section views.
 
 ## Parity
 

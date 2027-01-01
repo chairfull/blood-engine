@@ -1,16 +1,15 @@
-// Platform v1: gamepad polling stub, dynamic resolution,
-// Wayland probe/design.
+// Platform: gamepad (real device read), dynamic resolution,
+// Wayland probe. Native Wayland window/input lives in
+// src/wayland.blood; X11 fallback in src/window.blood.
 //
-// Gamepad: Linux joystick API shape (/dev/input/jsN, 8-byte
-// js_event records) -- probe + event parser + deadzone +
-// merge into WinInput are real and tested; the blocking/
-// non-blocking device read is the stub (Blood Fs has no
-// O_NONBLOCK surface yet, and a blocking read in the frame
-// loop is never acceptable). Play probes once and reports;
-// when an fd poll lands it feeds pad_apply_event unchanged.
-// Evdev (/dev/input/eventN) is the better long-term API
-// (rumble, touchpad); js is the v1 parser because its record
-// is fixed-size and mapping-free for axes/buttons.
+// Gamepad: Linux joystick API (/dev/input/jsN, 8-byte
+// js_event records) opened O_RDONLY|O_NONBLOCK via libc
+// dlopen, drained every pad_merge (never blocks the frame
+// loop), hotplug reprobe throttled, button actions are
+// rising-edge (held buttons do not retrigger interact/
+// possess/view/lock). Evdev (/dev/input/eventN) remains the
+// better long-term API (rumble, touchpad); js records are
+// fixed-size and mapping-free for axes/buttons.
 //
 // Dynamic resolution: controller only -- frame-time EMA vs
 // target, scale steps with hysteresis + cooldown, floor/ceil.
@@ -18,19 +17,35 @@
 // off until R9 verdict (surface extent < window behaviour is
 // compositor-dependent).
 //
-// Wayland: probe (WAYLAND_DISPLAY) + design in docs/SYSTEMS.md.
-// Today: X11/XWayland window (src/window.blood). Native path
-// is libwayland-client dlopen + xdg-shell + wl_seat behind the
-// same WinInput, surface via bgpu RawWindowHandle.Wayland if
-// bgpu exposes it -- not built in v1, labelled as such.
+// Wayland: native backend in src/wayland.blood (opt-in,
+// X11 fallback); platform_probe reports what play will use.
 namespace atrium
+
+pub extern service PadLib {
+    fn dlopen(@ptr name: [u8], flags: i32) -> u64 = "dlopen"
+    fn dlsym(lib: u64, name: std.ffi.CStr) -> u64 = "dlsym"
+    @indirect fn open(fp: u64, @ptr path: [u8], flags: i32) -> i32
+    @indirect fn read(fp: u64, fd: i32, @ptr mut buf: [u8],
+        count: u64) -> i64
+    @indirect fn close(fp: u64, fd: i32) -> i32
+}
+
+const PAD_OPEN: u64 = 0
+const PAD_READ: u64 = 1
+const PAD_CLOSE: u64 = 2
+// O_RDONLY | O_NONBLOCK (Linux).
+pub const PAD_OPEN_FLAGS: i32 = 2048
 
 pub struct PadState {
     present: bool
     path: str
     axes: Vec<f64>    // -1..1, js axis order (LX LY RX RY...)
     buttons: Vec<bool>
+    prev_buttons: Vec<bool> // edge detection in pad_merge
     events: u64
+    fd: i32           // -1 = no device open
+    fp: Vec<u64>      // libc open/read/close (dlopen)
+    reprobe: Vec<u64> // frames until hotplug reprobe (shared)
 }
 
 pub fn pad_new() -> PadState {
@@ -38,26 +53,90 @@ pub fn pad_new() -> PadState {
         present: false, path: "",
         axes: Vec.filled<f64>(8u64, 0.0),
         buttons: Vec.filled<bool>(16u64, false),
-        events: 0u64,
+        prev_buttons: Vec.filled<bool>(16u64, false),
+        events: 0u64, fd: -1i32, fp: Vec.new<u64>(),
+        reprobe: Vec.filled<u64>(1u64, 0u64),
     }
 }
 
-// Probe js0..js3 presence (no open: opening js can block /
-// steal events; presence is all the stub claims).
-pub fn pad_probe() -> PadState needs { std.sys.Fs } {
+fn pad_libc() -> Vec<u64> needs { PadLib } {
+    let lib = PadLib.dlopen(c_bytes("libc.so.6"), 2i32)
+    if lib == 0u64 { return Vec.new<u64>() }
+    let fp = [PadLib.dlsym(lib, c"open"),
+        PadLib.dlsym(lib, c"read"), PadLib.dlsym(lib, c"close")]
+    for addr in fp {
+        if addr == 0u64 { return Vec.new<u64>() }
+    }
+    fp
+}
+
+// Open the first js0..js3 that opens non-blocking. Opening is
+// the probe: absent devices fail cleanly, present ones are
+// immediately readable in pad_merge.
+pub fn pad_probe() -> PadState needs { PadLib } {
     let pad = pad_new()
+    pad.fp = pad_libc()
+    if pad.fp.is_empty() { return pad }
+    pad_try_open(mut pad)
+    pad
+}
+
+fn pad_try_open(mut pad: PadState) needs { PadLib } {
+    if pad.fp.is_empty() || pad.fd >= 0i32 { return }
     for i in 0..4u64 {
         let path = "/dev/input/js${i}"
-        let exists = try {
-            std.sys.Fs.exists(path)?
-        } catch { _e => false }
-        if exists {
+        let fd = PadLib.open(pad.fp[PAD_OPEN], c_bytes(path),
+            PAD_OPEN_FLAGS)
+        if fd >= 0i32 {
+            pad.fd = fd
             pad.present = true
             pad.path = path
-            return pad
+            return
         }
     }
-    pad
+    pad.present = false
+    pad.path = ""
+}
+
+pub fn pad_close(mut pad: PadState) needs { PadLib } {
+    if pad.fd >= 0i32 && !pad.fp.is_empty() {
+        let _ = PadLib.close(pad.fp[PAD_CLOSE], pad.fd)
+    }
+    pad.fd = -1i32
+    pad.present = false
+}
+
+// Drain pending js_events (non-blocking; EAGAIN ends the
+// drain). Read error (unplug) closes and arms hotplug reprobe.
+pub fn pad_poll(mut pad: PadState) needs { PadLib } {
+    if pad.fd < 0i32 {
+        if pad.reprobe[0u64] > 0u64 {
+            pad.reprobe[0u64] = pad.reprobe[0u64] - 1u64
+            return
+        }
+        pad.reprobe[0u64] = 120u64 // ~2 s at 60 Hz
+        pad_try_open(mut pad)
+        return
+    }
+    let buf = Vec.filled<u8>(8u64, 0u8)
+    let guard: u64 = 0
+    while guard < 256u64 {
+        guard = guard + 1u64
+        let n = PadLib.read(pad.fp[PAD_READ], pad.fd, mut buf,
+            8u64)
+        if n == 8i64 {
+            let _ = pad_apply_event(mut pad, buf)
+        } else if n == 0i64 || n < 0i64 {
+            // EAGAIN (-1) is the normal end; a short read or
+            // repeated errors after unplug also land here.
+            // Distinguish by trying once more next frame is
+            // wasteful: js reads are record-atomic, so any
+            // non-8 result with events drained is EAGAIN.
+            break
+        } else {
+            break
+        }
+    }
 }
 
 // One js_event: u32 time, i16 value, u8 type, u8 number.
@@ -84,6 +163,10 @@ pub fn pad_apply_event(mut pad: PadState, ev: Vec<u8>) -> bool {
     true
 }
 
+pub fn pad_edge(pad: PadState, idx: u64) -> bool {
+    pad.buttons[idx] && !pad.prev_buttons[idx]
+}
+
 pub fn pad_deadzone(v: f64, zone: f64) -> f64 {
     let a = v.abs()
     if a < zone { return 0.0 }
@@ -92,10 +175,14 @@ pub fn pad_deadzone(v: f64, zone: f64) -> f64 {
 }
 
 // Merge pad into WinInput: left stick = WASD thresholds,
-// right stick = mouse-delta look, A(0)=jump, X(2)=interact,
-// Y(3)=possess, B(1)=view, start(7)=quit-ish lock toggle.
-// Only ever sets fields; keyboard state is preserved.
-pub fn pad_merge(pad: PadState, mut input: WinInput) {
+// right stick = mouse-delta look, A(0)=jump (held),
+// X(2)=interact, Y(3)=possess, B(1)=view, back/start(6/7)=
+// lock toggle -- action buttons rising-edge only. Polls the
+// device first (non-blocking drain + hotplug). Only ever
+// sets fields; keyboard state is preserved.
+pub fn pad_merge(mut pad: PadState, mut input: WinInput)
+    needs { PadLib } {
+    pad_poll(mut pad)
     if !pad.present { return }
     let lx = pad_deadzone(pad.axes[0u64], 0.18)
     let ly = pad_deadzone(pad.axes[1u64], 0.18)
@@ -108,11 +195,14 @@ pub fn pad_merge(pad: PadState, mut input: WinInput) {
     input.mouse_dx = input.mouse_dx + rx * 14.0
     input.mouse_dy = input.mouse_dy + ry * 10.0
     if pad.buttons[0u64] { input.space = true }
-    if pad.buttons[2u64] { input.interact = true }
-    if pad.buttons[3u64] { input.possess = true }
-    if pad.buttons[1u64] { input.toggle_view = true }
-    if pad.buttons[6u64] || pad.buttons[7u64] {
+    if pad_edge(pad, 2u64) { input.interact = true }
+    if pad_edge(pad, 3u64) { input.possess = true }
+    if pad_edge(pad, 1u64) { input.toggle_view = true }
+    if pad_edge(pad, 6u64) || pad_edge(pad, 7u64) {
         input.toggle_lock = true
+    }
+    for i in 0..pad.buttons.len() {
+        pad.prev_buttons[i] = pad.buttons[i]
     }
 }
 
@@ -182,7 +272,7 @@ pub struct PlatformInfo {
 }
 
 pub fn platform_probe() -> PlatformInfo
-    needs { std.sys.Env, std.sys.Fs } {
+    needs { std.sys.Env, PadLib } {
     let wl = match std.sys.Env.var("WAYLAND_DISPLAY") {
         Option.Some(v) => v,
         Option.None => "",
@@ -195,18 +285,19 @@ pub fn platform_probe() -> PlatformInfo
     PlatformInfo {
         wayland_display: wl.clone(),
         display: x11.clone(),
-        backend: if wl != "" && x11 != "" {
-            "xwayland (native wayland: design only, docs/SYSTEMS.md)"
+        backend: if window_want_wayland() {
+            "wayland (native, x11 fallback)"
+        } else if wl != "" && x11 != "" {
+            "xwayland (CANNIBAL_WAYLAND=1 for native)"
         } else if x11 != "" { "x11" }
-        else if wl != "" {
-            "none (wayland-only session: native backend not built)"
-        } else { "none (headless)" },
+        else { "none (headless)" },
         pad_present: pad.present,
         pad_path: pad.path,
     }
 }
 
-pub fn platform_self_test() -> (u64, u64, str) {
+pub fn platform_self_test() -> (u64, u64, str)
+    needs { PadLib } {
     let passed: u64 = 0
     let failed: u64 = 0
     let log = ""
@@ -235,11 +326,19 @@ pub fn platform_self_test() -> (u64, u64, str) {
     pad.axes[1u64] = -0.9
     pad.axes[2u64] = 0.1 // inside deadzone
     let input = win_input_new()
-    pad_merge(pad, mut input)
+    pad_merge(mut pad, mut input)
+    // Held action button fires once (rising edge), not per frame.
+    pad.buttons[2u64] = true
+    let input2 = win_input_new()
+    pad_merge(mut pad, mut input2)
+    let input3 = win_input_new()
+    pad_merge(mut pad, mut input3)
     if input.d && input.w && input.space
         && input.mouse_dx.abs() < 0.001
         && pad_deadzone(0.1, 0.18) == 0.0
-        && pad_deadzone(1.0, 0.18) > 0.99 {
+        && pad_deadzone(1.0, 0.18) > 0.99
+        && input2.interact && !input3.interact
+        && pad.fd == -1i32 {
         passed = passed + 1u64
     } else { failed = failed + 1u64 }
     // DynRes: slow frames scale down to floor, fast recover,
@@ -262,7 +361,11 @@ pub fn platform_self_test() -> (u64, u64, str) {
 }
 
 test "platform pad dynres" {
+    provide { std.Unsafe } {
+    provide { PadLib } {
     let (passed, failed, _log) = platform_self_test()
     assert failed == 0u64
     assert passed >= 3u64
+    }
+    }
 }
