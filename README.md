@@ -40,6 +40,33 @@ see `docs/TERRAIN.md`.
 Play: `play` window (X11 + bgpu surface, WASD/mouse, fixed
 60 Hz) walking terrain/plaza; `replay` headless proof;
 see `docs/PLAY.md`.
+Nanite-lite: 128-tri clusters, LOD chain, CPU screen-error
+select (`bench-cluster`); see `docs/NANITE.md`.
+PBR: metallic-roughness maps/slots/bank, GGX + procedural
+env, `shot-pbr` material grid; see `docs/PBR.md`.
+Streaming: 4x4 cells x2 portal-linked regions by residency
+budget, bake-on-demand stamp tiles, HLOD ring, no loading
+bars (`stream-test`, `play --stream`); see
+`docs/STREAMING.md`.
+Face + hair: sparse morph apply (CPU + GPU vertex shader),
+expression/viseme layers, blink/breath idle, elliptical-GGX
+hair + deep-opacity approximation + card LOD/impostor tiers
+(`face-test`, `shot-face`; docs/FACE-HAIR.md).
+Animation: blend trees (1D speed, 2D strafe/back),
+additive look/aim, root motion, foot IK + look-at head,
+foot-plant transition solver, ACL-style packing policy +
+quantised crowd pose cache (`anim-test`, play demo;
+docs/ANIMATION.md).
+Systems v1: profiling zones/pass ring, audio mixer
+(ALSA/null), CPU particles + post reference, versioned
+save, dynamic crates/joints/cloth, NPC memory/relationships/
+dialogue/types, gamepad stub + dynamic resolution
+(`systems-test`, `profile`; docs/SYSTEMS.md).
+Lighting: 3 shadow cascades + static cache/staggered far
+redraw, clustered point/spot/area lights (256 cap, CPU
+froxel assignment), day/night sun cycle, sky-probe ambient
+(`bench-lights`, `play --lights N --time H`); see
+`docs/LIGHTING.md`.
 
 ## Build
 

@@ -1,0 +1,952 @@
+// Nanite-lite virtualized geometry, v1 CPU-first (docs/NANITE.md).
+//
+// Bake-time: partition a mesh into ~128-tri spatially compact
+// clusters (greedy BFS over edge adjacency), bound each cluster
+// (sphere + normal cone), then build a LOD chain by vertex
+// clustering simplification, re-partitioning every level. Each
+// level carries a world-space error bound (max vertex
+// displacement, accumulated down the chain, so monotonic by
+// construction).
+//
+// Runtime (CPU v1): per instance pick the coarsest level whose
+// projected error fits the pixel budget, then frustum-cull (and
+// optionally normal-cone-cull) that level's clusters, and emit
+// the survivors into the dynamic Tri stream. This is discrete
+// per-instance LOD + cluster culling, NOT Nanite's per-cluster
+// DAG cut: mixing levels of one instance would double-draw /
+// crack without parent-child groups with locked boundaries.
+// That DAG is v2 (docs/NANITE.md); the data here (clusters,
+// bounds, cones, monotonic error) is what v2 consumes.
+//
+// No GPU code in this file: selection is pure CPU so it is
+// testable headless and measurable without a renderer. The GPU
+// path (compute cull + indirect draws via bgpu) is designed in
+// docs/NANITE.md and gated on R9 numbers.
+namespace atrium
+
+pub const CLUSTER_TARGET_TRIS: u64 = 128
+pub const CLUSTER_MAX_LEVELS: u64 = 7
+
+pub struct Cluster {
+    level: u64
+    // Tri ids in this level's index buffer. At level 0 these are
+    // the source tri ids, each exactly once across all clusters.
+    src_tris: Vec<u64>
+    // Vertex indices, 3 per tri, into the level's positions.
+    indices: Vec<u64>
+    center: V3
+    radius: f64
+    // Normal cone: every tri normal is within acos(cone_cos) of
+    // cone_axis. cone_cos = -1 means "no useful cone" (normals
+    // spread over a hemisphere or more); never cone-cull those.
+    cone_axis: V3
+    cone_cos: f64
+    // World-space error bound of this cluster's level (0 at L0).
+    error: f64
+}
+
+pub struct ClusterMesh {
+    // All levels' positions concatenated; level L starts at
+    // level_pos_start[L].
+    level_pos: Vec<V3>
+    level_pos_start: Vec<u64>
+    level_tri_count: Vec<u64>
+    level_error: Vec<f64>
+    level_cluster_start: Vec<u64>
+    level_cluster_count: Vec<u64>
+    clusters: Vec<Cluster>
+    center: V3
+    radius: f64
+    diag: f64
+    source_tris: u64
+    source_verts: u64
+}
+
+pub fn cluster_level_count(mesh: ClusterMesh) -> u64 {
+    mesh.level_tri_count.len()
+}
+
+fn cluster_level_pos(mesh: ClusterMesh, level: u64, vert: u64) -> V3 {
+    mesh.level_pos[mesh.level_pos_start[level] + vert]
+}
+
+// ---- adjacency --------------------------------------------------
+
+// True when tris a and b share an edge (two common vertices).
+fn cluster_share_edge(indices: Vec<u64>, a: u64, b: u64) -> bool {
+    let common: u64 = 0
+    for i in 0..3u64 {
+        for j in 0..3u64 {
+            if indices[a * 3u64 + i] == indices[b * 3u64 + j] {
+                common = common + 1u64
+            }
+        }
+    }
+    common >= 2u64
+}
+
+// Edge neighbours of tri t, via the vertex->tris CSR. Candidates
+// sharing only a vertex are rejected by cluster_share_edge, so
+// BFS cannot leak diagonally across a point contact.
+fn cluster_neighbours(indices: Vec<u64>, vert_start: Vec<u64>,
+    vert_tris: Vec<u64>, t: u64, mut out: Vec<u64>) {
+    out.clear()
+    for corner in 0..3u64 {
+        let v = indices[t * 3u64 + corner]
+        let begin = vert_start[v]
+        let end = vert_start[v + 1u64]
+        for k in begin..end {
+            let other = vert_tris[k]
+            if other == t { continue }
+            let seen = false
+            for m in 0..out.len() {
+                if out[m] == other { seen = true }
+            }
+            if !seen && cluster_share_edge(indices, t, other) {
+                out.push(other)
+            }
+        }
+    }
+}
+
+// Tri adjacency CSR (start, neighbours).
+fn cluster_adjacency(indices: Vec<u64>, tri_count: u64,
+    vert_count: u64) -> (Vec<u64>, Vec<u64>) {
+    let vert_start = Vec.filled<u64>(vert_count + 1u64, 0u64)
+    for i in 0..indices.len() {
+        let v = indices[i]
+        if v < vert_count {
+            vert_start[v + 1u64] = vert_start[v + 1u64] + 1u64
+        }
+    }
+    for v in 0..vert_count {
+        vert_start[v + 1u64] = vert_start[v + 1u64] + vert_start[v]
+    }
+    let vert_tris = Vec.filled<u64>(indices.len(), 0u64)
+    let cursor = vert_start.clone()
+    for t in 0..tri_count {
+        for corner in 0..3u64 {
+            let v = indices[t * 3u64 + corner]
+            if v < vert_count {
+                vert_tris[cursor[v]] = t
+                cursor[v] = cursor[v] + 1u64
+            }
+        }
+    }
+    let adj_start = Vec.filled<u64>(tri_count + 1u64, 0u64)
+    let nbrs = Vec.new<u64>()
+    for t in 0..tri_count {
+        cluster_neighbours(indices, vert_start, vert_tris, t,
+            mut nbrs)
+        adj_start[t + 1u64] = nbrs.len()
+    }
+    for t in 0..tri_count {
+        adj_start[t + 1u64] = adj_start[t + 1u64] + adj_start[t]
+    }
+    let adj = Vec.filled<u64>(adj_start[tri_count], 0u64)
+    let acursor = adj_start.clone()
+    for t in 0..tri_count {
+        cluster_neighbours(indices, vert_start, vert_tris, t,
+            mut nbrs)
+        for k in 0..nbrs.len() {
+            adj[acursor[t]] = nbrs[k]
+            acursor[t] = acursor[t] + 1u64
+        }
+    }
+    (adj_start, adj)
+}
+
+// ---- partition --------------------------------------------------
+
+// One cluster from its member tri ids: bounds + cone + indices.
+fn cluster_make(positions: Vec<V3>, indices: Vec<u64>,
+    members: Vec<u64>, level: u64, error: f64) -> Cluster {
+    let centroid = v3(0.0, 0.0, 0.0)
+    for m in 0..members.len() {
+        for corner in 0..3u64 {
+            let p = positions[indices[members[m] * 3u64 + corner]]
+            centroid = vadd(centroid, p)
+        }
+    }
+    let corners = (members.len() * 3u64).to_f64()
+    let center = if corners > 0.0 {
+        vscale(centroid, 1.0 / corners)
+    } else { v3(0.0, 0.0, 0.0) }
+    let radius: f64 = 0.0
+    let normal_sum = v3(0.0, 0.0, 0.0)
+    for m in 0..members.len() {
+        let a = positions[indices[members[m] * 3u64]]
+        let b = positions[indices[members[m] * 3u64 + 1u64]]
+        let c = positions[indices[members[m] * 3u64 + 2u64]]
+        let da = vlen(vsub(a, center))
+        let db = vlen(vsub(b, center))
+        let dc = vlen(vsub(c, center))
+        if da > radius { radius = da }
+        if db > radius { radius = db }
+        if dc > radius { radius = dc }
+        // Area-weighted (cross magnitude = 2*area).
+        normal_sum = vadd(normal_sum,
+            vcross(vsub(b, a), vsub(c, a)))
+    }
+    let axis_len = vlen(normal_sum)
+    let axis = if axis_len > 0.000000001 {
+        vscale(normal_sum, 1.0 / axis_len)
+    } else { v3(0.0, 1.0, 0.0) }
+    let cone_cos: f64 = 1.0
+    if axis_len <= 0.000000001 { cone_cos = -1.0 }
+    for m in 0..members.len() {
+        let a = positions[indices[members[m] * 3u64]]
+        let b = positions[indices[members[m] * 3u64 + 1u64]]
+        let c = positions[indices[members[m] * 3u64 + 2u64]]
+        let n = vcross(vsub(b, a), vsub(c, a))
+        let nl = vlen(n)
+        if nl > 0.000000001 {
+            let d = vdot(axis, vscale(n, 1.0 / nl))
+            if d < cone_cos { cone_cos = d }
+        }
+    }
+    let out_indices = Vec.new<u64>()
+    for m in 0..members.len() {
+        for corner in 0..3u64 {
+            out_indices.push(indices[members[m] * 3u64 + corner])
+        }
+    }
+    Cluster {
+        level: level,
+        src_tris: members.clone(),
+        indices: out_indices,
+        center: center,
+        radius: radius,
+        cone_axis: axis,
+        cone_cos: clampf(cone_cos, -1.0, 1.0),
+        error: error,
+    }
+}
+
+// Weld map: canonical vertex id per vertex, merging vertices at
+// (quantised) identical positions. Authoring meshes split
+// vertices at UV/normal seams; index adjacency alone then
+// fragments the partition into seam-sized shards (measured:
+// CesiumMan L0 mean 12.6 tris/cluster unwelded). Adjacency uses
+// welded ids; geometry/indices are untouched. Quantisation is
+// diag/16383 per axis, so tolerance scales with mesh size —
+// false welds only group nearby tris, which partition wants
+// anyway. Meshes over 2M verts skip welding (packed-key limit).
+fn cluster_weld(positions: Vec<V3>) -> Vec<u64> {
+    let weld = Vec.filled<u64>(positions.len(), 0u64)
+    for i in 0..positions.len() { weld[i] = i }
+    if positions.len() >= 2097152u64 || positions.is_empty() {
+        return weld
+    }
+    let lo = v3(1.0e300, 1.0e300, 1.0e300)
+    let hi = v3(-1.0e300, -1.0e300, -1.0e300)
+    for i in 0..positions.len() {
+        let p = positions[i]
+        if p.x < lo.x { lo.x = p.x }
+        if p.y < lo.y { lo.y = p.y }
+        if p.z < lo.z { lo.z = p.z }
+        if p.x > hi.x { hi.x = p.x }
+        if p.y > hi.y { hi.y = p.y }
+        if p.z > hi.z { hi.z = p.z }
+    }
+    let extent = std.num.max(hi.x - lo.x,
+        std.num.max(hi.y - lo.y, hi.z - lo.z))
+    if extent <= 0.0 { return weld }
+    let scale = 16383.0 / extent
+    let packed = Vec.new<u64>()
+    for i in 0..positions.len() {
+        let p = positions[i]
+        let qx = clampf((p.x - lo.x) * scale, 0.0, 16383.0)
+            .to_u64()
+        let qy = clampf((p.y - lo.y) * scale, 0.0, 16383.0)
+            .to_u64()
+        let qz = clampf((p.z - lo.z) * scale, 0.0, 16383.0)
+            .to_u64()
+        let key = (qx << 28u64) | (qy << 14u64) | qz
+        packed.push((key << 21u64) | i)
+    }
+    packed.sort_by_key(|x: u64| -> u64 { x })
+    let run_start: u64 = 0
+    for k in 0..packed.len() {
+        if k > 0u64
+            && (packed[k] >> 21u64) != (packed[k - 1u64] >> 21u64) {
+            run_start = k
+        }
+        weld[packed[k] & 2097151u64]
+            = packed[run_start] & 2097151u64
+    }
+    weld
+}
+
+// Greedy BFS partition into <= CLUSTER_TARGET_TRIS clusters.
+// Every tri lands in exactly one cluster; disconnected
+// components and the tail remainder form smaller clusters.
+// Returns how many clusters were appended.
+fn cluster_partition(positions: Vec<V3>, indices: Vec<u64>,
+    level: u64, error: f64, mut clusters: Vec<Cluster>) -> u64 {
+    let tri_count = indices.len() / 3u64
+    if tri_count == 0u64 { return 0u64 }
+    let vert_count = positions.len()
+    let weld = cluster_weld(positions)
+    let welded = Vec.new<u64>()
+    for i in 0..indices.len() {
+        welded.push(weld[indices[i]])
+    }
+    let (adj_start, adj) = cluster_adjacency(welded, tri_count,
+        vert_count)
+    let assigned = Vec.filled<u64>(tri_count, 0u64)
+    let remaining = tri_count
+    let seed_cursor: u64 = 0
+    let added: u64 = 0
+    while remaining > 0u64 {
+        while seed_cursor < tri_count
+            && assigned[seed_cursor] == 1u64 {
+            seed_cursor = seed_cursor + 1u64
+        }
+        if seed_cursor >= tri_count { break }
+        let queue = Vec.new<u64>()
+        queue.push(seed_cursor)
+        let head: u64 = 0
+        let members = Vec.new<u64>()
+        while head < queue.len()
+            && members.len() < CLUSTER_TARGET_TRIS {
+            let t = queue[head]
+            head = head + 1u64
+            if assigned[t] == 1u64 { continue }
+            assigned[t] = 1u64
+            members.push(t)
+            for k in adj_start[t]..adj_start[t + 1u64] {
+                let nb = adj[k]
+                if assigned[nb] == 0u64 { queue.push(nb) }
+            }
+        }
+        // Queue leftovers stay unassigned: the next cluster seeds
+        // at the lowest unassigned tri, usually on this cluster's
+        // frontier, which keeps clusters spatially compact.
+        remaining = remaining - members.len()
+        clusters.push(cluster_make(positions, indices, members,
+            level, error))
+        added = added + 1u64
+    }
+    added
+}
+
+// ---- simplification (vertex clustering, v1) ---------------------
+//
+// Snap every vertex to the centroid of its grid cell; drop tris
+// that collapse. Cheap and robust, but it is NOT quadric-error
+// edge collapse: it rounds sharp features, can weld across thin
+// gaps smaller than a cell, does not preserve boundaries, and
+// its error bound (max displacement) is loose. Nanite /
+// meshoptimizer clusterlod instead group clusters, simplify the
+// group with locked boundary vertices, and split back into
+// clusters, which is what makes a crack-free DAG cut possible.
+// v1 accepts the quality hit for a CPU prototype; the upgrade
+// path is in docs/NANITE.md.
+//
+// Returns (positions, indices, max_displacement).
+fn cluster_simplify(positions: Vec<V3>, indices: Vec<u64>,
+    cell: f64) -> (Vec<V3>, Vec<u64>, f64) {
+    let lo = v3(1.0e300, 1.0e300, 1.0e300)
+    let hi = v3(-1.0e300, -1.0e300, -1.0e300)
+    for i in 0..positions.len() {
+        let p = positions[i]
+        if p.x < lo.x { lo.x = p.x }
+        if p.y < lo.y { lo.y = p.y }
+        if p.z < lo.z { lo.z = p.z }
+        if p.x > hi.x { hi.x = p.x }
+        if p.y > hi.y { hi.y = p.y }
+        if p.z > hi.z { hi.z = p.z }
+    }
+    let use_cell = if cell > 0.000000001 { cell } else { 0.001 }
+    // Cap the dense cell map; a huge grid means the cell is too
+    // fine to simplify anything anyway.
+    let nx: u64 = 0
+    let ny: u64 = 0
+    let nz: u64 = 0
+    loop {
+        nx = ((hi.x - lo.x) / use_cell).floor().to_u64() + 1u64
+        ny = ((hi.y - lo.y) / use_cell).floor().to_u64() + 1u64
+        nz = ((hi.z - lo.z) / use_cell).floor().to_u64() + 1u64
+        if nx * ny * nz <= 8000000u64 { break }
+        use_cell = use_cell * 2.0
+    }
+    let sentinel: u64 = 18446744073709551615
+    let cell_vert = Vec.filled<u64>(nx * ny * nz, sentinel)
+    let sums = Vec.new<V3>()
+    let counts = Vec.new<u64>()
+    let remap = Vec.filled<u64>(positions.len(), sentinel)
+    for i in 0..positions.len() {
+        let p = positions[i]
+        let ix = std.num.min(
+            ((p.x - lo.x) / use_cell).floor().to_u64(), nx - 1u64)
+        let iy = std.num.min(
+            ((p.y - lo.y) / use_cell).floor().to_u64(), ny - 1u64)
+        let iz = std.num.min(
+            ((p.z - lo.z) / use_cell).floor().to_u64(), nz - 1u64)
+        let key = (ix * ny + iy) * nz + iz
+        if cell_vert[key] == sentinel {
+            cell_vert[key] = sums.len()
+            sums.push(v3(0.0, 0.0, 0.0))
+            counts.push(0u64)
+        }
+        let id = cell_vert[key]
+        remap[i] = id
+        sums[id] = vadd(sums[id], p)
+        counts[id] = counts[id] + 1u64
+    }
+    let out_pos = Vec.new<V3>()
+    for i in 0..sums.len() {
+        out_pos.push(vscale(sums[i], 1.0 / counts[i].to_f64()))
+    }
+    let max_disp: f64 = 0.0
+    for i in 0..positions.len() {
+        let d = vlen(vsub(positions[i], out_pos[remap[i]]))
+        if d > max_disp { max_disp = d }
+    }
+    let out_idx = Vec.new<u64>()
+    let tri_count = indices.len() / 3u64
+    for t in 0..tri_count {
+        let a = remap[indices[t * 3u64]]
+        let b = remap[indices[t * 3u64 + 1u64]]
+        let c = remap[indices[t * 3u64 + 2u64]]
+        if a != b && b != c && a != c {
+            out_idx.push(a)
+            out_idx.push(b)
+            out_idx.push(c)
+        }
+    }
+    (out_pos, out_idx, max_disp)
+}
+
+// ---- build ------------------------------------------------------
+
+// Bake path entry: source mesh -> cluster LOD chain. Positions /
+// indices are the model's rest pose; skinned characters cluster
+// in bind pose and the bounds need padding by pose extent before
+// this drives a skinned draw (docs/NANITE.md, honest limits).
+pub fn cluster_build(positions: Vec<V3>, indices: Vec<u64>)
+    -> ClusterMesh {
+    let lo = v3(1.0e300, 1.0e300, 1.0e300)
+    let hi = v3(-1.0e300, -1.0e300, -1.0e300)
+    for i in 0..positions.len() {
+        let p = positions[i]
+        if p.x < lo.x { lo.x = p.x }
+        if p.y < lo.y { lo.y = p.y }
+        if p.z < lo.z { lo.z = p.z }
+        if p.x > hi.x { hi.x = p.x }
+        if p.y > hi.y { hi.y = p.y }
+        if p.z > hi.z { hi.z = p.z }
+    }
+    let empty = positions.is_empty()
+    let center = if empty { v3(0.0, 0.0, 0.0) }
+        else { vscale(vadd(lo, hi), 0.5) }
+    let diag = if empty { 0.0 } else { vlen(vsub(hi, lo)) }
+    let radius: f64 = 0.0
+    for i in 0..positions.len() {
+        let d = vlen(vsub(positions[i], center))
+        if d > radius { radius = d }
+    }
+    let mesh = ClusterMesh {
+        level_pos: Vec.new<V3>(),
+        level_pos_start: Vec.new<u64>(),
+        level_tri_count: Vec.new<u64>(),
+        level_error: Vec.new<f64>(),
+        level_cluster_start: Vec.new<u64>(),
+        level_cluster_count: Vec.new<u64>(),
+        clusters: Vec.new<Cluster>(),
+        center: center,
+        radius: radius,
+        diag: diag,
+        source_tris: indices.len() / 3u64,
+        source_verts: positions.len(),
+    }
+    let cur_pos = positions.clone()
+    let cur_idx = indices.clone()
+    let error: f64 = 0.0
+    let level: u64 = 0
+    while level < CLUSTER_MAX_LEVELS {
+        mesh.level_pos_start.push(mesh.level_pos.len())
+        for i in 0..cur_pos.len() {
+            mesh.level_pos.push(cur_pos[i])
+        }
+        mesh.level_tri_count.push(cur_idx.len() / 3u64)
+        mesh.level_error.push(error)
+        mesh.level_cluster_start.push(mesh.clusters.len())
+        let added = cluster_partition(cur_pos, cur_idx, level,
+            error, mut mesh.clusters)
+        mesh.level_cluster_count.push(added)
+        let cur_tris = cur_idx.len() / 3u64
+        if cur_tris <= CLUSTER_TARGET_TRIS
+            || level + 1u64 >= CLUSTER_MAX_LEVELS || diag <= 0.0 {
+            break
+        }
+        // Cell doubles per level from diag/128; if that barely
+        // reduces, keep doubling within this step rather than
+        // emitting a duplicate level.
+        let cell = diag / 128.0
+        let step: u64 = 0
+        while step < level {
+            cell = cell * 2.0
+            step = step + 1u64
+        }
+        let next_pos = Vec.new<V3>()
+        let next_idx = Vec.new<u64>()
+        let disp: f64 = 0.0
+        loop {
+            let (p, idx, d) = cluster_simplify(cur_pos, cur_idx,
+                cell)
+            next_pos = p
+            next_idx = idx
+            disp = d
+            let next_tris = next_idx.len() / 3u64
+            if next_tris == 0u64 { break }
+            if next_tris.to_f64() < cur_tris.to_f64() * 0.98 {
+                break
+            }
+            if cell >= diag * 0.25 { break }
+            cell = cell * 2.0
+        }
+        if next_idx.is_empty()
+            || next_idx.len() / 3u64 >= cur_tris {
+            break
+        }
+        // Accumulated max displacement: monotonic non-decreasing
+        // down the chain by construction.
+        error = error + disp
+        cur_pos = next_pos
+        cur_idx = next_idx
+        level = level + 1u64
+    }
+    mesh
+}
+
+// ---- selection --------------------------------------------------
+
+pub struct ClusterView {
+    eye: V3
+    right: V3
+    up: V3
+    fwd: V3
+    focal: f64
+    w: f64
+    h: f64
+    near: f64
+    // Pixel error budget: coarsest level whose projected error
+    // is <= err_px wins. Nanite targets ~1 px.
+    err_px: f64
+    // Normal-cone backface cull. Only valid for opaque,
+    // single-sided geometry; hair cards / cloth must disable it.
+    cone_cull: bool
+}
+
+pub fn cluster_view(cam: Camera, w: u64, h: u64, err_px: f64,
+    cone_cull: bool) -> ClusterView {
+    ClusterView {
+        eye: cam.eye,
+        right: cam.right,
+        up: cam.up,
+        fwd: cam.fwd,
+        focal: cam.focal,
+        w: w.to_f64(),
+        h: h.to_f64(),
+        near: 0.1,
+        err_px: err_px,
+        cone_cull: cone_cull,
+    }
+}
+
+pub struct ClusterPick {
+    level: u64
+    clusters_kept: u64
+    tris_kept: u64
+    culled_frustum: u64
+    culled_cone: u64
+}
+
+// Coarsest level whose screen error fits the budget at this
+// instance's distance. Instance transform is offset + uniform
+// scale in v1 (rotation does not change sphere/cone tests'
+// distances, only the cone axis; see cluster_select).
+pub fn cluster_pick_level(mesh: ClusterMesh, view: ClusterView,
+    offset: V3, scale: f64) -> u64 {
+    let world_center = vadd(offset, vscale(mesh.center, scale))
+    let dist = vlen(vsub(view.eye, world_center))
+        - mesh.radius * scale
+    let use_dist = if dist < 0.1 { 0.1 } else { dist }
+    let picked: u64 = 0
+    for level in 0..cluster_level_count(mesh) {
+        let err_px = mesh.level_error[level] * scale
+            * view.focal / use_dist
+        if err_px <= view.err_px { picked = level }
+    }
+    picked
+}
+
+// Select one instance's clusters into the caller's buffer
+// (cleared first; reuse across instances/frames to avoid
+// allocation). kept holds global cluster ids.
+pub fn cluster_select(mesh: ClusterMesh, view: ClusterView,
+    offset: V3, scale: f64, mut kept: Vec<u64>) -> ClusterPick {
+    kept.clear()
+    let level = cluster_pick_level(mesh, view, offset, scale)
+    let pick = ClusterPick {
+        level: level,
+        clusters_kept: 0u64,
+        tris_kept: 0u64,
+        culled_frustum: 0u64,
+        culled_cone: 0u64,
+    }
+    let tan_h = view.w * 0.5 / view.focal
+    let tan_v = view.h * 0.5 / view.focal
+    let norm_h = (1.0 + tan_h * tan_h).sqrt()
+    let norm_v = (1.0 + tan_v * tan_v).sqrt()
+    let start = mesh.level_cluster_start[level]
+    let count = mesh.level_cluster_count[level]
+    for k in 0..count {
+        let id = start + k
+        let center = vadd(offset,
+            vscale(mesh.clusters[id].center, scale))
+        let r = mesh.clusters[id].radius * scale
+        let rel = vsub(center, view.eye)
+        let cz = vdot(rel, view.fwd)
+        let cx = vdot(rel, view.right)
+        let cy = vdot(rel, view.up)
+        // Sphere vs the four side planes through the eye + near.
+        if cz < view.near - r
+            || cx + tan_h * cz < -r * norm_h
+            || -cx + tan_h * cz < -r * norm_h
+            || cy + tan_v * cz < -r * norm_v
+            || -cy + tan_v * cz < -r * norm_v {
+            pick.culled_frustum = pick.culled_frustum + 1u64
+            continue
+        }
+        if view.cone_cull {
+            let cone_cos = mesh.clusters[id].cone_cos
+            if cone_cos > -0.999 {
+                let to_eye = vsub(view.eye, center)
+                let dist = vlen(to_eye)
+                if dist > r && dist > 0.000001 {
+                    // All normals within acos(cone_cos) of the
+                    // axis: definitely back-facing when the eye
+                    // direction is past 90deg + cone half-angle,
+                    // with an r/dist margin for the sphere extent.
+                    let sin_cone = (1.0 - cone_cos * cone_cos)
+                        .sqrt()
+                    let facing = vdot(mesh.clusters[id].cone_axis,
+                        vscale(to_eye, 1.0 / dist))
+                    if facing < -sin_cone
+                        - cone_cos * r / dist {
+                        pick.culled_cone = pick.culled_cone + 1u64
+                        continue
+                    }
+                }
+            }
+        }
+        kept.push(id)
+        pick.clusters_kept = pick.clusters_kept + 1u64
+        pick.tris_kept = pick.tris_kept
+            + mesh.clusters[id].src_tris.len()
+    }
+    pick
+}
+
+// Emit kept clusters into the dynamic Tri stream (the pawn
+// slice's path in gpu.blood, and frame_tri in software).
+// debug_color paints each cluster a distinct flat colour so a
+// shot shows the partition / LOD level directly.
+pub fn cluster_emit(mesh: ClusterMesh, kept: Vec<u64>,
+    offset: V3, scale: f64, albedo: Col, debug_color: bool,
+    mut tris: Vec<Tri>) -> u64 {
+    let light = vnorm(v3(0.45, 0.75, 0.65))
+    let emitted: u64 = 0
+    for k in 0..kept.len() {
+        let id = kept[k]
+        let level = mesh.clusters[id].level
+        let base = if debug_color {
+            // Deterministic per-cluster palette.
+            let h1 = ((id * 2654435761u64) % 1024u64).to_f64()
+                / 1024.0
+            let h2 = ((id * 2246822519u64) % 1024u64).to_f64()
+                / 1024.0
+            let h3 = ((id * 3266489917u64) % 1024u64).to_f64()
+                / 1024.0
+            col(0.25 + 0.75 * h1, 0.25 + 0.75 * h2,
+                0.25 + 0.75 * h3)
+        } else { albedo }
+        let tri_count = mesh.clusters[id].indices.len() / 3u64
+        for t in 0..tri_count {
+            let ia = mesh.clusters[id].indices[t * 3u64]
+            let ib = mesh.clusters[id].indices[t * 3u64 + 1u64]
+            let ic = mesh.clusters[id].indices[t * 3u64 + 2u64]
+            let a = vadd(offset, vscale(
+                cluster_level_pos(mesh, level, ia), scale))
+            let b = vadd(offset, vscale(
+                cluster_level_pos(mesh, level, ib), scale))
+            let c = vadd(offset, vscale(
+                cluster_level_pos(mesh, level, ic), scale))
+            let n = vnorm(vcross(vsub(b, a), vsub(c, a)))
+            let shade = 0.30 + 0.70 * clampf(vdot(n, light),
+                0.0, 1.0)
+            let cc = cscale(base, shade)
+            tris.push(Tri {
+                a: a, b: b, c: c, ca: cc, cb: cc, cc: cc,
+            })
+            emitted = emitted + 1u64
+        }
+    }
+    emitted
+}
+
+// Per-level stats for bench output: (clusters, tris, mean
+// cluster radius, max cluster tris, mean cluster tris).
+pub fn cluster_level_stats(mesh: ClusterMesh, level: u64)
+    -> (u64, u64, f64, u64, f64) {
+    let start = mesh.level_cluster_start[level]
+    let count = mesh.level_cluster_count[level]
+    let radius_sum: f64 = 0.0
+    let max_tris: u64 = 0
+    for k in 0..count {
+        radius_sum = radius_sum + mesh.clusters[start + k].radius
+        let n = mesh.clusters[start + k].src_tris.len()
+        if n > max_tris { max_tris = n }
+    }
+    let mean_radius = if count > 0u64 {
+        radius_sum / count.to_f64()
+    } else { 0.0 }
+    let mean_tris = if count > 0u64 {
+        mesh.level_tri_count[level].to_f64() / count.to_f64()
+    } else { 0.0 }
+    (count, mesh.level_tri_count[level], mean_radius, max_tris,
+        mean_tris)
+}
+
+// ---- tests ------------------------------------------------------
+
+// Flat XZ grid, +Y normals, 2*n*n tris. Deterministic fixture:
+// simplification must reduce it, cones all point up.
+fn cluster_grid_fixture(n: u64, size: f64)
+    -> (Vec<V3>, Vec<u64>) {
+    let positions = Vec.new<V3>()
+    let step = size / n.to_f64()
+    for j in 0..(n + 1u64) {
+        for i in 0..(n + 1u64) {
+            positions.push(v3(i.to_f64() * step - size * 0.5, 0.0,
+                j.to_f64() * step - size * 0.5))
+        }
+    }
+    let indices = Vec.new<u64>()
+    for j in 0..n {
+        for i in 0..n {
+            let a = j * (n + 1u64) + i
+            let b = a + 1u64
+            let c = a + n + 1u64
+            let d = c + 1u64
+            indices.push(a); indices.push(c); indices.push(b)
+            indices.push(b); indices.push(c); indices.push(d)
+        }
+    }
+    (positions, indices)
+}
+
+test "cluster L0 coverage: every source tri exactly once" {
+    let (positions, indices) = cluster_grid_fixture(32u64, 32.0)
+    let mesh = cluster_build(positions, indices)
+    assert mesh.source_tris == 2048u64
+    let seen = Vec.filled<u64>(mesh.source_tris, 0u64)
+    let total: u64 = 0
+    let start = mesh.level_cluster_start[0u64]
+    let count = mesh.level_cluster_count[0u64]
+    assert count >= 16u64
+    for k in 0..count {
+        let id = start + k
+        assert mesh.clusters[id].src_tris.len()
+            <= CLUSTER_TARGET_TRIS
+        assert mesh.clusters[id].indices.len()
+            == mesh.clusters[id].src_tris.len() * 3u64
+        for m in 0..mesh.clusters[id].src_tris.len() {
+            let t = mesh.clusters[id].src_tris[m]
+            seen[t] = seen[t] + 1u64
+            total = total + 1u64
+        }
+    }
+    assert total == mesh.source_tris
+    for t in 0..mesh.source_tris {
+        assert seen[t] == 1u64
+    }
+}
+
+test "cluster bounds contain tris and cone contains normals" {
+    let (positions, indices) = cluster_grid_fixture(24u64, 24.0)
+    let mesh = cluster_build(positions.clone(), indices)
+    for id in 0..mesh.clusters.len() {
+        let level = mesh.clusters[id].level
+        let center = mesh.clusters[id].center
+        let radius = mesh.clusters[id].radius
+        let tri_count = mesh.clusters[id].indices.len() / 3u64
+        for t in 0..tri_count {
+            let a = cluster_level_pos(mesh, level,
+                mesh.clusters[id].indices[t * 3u64])
+            let b = cluster_level_pos(mesh, level,
+                mesh.clusters[id].indices[t * 3u64 + 1u64])
+            let c = cluster_level_pos(mesh, level,
+                mesh.clusters[id].indices[t * 3u64 + 2u64])
+            assert vlen(vsub(a, center)) <= radius + 0.000000001
+            assert vlen(vsub(b, center)) <= radius + 0.000000001
+            assert vlen(vsub(c, center)) <= radius + 0.000000001
+            let n = vcross(vsub(b, a), vsub(c, a))
+            let nl = vlen(n)
+            if nl > 0.000000001 {
+                let d = vdot(mesh.clusters[id].cone_axis,
+                    vscale(n, 1.0 / nl))
+                assert d >= mesh.clusters[id].cone_cos - 0.000000001
+            }
+        }
+    }
+    // Flat grid: L0 cones point straight up, tight.
+    assert mesh.clusters[0u64].cone_cos > 0.999
+    assert mesh.clusters[0u64].cone_axis.y > 0.999
+}
+
+test "cluster LOD error monotonic, tris shrink per level" {
+    let (positions, indices) = cluster_grid_fixture(32u64, 32.0)
+    let mesh = cluster_build(positions, indices)
+    assert cluster_level_count(mesh) >= 3u64
+    assert mesh.level_error[0u64] == 0.0
+    for level in 1..cluster_level_count(mesh) {
+        assert mesh.level_error[level]
+            >= mesh.level_error[level - 1u64]
+        assert mesh.level_tri_count[level]
+            < mesh.level_tri_count[level - 1u64]
+        // Every cluster carries its level's error.
+        let start = mesh.level_cluster_start[level]
+        assert mesh.clusters[start].error
+            == mesh.level_error[level]
+    }
+}
+
+test "cluster selection cut shrinks with distance" {
+    // 16 m grid, distances where the whole grid is in frame at
+    // every step: kept tris then track the LOD cut alone, not
+    // growing frustum coverage.
+    let (positions, indices) = cluster_grid_fixture(32u64, 16.0)
+    let mesh = cluster_build(positions, indices)
+    let kept = Vec.new<u64>()
+    let prev_tris: u64 = 18446744073709551615
+    let first_tris: u64 = 0
+    let last_tris: u64 = 0
+    let dists = Vec.new<f64>()
+    dists.push(24.0); dists.push(96.0); dists.push(384.0)
+    dists.push(1536.0)
+    for i in 0..dists.len() {
+        let d = dists[i]
+        let cam = camera_look(v3(0.0, d * 0.7, d * 0.7),
+            v3(0.0, 0.0, 0.0), 38.0, 1080u64)
+        let view = cluster_view(cam, 1920u64, 1080u64, 1.0, false)
+        let pick = cluster_select(mesh, view, v3(0.0, 0.0, 0.0),
+            1.0, mut kept)
+        assert pick.tris_kept > 0u64
+        assert pick.tris_kept <= prev_tris
+        assert kept.len() == pick.clusters_kept
+        if i == 0u64 { first_tris = pick.tris_kept }
+        last_tris = pick.tris_kept
+        prev_tris = pick.tris_kept
+    }
+    assert last_tris < first_tris
+}
+
+test "cluster frustum culls behind and off-axis instances" {
+    let (positions, indices) = cluster_grid_fixture(16u64, 16.0)
+    let mesh = cluster_build(positions, indices)
+    let kept = Vec.new<u64>()
+    // Looking away: nothing kept, everything frustum-culled.
+    let away = camera_look(v3(0.0, 10.0, 20.0),
+        v3(0.0, 10.0, 40.0), 38.0, 1080u64)
+    let view = cluster_view(away, 1920u64, 1080u64, 1.0, false)
+    let pick = cluster_select(mesh, view, v3(0.0, 0.0, 0.0), 1.0,
+        mut kept)
+    assert pick.clusters_kept == 0u64
+    assert pick.tris_kept == 0u64
+    assert pick.culled_frustum > 0u64
+    // Looking at it: kept.
+    let at = camera_look(v3(0.0, 14.0, 14.0), v3(0.0, 0.0, 0.0),
+        38.0, 1080u64)
+    let view2 = cluster_view(at, 1920u64, 1080u64, 1.0, false)
+    let pick2 = cluster_select(mesh, view2, v3(0.0, 0.0, 0.0),
+        1.0, mut kept)
+    assert pick2.clusters_kept > 0u64
+    // Same view, instance far off-axis: culled.
+    let pick3 = cluster_select(mesh, view2, v3(500.0, 0.0, 0.0),
+        1.0, mut kept)
+    assert pick3.clusters_kept == 0u64
+    // Cone cull from below the +Y plane: all back-facing.
+    let below = camera_look(v3(0.0, -14.0, 14.0),
+        v3(0.0, 0.0, 0.0), 38.0, 1080u64)
+    let view3 = cluster_view(below, 1920u64, 1080u64, 1.0, true)
+    let pick4 = cluster_select(mesh, view3, v3(0.0, 0.0, 0.0),
+        1.0, mut kept)
+    assert pick4.clusters_kept == 0u64
+    assert pick4.culled_cone > 0u64
+}
+
+test "cluster emit writes kept tris with offset applied" {
+    let (positions, indices) = cluster_grid_fixture(16u64, 16.0)
+    let mesh = cluster_build(positions, indices)
+    let kept = Vec.new<u64>()
+    let cam = camera_look(v3(0.0, 14.0, 14.0), v3(0.0, 0.0, 0.0),
+        38.0, 1080u64)
+    let view = cluster_view(cam, 1920u64, 1080u64, 1.0, false)
+    let pick = cluster_select(mesh, view, v3(100.0, 5.0, 0.0),
+        1.0, mut kept)
+    // Offset instance is off-axis for this camera; re-select at
+    // origin for the emit count, then emit with the offset.
+    assert pick.clusters_kept == 0u64
+    let pick2 = cluster_select(mesh, view, v3(0.0, 0.0, 0.0),
+        1.0, mut kept)
+    let tris = Vec.new<Tri>()
+    let emitted = cluster_emit(mesh, kept, v3(100.0, 5.0, 0.0),
+        1.0, col(0.8, 0.8, 0.8), true, mut tris)
+    assert emitted == pick2.tris_kept
+    assert tris.len() == emitted
+    assert tris[0u64].a.x > 90.0
+    assert tris[0u64].a.y == 5.0
+}
+
+test "cluster partition welds split vertices at seams" {
+    // One quad, shared edge duplicated (UV-seam style): index
+    // adjacency sees two components, welded adjacency one.
+    let positions = Vec.new<V3>()
+    positions.push(v3(0.0, 0.0, 0.0))
+    positions.push(v3(1.0, 0.0, 0.0))
+    positions.push(v3(0.0, 0.0, 1.0))
+    positions.push(v3(1.0, 0.0, 0.0))
+    positions.push(v3(1.0, 0.0, 1.0))
+    positions.push(v3(0.0, 0.0, 1.0))
+    let indices = Vec.new<u64>()
+    for i in 0..6u64 { indices.push(i) }
+    let mesh = cluster_build(positions, indices)
+    assert mesh.level_cluster_count[0u64] == 1u64
+    assert mesh.clusters[0u64].src_tris.len() == 2u64
+}
+
+test "cluster build handles a single tri and empty mesh" {
+    let positions = Vec.new<V3>()
+    positions.push(v3(0.0, 0.0, 0.0))
+    positions.push(v3(1.0, 0.0, 0.0))
+    positions.push(v3(0.0, 0.0, 1.0))
+    let indices = Vec.new<u64>()
+    indices.push(0u64); indices.push(1u64); indices.push(2u64)
+    let mesh = cluster_build(positions, indices)
+    assert cluster_level_count(mesh) == 1u64
+    assert mesh.clusters.len() == 1u64
+    let kept = Vec.new<u64>()
+    let cam = camera_look(v3(0.0, 3.0, 3.0), v3(0.0, 0.0, 0.0),
+        38.0, 1080u64)
+    let view = cluster_view(cam, 1920u64, 1080u64, 1.0, false)
+    let pick = cluster_select(mesh, view, v3(0.0, 0.0, 0.0), 1.0,
+        mut kept)
+    assert pick.tris_kept == 1u64
+    let empty = cluster_build(Vec.new<V3>(), Vec.new<u64>())
+    assert empty.source_tris == 0u64
+    assert cluster_level_count(empty) >= 1u64
+}

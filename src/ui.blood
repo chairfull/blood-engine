@@ -1,0 +1,920 @@
+// 3D-native UI: ONE widget tree, rendered as a 2D screen
+// overlay AND as world-space panels (diegetic signs, NPC
+// nameplates/barks, interaction prompts) with the same widgets,
+// layout and pointer logic. This is the thing Godot-style 2D UI
+// cannot do without viewport tricks: here a surface is just an
+// origin + right/down basis + scale in the world, and the screen
+// overlay is the degenerate case (basis = screen axes, ortho
+// projection). See docs/UI.md.
+//
+// Text is a stroke font (ui_font.blood, full printable ASCII on
+// a 4x6 grid) rendered as SDF segment quads: each glyph stroke
+// becomes one quad, the fragment shader evaluates the exact
+// distance to the segment, so text is resolution-independent at
+// any world scale/distance (the MSDF property, without an atlas
+// bake; a baked MSDF atlas can replace the segment source later
+// behind the same label widget). Panels/buttons are rounded-rect
+// SDF quads in the same draw list. One vertex format, one
+// shader, two pipelines (depth-tested / always-on-top) in
+// gpu.blood; this file is pure CPU and headless-testable
+// (`ui-test` verb + unit tests below).
+namespace atrium
+
+// Widget kinds.
+pub const UI_PANEL: u64 = 0 // column container + background
+pub const UI_ROW: u64 = 1
+pub const UI_COL: u64 = 2
+pub const UI_LABEL: u64 = 3
+pub const UI_BUTTON: u64 = 4
+pub const UI_PROGRESS: u64 = 5 // track + fill; also frame bars
+
+// Cross/main alignment.
+pub const UI_START: u64 = 0
+pub const UI_CENTER: u64 = 1
+pub const UI_END: u64 = 2
+pub const UI_BETWEEN: u64 = 3 // justify only
+
+// 9-point anchors for screen surfaces (row-major TL..BR).
+pub const UI_ANCHOR_TL: u64 = 0
+pub const UI_ANCHOR_TC: u64 = 1
+pub const UI_ANCHOR_TR: u64 = 2
+pub const UI_ANCHOR_ML: u64 = 3
+pub const UI_ANCHOR_MC: u64 = 4
+pub const UI_ANCHOR_MR: u64 = 5
+pub const UI_ANCHOR_BL: u64 = 6
+pub const UI_ANCHOR_BC: u64 = 7
+pub const UI_ANCHOR_BR: u64 = 8
+
+// Surface depth behaviour (gpu.blood picks the pipeline).
+pub const UI_DEPTH_TESTED: u64 = 0 // occluded by world geometry
+pub const UI_DEPTH_TOP: u64 = 1    // always on top (HUD, prompts)
+
+// GPU contract (gpu.blood builds exactly this; regression-asserted
+// in both files after the 272 B Globals drift lesson):
+//   uniform UiGlobals { view_proj: mat4, params: vec4 } = 80 B
+//   vertex: pos3 a2 b2 col4 border4 misc4 = 19 f32 = 76 B
+pub const UI_UNIFORM_SIZE: u64 = 80
+pub const UI_VERTEX_SIZE: u64 = 76
+pub const UI_QUAD_FLOATS: u64 = 19
+
+// ---- Font -----------------------------------------------------
+//
+// Glyphs parsed once from the table into flat segment lists
+// [x0,y0,x1,y1, ...] in grid units. Advance is monospace
+// 5 units (4 glyph + 1 gap); cap height 6 units = font size.
+
+pub struct UiFont {
+    glyphs: Vec<Vec<f64>> // 95 entries, ASCII 32..126
+}
+
+fn ui_parse_num(s: str, start: u64) -> (f64, u64) {
+    let i = start
+    let neg = false
+    if i < s.len() && s.byte(i) == 45u8 { neg = true; i = i + 1u64 }
+    let v: f64 = 0.0
+    let frac: f64 = 0.0
+    let scale: f64 = 0.1
+    let dot = false
+    while i < s.len() {
+        let b = s.byte(i)
+        if b >= 48u8 && b <= 57u8 {
+            if dot {
+                frac = frac + (b - 48u8).to_f64() * scale
+                scale = scale * 0.1
+            } else {
+                v = v * 10.0 + (b - 48u8).to_f64()
+            }
+            i = i + 1u64
+        } else if b == 46u8 {
+            dot = true
+            i = i + 1u64
+        } else { break }
+    }
+    let total = v + frac
+    (if neg { -total } else { total }, i)
+}
+
+pub fn ui_font_new() -> UiFont {
+    let table = ui_glyph_table()
+    let glyphs = Vec.new<Vec<f64>>()
+    for entry in table {
+        let segs = Vec.new<f64>()
+        // Points per stroke; consecutive points form segments, a
+        // repeated point is a dot (round-cap SDF handles it).
+        let px: f64 = 0.0
+        let py: f64 = 0.0
+        let have_prev = false
+        let i: u64 = 0
+        while i < entry.len() {
+            let b = entry.byte(i)
+            if b == 59u8 { // ';' new stroke
+                have_prev = false
+                i = i + 1u64
+            } else if b == 32u8 {
+                i = i + 1u64
+            } else {
+                let (x, ni) = ui_parse_num(entry, i)
+                i = ni
+                if i < entry.len() && entry.byte(i) == 44u8 {
+                    i = i + 1u64
+                }
+                let (y, ni2) = ui_parse_num(entry, i)
+                i = ni2
+                if have_prev {
+                    segs.push(px); segs.push(py)
+                    segs.push(x); segs.push(y)
+                }
+                px = x; py = y; have_prev = true
+            }
+        }
+        glyphs.push(segs)
+    }
+    UiFont { glyphs: glyphs }
+}
+
+// Width of `text` at cap-height `size` (local units). Trailing
+// advance trimmed. Unknown bytes measure as one advance (drawn
+// as '?' by ui_emit_text).
+pub fn ui_text_width(text: str, size: f64) -> f64 {
+    if text.len() == 0u64 { return 0.0 }
+    let unit = size / 6.0
+    text.len().to_f64() * 5.0 * unit - unit
+}
+
+pub fn ui_text_height(size: f64) -> f64 { size * 1.15 }
+
+// Fixed-decimal formatting for HUD labels (no printf in Blood).
+pub fn ui_fmt_fixed(x: f64, decimals: u64) -> str {
+    let neg = x < 0.0
+    let ax = if neg { -x } else { x }
+    let scale: f64 = 1.0
+    for _i in 0..decimals { scale = scale * 10.0 }
+    let scaled = (ax * scale + 0.5).floor().to_u64()
+    let iscale = scale.to_u64()
+    let whole = scaled / iscale
+    let frac = scaled % iscale
+    let digits = "0123456789"
+    let out = if neg { "-" } else { "" }
+    // Whole part, most significant first.
+    let rev = Vec.new<u8>()
+    let w = whole
+    if w == 0u64 { rev.push(48u8) }
+    while w > 0u64 {
+        rev.push(digits.byte(w % 10u64))
+        w = w / 10u64
+    }
+    let bytes = std.bytes.Bytes.new()
+    if neg { bytes.push_byte(45u8) }
+    let k = rev.len()
+    while k > 0u64 {
+        k = k - 1u64
+        bytes.push_byte(rev[k])
+    }
+    if decimals > 0u64 {
+        bytes.push_byte(46u8)
+        let div = iscale / 10u64
+        while div > 0u64 {
+            bytes.push_byte(digits.byte(frac / div % 10u64))
+            div = div / 10u64
+        }
+    }
+    match try bytes.to_str() {
+        Result.Ok(s) => s,
+        Result.Err(_) => "0",
+    }
+}
+
+// ---- Widget tree ----------------------------------------------
+
+pub struct UiNode {
+    kind: u64
+    id: u64        // 0 = not hit-testable
+    text: str
+    size: f64      // font cap height, local units
+    w: f64         // 0 = auto (content)
+    h: f64
+    pad: f64
+    gap: f64
+    align: u64     // cross axis
+    justify: u64   // main axis when extra space, no grow
+    grow: f64      // share of extra main-axis space
+    weight: f64    // stroke weight multiplier (labels/buttons)
+    value: f64     // progress 0..1
+    radius: f64    // corner radius, local units
+    border: f64    // border width, 0 = none
+    r: f64, g: f64, b: f64, a: f64          // foreground
+    bg_r: f64, bg_g: f64, bg_b: f64, bg_a: f64
+    bd_r: f64, bd_g: f64, bd_b: f64, bd_a: f64 // border colour
+    children: Vec<UiNode>
+}
+
+pub fn ui_node(kind: u64) -> UiNode {
+    UiNode {
+        kind: kind, id: 0u64, text: "", size: 16.0,
+        w: 0.0, h: 0.0, pad: 0.0, gap: 0.0,
+        align: UI_START, justify: UI_START, grow: 0.0,
+        weight: 1.0, value: 0.0, radius: 0.0, border: 0.0,
+        r: 0.92, g: 0.94, b: 0.96, a: 1.0,
+        bg_r: 0.02, bg_g: 0.03, bg_b: 0.04, bg_a: 0.0,
+        bd_r: 0.55, bd_g: 0.65, bd_b: 0.75, bd_a: 1.0,
+        children: Vec.new<UiNode>(),
+    }
+}
+
+pub fn ui_label(text: str, size: f64) -> UiNode {
+    let n = ui_node(UI_LABEL)
+    n.text = text.clone()
+    n.size = size
+    n
+}
+
+pub fn ui_button(id: u64, text: str, size: f64) -> UiNode {
+    let n = ui_node(UI_BUTTON)
+    n.id = id
+    n.text = text.clone()
+    n.size = size
+    n.pad = size * 0.45
+    n.radius = size * 0.28
+    n.border = 1.5
+    n.bg_r = 0.08; n.bg_g = 0.11; n.bg_b = 0.14; n.bg_a = 0.88
+    n
+}
+
+pub fn ui_progress(value: f64, w: f64, h: f64) -> UiNode {
+    let n = ui_node(UI_PROGRESS)
+    n.value = clampf(value, 0.0, 1.0)
+    n.w = w
+    n.h = h
+    n.radius = h * 0.5
+    n.bg_r = 0.10; n.bg_g = 0.12; n.bg_b = 0.14; n.bg_a = 0.85
+    n.r = 0.35; n.g = 0.85; n.b = 0.55; n.a = 0.95
+    n
+}
+
+pub fn ui_panel(children: Vec<UiNode>) -> UiNode {
+    let n = ui_node(UI_PANEL)
+    n.children = children.clone()
+    n.pad = 12.0
+    n.gap = 6.0
+    n.radius = 10.0
+    n.bg_a = 0.72
+    n
+}
+
+pub fn ui_row(children: Vec<UiNode>) -> UiNode {
+    let n = ui_node(UI_ROW)
+    n.children = children.clone()
+    n
+}
+
+pub fn ui_col(children: Vec<UiNode>) -> UiNode {
+    let n = ui_node(UI_COL)
+    n.children = children.clone()
+    n
+}
+
+// ---- Layout ---------------------------------------------------
+//
+// Local units are the designer's units: pixels for screen
+// surfaces, "pixels at scale" for world surfaces (surface scale
+// converts to metres). Layout is a pure function of the tree.
+
+pub fn ui_measure(node: UiNode) -> (f64, f64) {
+    let (cw, ch) = ui_content_size(node)
+    let w = if node.w > 0.0 { node.w } else { cw }
+    let h = if node.h > 0.0 { node.h } else { ch }
+    (w, h)
+}
+
+fn ui_content_size(node: UiNode) -> (f64, f64) {
+    if node.kind == UI_LABEL {
+        return (ui_text_width(node.text, node.size),
+            ui_text_height(node.size))
+    }
+    if node.kind == UI_BUTTON {
+        return (ui_text_width(node.text, node.size)
+                + node.pad * 2.0,
+            ui_text_height(node.size) + node.pad * 1.2)
+    }
+    if node.kind == UI_PROGRESS {
+        return (if node.w > 0.0 { node.w } else { 80.0 },
+            if node.h > 0.0 { node.h } else { 8.0 })
+    }
+    // Containers: panel/col stack vertically, row horizontally.
+    let horizontal = node.kind == UI_ROW
+    let main: f64 = 0.0
+    let cross: f64 = 0.0
+    for i in 0..node.children.len() {
+        let (cw, ch) = ui_measure(node.children[i].clone())
+        if horizontal {
+            main = main + cw
+            if ch > cross { cross = ch }
+        } else {
+            main = main + ch
+            if cw > cross { cross = cw }
+        }
+        if i + 1u64 < node.children.len() {
+            main = main + node.gap
+        }
+    }
+    if horizontal {
+        (main + node.pad * 2.0, cross + node.pad * 2.0)
+    } else {
+        (cross + node.pad * 2.0, main + node.pad * 2.0)
+    }
+}
+
+// ---- Draw list ------------------------------------------------
+//
+// One quad = one SDF primitive. kind 0: rounded rect (a = local
+// pos in rect, b = rect size, misc.y = radius, misc.z = border
+// width). kind 1: text segment (a = pos rel. segment start,
+// b = segment vector, misc.w = stroke half-width).
+
+pub struct UiQuad {
+    x: f64, y: f64, w: f64, h: f64 // bbox, local units, y down
+    kind: f64
+    ax: f64, ay: f64, bx: f64, by: f64
+    r: f64, g: f64, b: f64, a: f64
+    bd_r: f64, bd_g: f64, bd_b: f64, bd_a: f64
+    radius: f64, border: f64, halfwidth: f64
+}
+
+pub struct UiHitRect {
+    id: u64
+    kind: u64
+    x: f64, y: f64, w: f64, h: f64
+}
+
+pub struct UiDraw {
+    quads: Vec<UiQuad>
+    hits: Vec<UiHitRect>
+    root_w: f64
+    root_h: f64
+}
+
+pub fn ui_draw_new() -> UiDraw {
+    UiDraw { quads: Vec.new<UiQuad>(),
+        hits: Vec.new<UiHitRect>(), root_w: 0.0, root_h: 0.0 }
+}
+
+pub struct UiPointer {
+    hot: u64    // hovered widget id, 0 = none
+    active: u64 // pressed widget id, 0 = none
+    was_down: bool
+}
+
+pub fn ui_pointer_new() -> UiPointer {
+    UiPointer { hot: 0u64, active: 0u64, was_down: false }
+}
+
+// Feed the current hit id + button state; returns clicked id
+// (press and release on the same widget), 0 = no click.
+pub fn ui_pointer_update(mut p: UiPointer, hit_id: u64,
+    down: bool) -> u64 {
+    p.hot = hit_id
+    let clicked: u64 = 0
+    if down && !p.was_down {
+        p.active = hit_id
+    } else if !down && p.was_down {
+        if p.active != 0u64 && hit_id == p.active {
+            clicked = p.active
+        }
+        p.active = 0u64
+    }
+    p.was_down = down
+    clicked
+}
+
+fn ui_emit_rect(mut d: UiDraw, node: UiNode, x: f64, y: f64,
+    w: f64, h: f64, fill: bool, ptr: UiPointer) {
+    let (r, g, b, a) = if fill {
+        (node.r, node.g, node.b, node.a)
+    } else {
+        (node.bg_r, node.bg_g, node.bg_b, node.bg_a)
+    }
+    if a <= 0.0 && node.border <= 0.0 { return }
+    // Button state tint: hot lightens, active darkens.
+    let tint: f64 = 1.0
+    if node.kind == UI_BUTTON && !fill {
+        if ptr.active == node.id && node.id != 0u64 {
+            tint = 0.65
+        } else if ptr.hot == node.id && node.id != 0u64 {
+            tint = 1.7
+        }
+    }
+    d.quads.push(UiQuad {
+        x: x, y: y, w: w, h: h, kind: 0.0,
+        ax: 0.0, ay: 0.0, bx: w, by: h,
+        r: r * tint, g: g * tint, b: b * tint, a: a,
+        bd_r: node.bd_r, bd_g: node.bd_g, bd_b: node.bd_b,
+        bd_a: node.bd_a,
+        radius: node.radius, border: node.border,
+        halfwidth: 0.0 })
+}
+
+fn ui_emit_text(mut d: UiDraw, font: UiFont, node: UiNode,
+    x: f64, y: f64) {
+    let unit = node.size / 6.0
+    let half = node.size * 0.085 * node.weight
+    let baseline = y + node.size
+    for ci in 0..node.text.len() {
+        let byte = node.text.byte(ci)
+        let idx = if byte >= 32u8 && byte <= 126u8 {
+            (byte - 32u8).to_u64()
+        } else { 31u64 } // '?'
+        let segs = font.glyphs[idx]
+        let ox = x + ci.to_f64() * 5.0 * unit
+        let s: u64 = 0
+        while s + 3u64 < segs.len() {
+            let x0 = ox + segs[s] * unit
+            let y0 = baseline - segs[s + 1u64] * unit
+            let x1 = ox + segs[s + 2u64] * unit
+            let y1 = baseline - segs[s + 3u64] * unit
+            let pad = half * 1.6
+            let qx = std.num.min(x0, x1) - pad
+            let qy = std.num.min(y0, y1) - pad
+            let qw = (x0 - x1).abs() + pad * 2.0
+            let qh = (y0 - y1).abs() + pad * 2.0
+            d.quads.push(UiQuad {
+                x: qx, y: qy, w: qw, h: qh, kind: 1.0,
+                // a/b are filled per-corner at vertex build:
+                // store segment start rel. bbox in ax/ay and
+                // segment vector in bx/by.
+                ax: x0 - qx, ay: y0 - qy,
+                bx: x1 - x0, by: y1 - y0,
+                r: node.r, g: node.g, b: node.b, a: node.a,
+                bd_r: 0.0, bd_g: 0.0, bd_b: 0.0, bd_a: 0.0,
+                radius: 0.0, border: 0.0, halfwidth: half })
+            s = s + 4u64
+        }
+    }
+}
+
+// Lay out + emit a tree at local origin (x, y). Assigned size
+// (aw, ah) overrides auto size when > 0 (grow distribution).
+pub fn ui_emit(mut d: UiDraw, font: UiFont, node: UiNode,
+    x: f64, y: f64, aw: f64, ah: f64, ptr: UiPointer) {
+    let (mw, mh) = ui_measure(node.clone())
+    let w = if aw > 0.0 { aw } else { mw }
+    let h = if ah > 0.0 { ah } else { mh }
+    if node.id != 0u64 {
+        d.hits.push(UiHitRect { id: node.id, kind: node.kind,
+            x: x, y: y, w: w, h: h })
+    }
+    if node.kind == UI_LABEL {
+        ui_emit_text(mut d, font, node, x, y)
+        return
+    }
+    if node.kind == UI_BUTTON {
+        ui_emit_rect(mut d, node.clone(), x, y, w, h, false, ptr)
+        let tw = ui_text_width(node.text, node.size)
+        ui_emit_text(mut d, font, node,
+            x + (w - tw) * 0.5,
+            y + (h - ui_text_height(node.size)) * 0.5)
+        return
+    }
+    if node.kind == UI_PROGRESS {
+        ui_emit_rect(mut d, node.clone(), x, y, w, h, false, ptr)
+        let fw = w * clampf(node.value, 0.0, 1.0)
+        if fw > 0.5 {
+            let fill = node.clone()
+            fill.border = 0.0
+            ui_emit_rect(mut d, fill, x, y, fw, h, true, ptr)
+        }
+        return
+    }
+    // Containers.
+    if node.bg_a > 0.0 || node.border > 0.0 {
+        ui_emit_rect(mut d, node.clone(), x, y, w, h, false, ptr)
+    }
+    let horizontal = node.kind == UI_ROW
+    let inner_main = (if horizontal { w } else { h })
+        - node.pad * 2.0
+    let inner_cross = (if horizontal { h } else { w })
+        - node.pad * 2.0
+    // Child measures + grow shares.
+    let sizes = Vec.new<f64>() // interleaved w,h per child
+    let content_main: f64 = 0.0
+    let total_grow: f64 = 0.0
+    for i in 0..node.children.len() {
+        let (cw, ch) = ui_measure(node.children[i].clone())
+        sizes.push(cw)
+        sizes.push(ch)
+        content_main = content_main
+            + (if horizontal { cw } else { ch })
+        total_grow = total_grow + node.children[i].grow
+        if i + 1u64 < node.children.len() {
+            content_main = content_main + node.gap
+        }
+    }
+    let extra = inner_main - content_main
+    let cursor: f64 = 0.0
+    let step_gap = node.gap
+    if extra > 0.0 && total_grow <= 0.0 {
+        if node.justify == UI_CENTER {
+            cursor = extra * 0.5
+        } else if node.justify == UI_END {
+            cursor = extra
+        } else if node.justify == UI_BETWEEN
+            && node.children.len() > 1u64 {
+            step_gap = node.gap
+                + extra / (node.children.len() - 1u64).to_f64()
+        }
+    }
+    for i in 0..node.children.len() {
+        let child = node.children[i].clone()
+        let cw = sizes[i * 2u64]
+        let ch = sizes[i * 2u64 + 1u64]
+        let child_main = if horizontal { cw } else { ch }
+        let assigned_main = if extra > 0.0
+            && total_grow > 0.0 && child.grow > 0.0 {
+            child_main + extra * child.grow / total_grow
+        } else { child_main }
+        let child_cross = if horizontal { ch } else { cw }
+        let cross_off = if node.align == UI_CENTER {
+            (inner_cross - child_cross) * 0.5
+        } else if node.align == UI_END {
+            inner_cross - child_cross
+        } else { 0.0 }
+        let cx = x + node.pad
+            + (if horizontal { cursor } else { cross_off })
+        let cy = y + node.pad
+            + (if horizontal { cross_off } else { cursor })
+        let (caw, cah) = if horizontal {
+            (assigned_main, ch)
+        } else { (cw, assigned_main) }
+        ui_emit(mut d, font, child, cx, cy, caw, cah, ptr)
+        cursor = cursor + assigned_main + step_gap
+    }
+}
+
+// Emit a root tree; records root size for anchoring/raycast.
+pub fn ui_emit_root(mut d: UiDraw, font: UiFont, root: UiNode,
+    ptr: UiPointer) {
+    let (w, h) = ui_measure(root.clone())
+    d.root_w = w
+    d.root_h = h
+    ui_emit(mut d, font, root, 0.0, 0.0, 0.0, 0.0, ptr)
+}
+
+// Topmost (last emitted) hit rect containing local point.
+pub fn ui_hit_test(d: UiDraw, lx: f64, ly: f64) -> u64 {
+    let i = d.hits.len()
+    while i > 0u64 {
+        i = i - 1u64
+        let r = d.hits[i]
+        if lx >= r.x && lx <= r.x + r.w
+            && ly >= r.y && ly <= r.y + r.h {
+            return r.id
+        }
+    }
+    0u64
+}
+
+// Screen anchor -> root origin in pixels.
+pub fn ui_anchor_origin(anchor: u64, margin: f64,
+    root_w: f64, root_h: f64, screen_w: f64,
+    screen_h: f64) -> (f64, f64) {
+    let col = (anchor % 3u64).to_f64()
+    let row = (anchor / 3u64).to_f64()
+    let x = col * 0.5 * (screen_w - root_w)
+        + (if col == 0.0 { margin }
+           else if col == 2.0 { -margin } else { 0.0 })
+    let y = row * 0.5 * (screen_h - root_h)
+        + (if row == 0.0 { margin }
+           else if row == 2.0 { -margin } else { 0.0 })
+    (x, y)
+}
+
+// ---- Surfaces: the same tree in screen or world space ---------
+
+pub struct UiSurface {
+    origin: V3  // world pos of local (0,0)
+    right: V3   // unit, local +x
+    down: V3    // unit, local +y
+    scale: f64  // metres (or px) per local unit
+    depth: u64  // UI_DEPTH_TESTED / UI_DEPTH_TOP
+    screen: bool // overlay: ortho projection, origin in px
+}
+
+pub fn ui_surface_screen(origin_x: f64, origin_y: f64,
+    depth: u64) -> UiSurface {
+    UiSurface {
+        origin: v3(origin_x, origin_y, 0.0),
+        right: v3(1.0, 0.0, 0.0), down: v3(0.0, 1.0, 0.0),
+        scale: 1.0, depth: depth, screen: true }
+}
+
+// World panel from yaw (0 faces +Z/south, panel readable from
+// the south): right rotates with yaw, down is world -Y.
+pub fn ui_surface_world(centre: V3, yaw: f64, scale: f64,
+    root_w: f64, root_h: f64, depth: u64) -> UiSurface {
+    let right = v3(yaw.cos(), 0.0, -yaw.sin())
+    let down = v3(0.0, -1.0, 0.0)
+    let origin = vsub(vsub(centre,
+        vscale(right, root_w * 0.5 * scale)),
+        vscale(down, root_h * 0.5 * scale))
+    UiSurface { origin: origin, right: right, down: down,
+        scale: scale, depth: depth, screen: false }
+}
+
+// Billboard basis facing the camera (full, incl. pitch).
+pub fn ui_billboard_basis(eye: V3, target: V3) -> (V3, V3) {
+    let fwd = vnorm(vsub(target, eye))
+    let right = vnorm(vcross(fwd, v3(0.0, 1.0, 0.0)))
+    let up = vcross(right, fwd)
+    (right, vscale(up, -1.0))
+}
+
+// Metres per local unit so 1 unit = 1 screen px at `dist`
+// (screen-constant nameplates). Caller clamps dist.
+pub fn ui_screen_constant_scale(dist: f64, fov_deg: f64,
+    screen_h: f64) -> f64 {
+    let half = fov_deg * 3.14159265358979 / 360.0
+    dist * 2.0 * (half.sin() / half.cos()) / screen_h
+}
+
+// Billboard surface anchored at a world point: (ax, ay) is the
+// anchor fraction of the root rect (0.5, 1.0 = bottom-centre,
+// for nameplates above heads).
+pub fn ui_surface_billboard(anchor_point: V3, eye: V3,
+    target: V3, scale: f64, root_w: f64, root_h: f64,
+    ax: f64, ay: f64, depth: u64) -> UiSurface {
+    let (right, down) = ui_billboard_basis(eye, target)
+    let origin = vsub(vsub(anchor_point,
+        vscale(right, ax * root_w * scale)),
+        vscale(down, ay * root_h * scale))
+    UiSurface { origin: origin, right: right, down: down,
+        scale: scale, depth: depth, screen: false }
+}
+
+pub fn ui_surface_point(s: UiSurface, lx: f64, ly: f64) -> V3 {
+    vadd(s.origin, vadd(vscale(s.right, lx * s.scale),
+        vscale(s.down, ly * s.scale)))
+}
+
+pub struct UiPlaced {
+    surface: UiSurface
+    draw: UiDraw
+}
+
+// Ray vs placed surface: returns (hit_id, t, lx, ly); hit_id 0
+// and t < 0 on miss (parallel, behind, or outside root rect).
+// Hit id may be 0 with t >= 0 when the ray lands on the panel
+// but not on a widget (occlusion still counts for stacking).
+pub fn ui_raycast(p: UiPlaced, ray_origin: V3,
+    ray_dir: V3) -> (u64, f64, f64, f64) {
+    let s = p.surface
+    let normal = vnorm(vcross(s.right, s.down))
+    let denom = vdot(ray_dir, normal)
+    if denom.abs() < 0.000001 {
+        return (0u64, -1.0, 0.0, 0.0)
+    }
+    let t = vdot(vsub(s.origin, ray_origin), normal) / denom
+    if t < 0.0 { return (0u64, -1.0, 0.0, 0.0) }
+    let point = vadd(ray_origin, vscale(ray_dir, t))
+    let rel = vsub(point, s.origin)
+    let lx = vdot(rel, s.right) / s.scale
+    let ly = vdot(rel, s.down) / s.scale
+    if lx < 0.0 || ly < 0.0 || lx > p.draw.root_w
+        || ly > p.draw.root_h {
+        return (0u64, -1.0, lx, ly)
+    }
+    (ui_hit_test(p.draw, lx, ly), t, lx, ly)
+}
+
+// Nearest surface hit across a placed list (world panels).
+pub fn ui_raycast_all(placed: Vec<UiPlaced>, ray_origin: V3,
+    ray_dir: V3) -> (u64, f64) {
+    let best_id: u64 = 0
+    let best_t: f64 = -1.0
+    for i in 0..placed.len() {
+        if placed[i].surface.screen { continue }
+        let (id, t, _lx, _ly) = ui_raycast(
+            placed[i].clone(), ray_origin, ray_dir)
+        if t >= 0.0 && (best_t < 0.0 || t < best_t) {
+            best_t = t
+            best_id = id
+        }
+    }
+    (best_id, best_t)
+}
+
+// World -> screen px. Returns (x, y, depth, visible).
+pub fn ui_project(point: V3, eye: V3, target: V3,
+    fov_deg: f64, screen_w: f64, screen_h: f64)
+    -> (f64, f64, f64, bool) {
+    let view = mat_look_at(eye, target, v3(0.0, 1.0, 0.0))
+    let p = mat_point(view, point)
+    let depth = -p.z
+    if depth <= 0.05 {
+        return (0.0, 0.0, depth, false)
+    }
+    let half = fov_deg * 3.14159265358979 / 360.0
+    let f = half.cos() / half.sin()
+    let aspect = screen_w / screen_h
+    let ndc_x = f / aspect * p.x / depth
+    let ndc_y = f * p.y / depth
+    let x = (ndc_x + 1.0) * 0.5 * screen_w
+    let y = (1.0 - ndc_y) * 0.5 * screen_h
+    (x, y, depth,
+        x >= 0.0 && x <= screen_w && y >= 0.0 && y <= screen_h)
+}
+
+// Camera centre ray (crosshair pointer for world UI).
+pub fn ui_centre_ray(eye: V3, target: V3) -> (V3, V3) {
+    (eye, vnorm(vsub(target, eye)))
+}
+
+// ---- Self-test (ui-test verb; also unit tests below) ----------
+
+pub fn ui_self_test() -> (u64, u64, str) {
+    let passed: u64 = 0
+    let failed: u64 = 0
+    let log = ""
+    let font = ui_font_new()
+
+    // Glyph coverage: 95 glyphs, all but space draw, in-bounds.
+    let glyph_ok = font.glyphs.len() == 95u64
+    let seg_total: u64 = 0
+    for i in 0..font.glyphs.len() {
+        let segs = font.glyphs[i]
+        seg_total = seg_total + segs.len() / 4u64
+        if i > 0u64 && segs.is_empty() { glyph_ok = false }
+        let s: u64 = 0
+        while s + 3u64 < segs.len() {
+            if segs[s] < -0.01 || segs[s] > 4.01
+                || segs[s + 1u64] < -2.01
+                || segs[s + 1u64] > 6.01 {
+                glyph_ok = false
+            }
+            s = s + 4u64
+        }
+    }
+    if glyph_ok { passed = passed + 1u64 }
+    else { failed = failed + 1u64 }
+    log = "${log}glyphs=95 segments=${seg_total} "
+
+    // Text measure: monospace advance, trailing trimmed.
+    let w_hello = ui_text_width("Hello", 30.0)
+    if w_hello > 119.0 && w_hello < 121.0
+        && ui_text_width("", 30.0) == 0.0
+        && ui_text_width("i", 30.0) == 20.0 {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+    log = "${log}text-width(5ch@30)=${w_hello} "
+
+    // Number formatting.
+    if ui_fmt_fixed(12.34, 1u64) == "12.3"
+        && ui_fmt_fixed(0.05, 1u64) == "0.1"
+        && ui_fmt_fixed(1000.0 / 16.6, 0u64) == "60"
+        && ui_fmt_fixed(-2.5, 1u64) == "-2.5" {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+
+    // Layout: column panel of label + row(button, progress).
+    let kids = Vec.new<UiNode>()
+    kids.push(ui_label("TOWN", 28.0))
+    let row_kids = Vec.new<UiNode>()
+    row_kids.push(ui_button(7u64, "E Talk", 20.0))
+    row_kids.push(ui_progress(0.5, 120.0, 12.0))
+    let row = ui_row(row_kids)
+    row.gap = 10.0
+    row.align = UI_CENTER
+    kids.push(row)
+    let root = ui_panel(kids)
+    root.align = UI_CENTER
+    let (rw, rh) = ui_measure(root.clone())
+    let d = ui_draw_new()
+    ui_emit_root(mut d, font, root, ui_pointer_new())
+    if rw > 200.0 && rh > 80.0 && d.quads.len() > 20u64
+        && d.hits.len() == 1u64 && d.hits[0u64].id == 7u64 {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+    log = "${log}panel=${rw}x${rh} quads=${d.quads.len()} "
+
+    // Hit test centre of button hits, corner misses.
+    let hb = d.hits[0u64]
+    if ui_hit_test(d, hb.x + hb.w * 0.5, hb.y + hb.h * 0.5)
+            == 7u64
+        && ui_hit_test(d, 1.0, 1.0) == 0u64 {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+
+    // Grow: fixed-width row, spacer grows to fill.
+    let gk = Vec.new<UiNode>()
+    gk.push(ui_label("A", 20.0))
+    let spacer = ui_node(UI_PANEL)
+    spacer.bg_a = 0.0
+    spacer.pad = 0.0
+    spacer.grow = 1.0
+    spacer.id = 9u64
+    gk.push(spacer)
+    gk.push(ui_label("B", 20.0))
+    let grow_row = ui_row(gk)
+    grow_row.w = 300.0
+    grow_row.h = 30.0
+    let gd = ui_draw_new()
+    ui_emit_root(mut gd, font, grow_row, ui_pointer_new())
+    if gd.hits.len() == 1u64 && gd.hits[0u64].w > 200.0 {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+
+    // Anchors: TL margin, BR margin, centre.
+    let (ax0, ay0) = ui_anchor_origin(UI_ANCHOR_TL, 16.0,
+        380.0, 150.0, 1920.0, 1080.0)
+    let (ax1, ay1) = ui_anchor_origin(UI_ANCHOR_BR, 16.0,
+        380.0, 150.0, 1920.0, 1080.0)
+    let (ax2, ay2) = ui_anchor_origin(UI_ANCHOR_MC, 16.0,
+        380.0, 150.0, 1920.0, 1080.0)
+    if ax0 == 16.0 && ay0 == 16.0 && ax1 == 1524.0
+        && ay1 == 914.0 && ax2 == 770.0 && ay2 == 465.0 {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+
+    // World surface + raycast hit/miss/behind.
+    let surf = ui_surface_world(v3(0.0, 1.5, -10.0), 0.0,
+        0.01, d.root_w, d.root_h, UI_DEPTH_TESTED)
+    let placed = UiPlaced { surface: surf.clone(), draw: d }
+    // Ray at button centre (world point from local centre).
+    let btn_world = ui_surface_point(surf,
+        hb.x + hb.w * 0.5, hb.y + hb.h * 0.5)
+    let eye = v3(btn_world.x, btn_world.y, 0.0)
+    let (hit_id, hit_t, _lx, _ly) = ui_raycast(placed.clone(),
+        eye, v3(0.0, 0.0, -1.0))
+    let (miss_id, miss_t, _mx, _my) = ui_raycast(placed.clone(),
+        v3(50.0, 50.0, 0.0), v3(0.0, 0.0, -1.0))
+    let (_bid, behind_t, _bx, _by) = ui_raycast(placed.clone(),
+        eye, v3(0.0, 0.0, 1.0))
+    if hit_id == 7u64 && hit_t > 9.9 && hit_t < 10.1
+        && miss_id == 0u64 && miss_t < 0.0 && behind_t < 0.0 {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+    log = "${log}ray-hit t=${hit_t} "
+
+    // Billboard basis orthonormal; screen-constant scale grows
+    // with distance and halves when screen height doubles.
+    let (bright, bdown) = ui_billboard_basis(
+        v3(0.0, 1.7, 0.0), v3(3.0, 1.2, -10.0))
+    let s10 = ui_screen_constant_scale(10.0, 62.0, 1080.0)
+    let s20 = ui_screen_constant_scale(20.0, 62.0, 1080.0)
+    let s10h = ui_screen_constant_scale(10.0, 62.0, 2160.0)
+    if vlen(bright) > 0.999 && vlen(bright) < 1.001
+        && vdot(bright, bdown).abs() < 0.001
+        && s20 > s10 * 1.99 && s20 < s10 * 2.01
+        && s10h > s10 * 0.49 && s10h < s10 * 0.51 {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+    log = "${log}scale@10m=${s10} "
+
+    // Projection: centre projects to screen centre, behind
+    // camera invisible, off-axis point lands right of centre.
+    let (px, py, pdepth, pvis) = ui_project(
+        v3(0.0, 1.7, -10.0), v3(0.0, 1.7, 0.0),
+        v3(0.0, 1.7, -1.0), 62.0, 1920.0, 1080.0)
+    let (qx, _qy, _qd, qvis) = ui_project(
+        v3(5.0, 1.7, -10.0), v3(0.0, 1.7, 0.0),
+        v3(0.0, 1.7, -1.0), 62.0, 1920.0, 1080.0)
+    let (_rx, _ry, _rd, rvis) = ui_project(
+        v3(0.0, 1.7, 10.0), v3(0.0, 1.7, 0.0),
+        v3(0.0, 1.7, -1.0), 62.0, 1920.0, 1080.0)
+    if px > 959.0 && px < 961.0 && py > 539.0 && py < 541.0
+        && pdepth > 9.9 && pdepth < 10.1 && pvis
+        && qx > 960.0 && qvis && !rvis {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+    log = "${log}project=(${px},${py}) "
+
+    // Pointer click: press+release same widget clicks; drag
+    // off before release does not.
+    let ptr = ui_pointer_new()
+    let c1 = ui_pointer_update(mut ptr, 7u64, true)
+    let c2 = ui_pointer_update(mut ptr, 7u64, false)
+    let c3 = ui_pointer_update(mut ptr, 7u64, true)
+    let c4 = ui_pointer_update(mut ptr, 0u64, false)
+    if c1 == 0u64 && c2 == 7u64 && c3 == 0u64 && c4 == 0u64 {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+
+    // GPU contract sizes (272 B lesson: assert, don't assume).
+    if UI_UNIFORM_SIZE == 64u64 + 16u64
+        && UI_VERTEX_SIZE == UI_QUAD_FLOATS * 4u64
+        && UI_UNIFORM_SIZE % 16u64 == 0u64 {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+
+    (passed, failed, log)
+}
+
+test "ui layout, raycast, projection self-test" {
+    let (passed, failed, _log) = ui_self_test()
+    assert failed == 0u64
+    assert passed >= 10u64
+}
+
+test "ui text measure and format" {
+    assert ui_text_width("ABC", 60.0) == 140.0
+    assert ui_fmt_fixed(3.14159, 2u64) == "3.14"
+    assert ui_fmt_fixed(9.99, 1u64) == "10.0"
+}

@@ -1,5 +1,7 @@
-// glTF 2.0 binary (GLB) import: JSON chunk + binary buffers, one
-// skinned mesh primitive, one animation clip, base-colour texture.
+// glTF 2.0 binary (GLB) import: JSON chunk + binary buffers,
+// skinned mesh primitives, animation clips, PBR materials with
+// base-colour / metallic-roughness / normal / occlusion maps
+// decoded into the texture bank (docs/PBR.md).
 // Authoring format only — the runtime format is a baked flat binary
 // later (docs/GLTF.md). Own parser; no code copied.
 namespace atrium
@@ -407,6 +409,62 @@ pub fn gltf_apply_animation(mut model: GltfModel, data: Vec<u8>,
     true
 }
 
+// Decode one glTF texture (embedded image only; external URIs
+// and KHR_texture_basisu are bake-decoder future work, see
+// docs/CANNIBALISE.md) into the bank, cached by texture index.
+// Returns the bank index or -1.
+fn resolve_texture(root: Json, data: Vec<u8>, bin_start: u64,
+    tex_index: i64, mut textures: Vec<TexImage>,
+    mut cache: Vec<i64>) -> i64 {
+    if tex_index < 0i64
+        || tex_index.to_u64()
+            >= json_count(json_get(root, "textures")) {
+        return -1i64
+    }
+    let texture = json_at(json_get(root, "textures"),
+        tex_index.to_u64())
+    let source = json_get(texture, "source")
+    let image_index = match source {
+        Json.Num(v) => v.to_u64(),
+        _ => return -1i64,
+    }
+    if image_index >= cache.len() { return -1i64 }
+    let cached = cache[image_index]
+    if cached == -2i64 { return -1i64 }
+    if cached >= 0i64 { return cached }
+    cache[image_index] = -2i64
+    let image_json = json_at(json_get(root, "images"), image_index)
+    let view_ref = json_get(image_json, "bufferView")
+    let view_index = match view_ref {
+        Json.Num(v) => v.to_u64(),
+        _ => return -1i64,
+    }
+    let view = json_at(json_get(root, "bufferViews"), view_index)
+    let img_off = bin_start
+        + json_num(json_get(view, "byteOffset"), 0.0).to_u64()
+    let img_len = json_num(json_get(view, "byteLength"), 0.0).to_u64()
+    if img_off + img_len > data.len() { return -1i64 }
+    let img_bytes = Vec.new<u8>()
+    for i in 0..img_len { img_bytes.push(data[img_off + i]) }
+    let decoded = try image.decode(img_bytes.view_of(), image.Caps {})
+    match decoded {
+        Result.Ok(img) => {
+            let w = img.w.to_u64()
+            let h = img.h.to_u64()
+            if w == 0u64 || h == 0u64 { return -1i64 }
+            let channels = img.pixels.len() / (w * h)
+            let pixels = Vec.new<u8>()
+            for b in img.pixels { pixels.push(b) }
+            textures.push(TexImage { w: w, h: h,
+                channels: channels, pixels: pixels })
+            let bank_index = (textures.len() - 1u64).to_i64()
+            cache[image_index] = bank_index
+            bank_index
+        },
+        Result.Err(_) => -1i64,
+    }
+}
+
 pub fn gltf_parse(data: Vec<u8>) -> GltfModel {
     // GLB header + JSON chunk + BIN chunk.
     let json_len = read_u32le(data, 12u64).to_u64()
@@ -456,8 +514,9 @@ pub fn gltf_parse(data: Vec<u8>) -> GltfModel {
     }
 
     // All mesh primitives concatenated (multi-primitive /
-    // multi-material). Morph targets -> sparse CSR (not applied
-    // at runtime yet; baked for the rig to drive later).
+    // multi-material). Morph targets -> sparse CSR + names
+    // (mesh extras.targetNames), applied at runtime by the
+    // face rig (src/face.blood, docs/FACE-HAIR.md).
     let positions = Vec.new<V3>()
     let normals = Vec.new<V3>()
     let uvs = Vec.new<f64>()
@@ -472,11 +531,15 @@ pub fn gltf_parse(data: Vec<u8>) -> GltfModel {
     let morph_verts = Vec.new<u64>()
     let morph_dpos = Vec.new<f32>()
     let morph_dnrm = Vec.new<f32>()
+    let morph_names = Vec.new<str>()
     let tex_material: u64 = 0
     let biggest_prim_verts: u64 = 0
     let meshes_json = json_get(root, "meshes")
     for mi in 0..json_count(meshes_json) {
-        let prims = json_get(json_at(meshes_json, mi), "primitives")
+        let mesh_json = json_at(meshes_json, mi)
+        let target_names = json_get(
+            json_get(mesh_json, "extras"), "targetNames")
+        let prims = json_get(mesh_json, "primitives")
         for pi in 0..json_count(prims) {
             let prim = json_at(prims, pi)
             prim_count = prim_count + 1u64
@@ -546,6 +609,9 @@ pub fn gltf_parse(data: Vec<u8>) -> GltfModel {
                     }
                 }
                 morph_row_ptr.push(morph_verts.len())
+                morph_names.push(if ti < json_count(target_names) {
+                    json_str(json_at(target_names, ti))
+                } else { "" })
             }
         }
     }
@@ -570,71 +636,81 @@ pub fn gltf_parse(data: Vec<u8>) -> GltfModel {
     // replace it later via gltf_apply_animation).
     let (channels, duration) = parse_channels(root.clone(), data, bin_start, 0u64)
 
-    // Materials: base colours for all; embedded base-colour
-    // texture from the first material that has one.
+    // Materials: factors + texture slots for all (pbr.blood);
+    // every image a slot references is decoded once into the
+    // texture bank (shared ORM images stored once). Images no
+    // material references are not decoded.
     let materials_json = json_get(root, "materials")
     let mat_colors = Vec.new<Col>()
-    let mat_tex = Vec.new<u64>()
     let mat_names = Vec.new<str>()
     let mat_rough = Vec.new<f64>()
+    let mat_metal = Vec.new<f64>()
+    let mat_normal_scale = Vec.new<f64>()
+    let mat_ao_strength = Vec.new<f64>()
+    let mat_refs = Vec.new<(i64, i64, i64, i64)>()
     for mi in 0..json_count(materials_json) {
-        mat_names.push(json_str(json_get(
-            json_at(materials_json, mi), "name")))
-        let pbr_m = json_get(json_at(materials_json, mi),
-            "pbrMetallicRoughness")
-        mat_rough.push(json_num(json_get(pbr_m,
-            "roughnessFactor"), 0.85))
-        let factor_m = json_get(pbr_m, "baseColorFactor")
-        if json_count(factor_m) >= 3u64 {
-            mat_colors.push(col(
-                json_num(json_at(factor_m, 0u64), 1.0),
-                json_num(json_at(factor_m, 1u64), 1.0),
-                json_num(json_at(factor_m, 2u64), 1.0)))
-        } else { mat_colors.push(col(1.0, 1.0, 1.0)) }
-        mat_tex.push(0u64)
+        let mat_json = json_at(materials_json, mi)
+        mat_names.push(json_str(json_get(mat_json, "name")))
+        let (base, factors, refs) = material_parse(mat_json)
+        mat_colors.push(base)
+        mat_rough.push(factors.roughness)
+        mat_metal.push(factors.metallic)
+        mat_normal_scale.push(factors.normal_scale)
+        mat_ao_strength.push(factors.ao_strength)
+        mat_refs.push(refs)
     }
     if mat_colors.len() == 0u64 {
+        // glTF default material.
+        let d = pbr_defaults()
         mat_colors.push(col(1.0, 1.0, 1.0))
-        mat_tex.push(0u64)
         mat_names.push("")
-        mat_rough.push(0.85)
+        mat_rough.push(d.roughness)
+        mat_metal.push(d.metallic)
+        mat_normal_scale.push(d.normal_scale)
+        mat_ao_strength.push(d.ao_strength)
+        mat_refs.push((-1i64, -1i64, -1i64, -1i64))
     }
+    // Resolve glTF texture indices to bank indices, decoding each
+    // referenced image once (cache keyed by image index: several
+    // textures may share one image). -1 unseen, -2 undecodable.
+    let textures = Vec.new<TexImage>()
+    let tex_cache = Vec.filled<i64>(
+        json_count(json_get(root, "images")), -1i64)
+    let mat_slot_base = Vec.new<i64>()
+    let mat_slot_mr = Vec.new<i64>()
+    let mat_slot_normal = Vec.new<i64>()
+    let mat_slot_ao = Vec.new<i64>()
+    for mi in 0..mat_refs.len() {
+        let refs = mat_refs[mi]
+        mat_slot_base.push(resolve_texture(root, data, bin_start,
+            refs.0, mut textures, mut tex_cache))
+        mat_slot_mr.push(resolve_texture(root, data, bin_start,
+            refs.1, mut textures, mut tex_cache))
+        mat_slot_normal.push(resolve_texture(root, data, bin_start,
+            refs.2, mut textures, mut tex_cache))
+        mat_slot_ao.push(resolve_texture(root, data, bin_start,
+            refs.3, mut textures, mut tex_cache))
+    }
+    // Primary base-colour material: first with a decoded base
+    // map (the pre-PBR behaviour), else the largest primitive's.
+    for mi in 0..mat_slot_base.len() {
+        if mat_slot_base[mi] >= 0i64 {
+            tex_material = mi
+            break
+        }
+    }
+    if tex_material >= mat_colors.len() { tex_material = 0u64 }
     let base_color = mat_colors[tex_material]
     let tex_w: u64 = 0
     let tex_h: u64 = 0
     let tex_pixels = Vec.new<u8>()
     let tex_channels: u64 = 0
-    for mi in 0..json_count(materials_json) {
-        if tex_w > 0u64 { break }
-        let pbr_m = json_get(json_at(materials_json, mi),
-            "pbrMetallicRoughness")
-        let tex_ref = json_get(pbr_m, "baseColorTexture")
-        if json_count(tex_ref) == 0u64 { continue }
-        let texture = json_at(json_get(root, "textures"),
-            json_num(json_get(tex_ref, "index"), 0.0).to_u64())
-        let image_json = json_at(json_get(root, "images"),
-            json_num(json_get(texture, "source"), 0.0).to_u64())
-        let view = json_at(json_get(root, "bufferViews"),
-            json_num(json_get(image_json, "bufferView"), 0.0).to_u64())
-        let img_off = bin_start
-            + json_num(json_get(view, "byteOffset"), 0.0).to_u64()
-        let img_len = json_num(json_get(view, "byteLength"), 0.0).to_u64()
-        let img_bytes = Vec.new<u8>()
-        for i in 0..img_len { img_bytes.push(data[img_off + i]) }
-        let decoded = try image.decode(img_bytes.view_of(), image.Caps {})
-        match decoded {
-            Result.Ok(img) => {
-                tex_w = img.w.to_u64()
-                tex_h = img.h.to_u64()
-                if tex_w > 0u64 && tex_h > 0u64 {
-                    tex_channels = img.pixels.len() / (tex_w * tex_h)
-                }
-                for b in img.pixels { tex_pixels.push(b) }
-                mat_tex[mi] = 1u64
-                tex_material = mi
-            },
-            Result.Err(_) => {},
-        }
+    if mat_slot_base[tex_material] >= 0i64 {
+        let tex = textures[mat_slot_base[tex_material].to_u64()]
+        tex_w = tex.w
+        tex_h = tex.h
+        tex_channels = tex.channels
+        for b in tex.pixels { tex_pixels.push(b) }
     }
 
     GltfModel {
@@ -652,9 +728,16 @@ pub fn gltf_parse(data: Vec<u8>) -> GltfModel {
         base_color: base_color,
         tri_material: tri_material,
         mat_colors: mat_colors,
-        mat_tex: mat_tex,
         mat_names: mat_names,
         mat_rough: mat_rough,
+        mat_metal: mat_metal,
+        mat_normal_scale: mat_normal_scale,
+        mat_ao_strength: mat_ao_strength,
+        mat_slot_base: mat_slot_base,
+        mat_slot_mr: mat_slot_mr,
+        mat_slot_normal: mat_slot_normal,
+        mat_slot_ao: mat_slot_ao,
+        textures: textures,
         tex_material: tex_material,
         prim_count: prim_count,
         morph_count: morph_count,
@@ -662,6 +745,7 @@ pub fn gltf_parse(data: Vec<u8>) -> GltfModel {
         morph_verts: morph_verts,
         morph_dpos: morph_dpos,
         morph_dnrm: morph_dnrm,
+        morph_names: morph_names,
         tex_w: tex_w,
         tex_h: tex_h,
         tex_pixels: tex_pixels,
@@ -684,8 +768,15 @@ pub fn gltf_set_external_texture(mut model: GltfModel, data: Vec<u8>)
             }
             model.tex_pixels = Vec.new<u8>()
             for b in img.pixels { model.tex_pixels.push(b) }
-            if model.tex_material < model.mat_tex.len() {
-                model.mat_tex[model.tex_material] = 1u64
+            // Append to the bank (never overwrite a shared
+            // image) and point the primary slot at it.
+            model.textures.push(TexImage {
+                w: model.tex_w, h: model.tex_h,
+                channels: model.tex_channels,
+                pixels: model.tex_pixels.clone() })
+            if model.tex_material < model.mat_slot_base.len() {
+                model.mat_slot_base[model.tex_material]
+                    = (model.textures.len() - 1u64).to_i64()
             }
             true
         },

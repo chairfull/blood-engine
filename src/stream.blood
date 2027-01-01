@@ -1,0 +1,1325 @@
+// Streaming cells: world residency by budget, no loading bars.
+// The world is two regions (portal-linked), each a 4x4 grid of
+// 250 m cells over the 1 km stamp document. Cells stream in/out
+// around the player: FULL ring (tile + props + characters),
+// HLOD ring (tile at cluster-LOD stride, no props/characters),
+// evicted beyond. Stamp tiles bake on demand per cell
+// (terrain_bake_at, deterministic, world-coordinate field so
+// neighbours agree on edges), at most STREAM_BAKE_PER_UPDATE
+// bakes per update so crossing a boundary never hitches on a
+// whole ring; the player cell always bakes first. A byte budget
+// downgrades far FULL cells to HLOD, then evicts far HLOD
+// cells, before it ever touches the player cell. The portal is
+// a doorway volume at the town pad: near it, the destination
+// reg's ring prefetches under the same budget; crossing swaps
+// reg + cell set in place (player state, character records
+// and counters preserved), no load, no scene swap.
+// See docs/STREAMING.md.
+namespace atrium
+
+pub const STREAM_GRID: u64 = 4
+pub const STREAM_CELL_M: f64 = 250.0
+pub const STREAM_TILE_N: u64 = 65
+pub const STREAM_TIER_NONE: u64 = 0
+pub const STREAM_TIER_HLOD: u64 = 1
+pub const STREAM_TIER_FULL: u64 = 2
+pub const STREAM_BAKE_PER_UPDATE: u64 = 2
+pub const STREAM_BUDGET_BYTES: u64 = 16000000
+pub const STREAM_PORTAL_PREFETCH_M: f64 = 70.0
+pub const STREAM_CHARS_PER_CELL: u64 = 2
+
+pub struct StreamCell {
+    reg: u64
+    cx: u64
+    cz: u64
+    tier: u64
+    want_tier: u64
+    prio: f64       // lower = nearer / more important
+    hash: u64       // heightfield hash of last bake (0 = never)
+    props: u64      // scatter props counted at bake
+    bake_ms: f64
+    tile: TerrainTile
+}
+
+pub struct StreamChar {
+    reg: u64
+    cx: u64
+    cz: u64
+    home_x: f64
+    home_z: f64
+    phase: f64      // advances only while resident; preserved
+    speed: f64      // dormant (frozen, never reset on evict)
+}
+
+pub struct StreamWorld {
+    docs: Vec<StampDoc>        // reg 0, reg 1 (variant)
+    cells: Vec<StreamCell>     // 2 * GRID * GRID
+    chars: Vec<StreamChar>
+    reg: u64
+    budget: u64
+    asset_bytes: u64           // shared character asset, counted
+    asset_refs: u64            // once while any char resident
+    portal_x: Vec<f64>         // per reg, at the town pad
+    portal_z: Vec<f64>
+    portal_inside: bool
+    crossings: u64
+    tick: u64
+    bakes: u64
+    evictions: u64
+    downgrades: u64
+    bake_ms_total: f64
+    bake_ms_max: f64
+    resident_bytes: u64
+    tris_dirty: bool
+    proxy: ClusterMesh         // HLOD error model (slice 3)
+}
+
+fn stream_empty_tile() -> TerrainTile {
+    TerrainTile { n: 0u64, size: STREAM_CELL_M, ox: 0.0, oz: 0.0,
+        water: -1000.0, height: Vec.new<f64>(),
+        biome: Vec.new<u64>(), road_mask: Vec.new<f64>(),
+        walkable: Vec.new<u64>(), detail_mask: Vec.new<f64>() }
+}
+
+@overflow(wrap)
+fn stream_hash01(seed: u64, a: u64, b: u64) -> f64 {
+    let h: u64 = seed ^ (a * 0x9E3779B97F4A7C15)
+        ^ (b * 0xC2B2AE3D27D4EB4F)
+    h = (h ^ (h >> 29u64)) * 0xBF58476D1CE4E5B9
+    h = h ^ (h >> 32u64)
+    (h % 100000u64).to_f64() / 100000.0
+}
+
+// Region 1: deterministic variant of the same document --
+// mirrored stamps/roads, new seed, higher water. A second
+// authored document drops in here unchanged; the portal and
+// residency code never care which.
+fn stream_variant_doc(doc: StampDoc) -> StampDoc {
+    let stamps = Vec.new<Stamp>()
+    for s in doc.stamps {
+        let pts = Vec.new<f64>()
+        for k in 0..s.pts.len() / 2u64 {
+            pts.push(-s.pts[k * 2u64])
+            pts.push(s.pts[k * 2u64 + 1u64])
+        }
+        stamps.push(Stamp { kind: s.kind, height: s.height,
+            falloff: s.falloff, detail: s.detail, biome: s.biome,
+            pts: pts })
+    }
+    let roads = Vec.new<Road>()
+    for r in doc.roads {
+        let pts = Vec.new<f64>()
+        for k in 0..r.pts.len() / 2u64 {
+            pts.push(-r.pts[k * 2u64])
+            pts.push(r.pts[k * 2u64 + 1u64])
+        }
+        roads.push(Road { width: r.width, grade: r.grade,
+            pts: pts })
+    }
+    StampDoc { seed: doc.seed + 777u64, size: doc.size,
+        water: doc.water + 0.8, detail_amp: doc.detail_amp,
+        detail_scale: doc.detail_scale, stamps: stamps,
+        roads: roads }
+}
+
+fn stream_pad_centre(doc: StampDoc) -> (f64, f64) {
+    for s in doc.stamps {
+        if s.kind != 2u64 { continue }
+        let cx: f64 = 0.0
+        let cz: f64 = 0.0
+        let count = s.pts.len() / 2u64
+        for k in 0..count {
+            cx = cx + s.pts[k * 2u64]
+            cz = cz + s.pts[k * 2u64 + 1u64]
+        }
+        if count > 0u64 {
+            return (cx / count.to_f64(), cz / count.to_f64())
+        }
+    }
+    (0.0, 0.0)
+}
+
+// Unit grid cluster chain as the HLOD error model: pick_level
+// on this proxy (scaled to a cell) chooses the HLOD stride, so
+// far-cell density follows the slice-3 screen-error rule
+// instead of a hand-tuned distance table.
+fn stream_proxy_mesh() -> ClusterMesh {
+    let n: u64 = 25
+    let positions = Vec.new<V3>()
+    for iz in 0..n {
+        for ix in 0..n {
+            positions.push(v3(ix.to_f64() / (n - 1u64).to_f64()
+                - 0.5, 0.0,
+                iz.to_f64() / (n - 1u64).to_f64() - 0.5))
+        }
+    }
+    let indices = Vec.new<u64>()
+    for iz in 0..n - 1u64 {
+        for ix in 0..n - 1u64 {
+            let a = iz * n + ix
+            indices.push(a); indices.push(a + n)
+            indices.push(a + 1u64)
+            indices.push(a + 1u64); indices.push(a + n)
+            indices.push(a + n + 1u64)
+        }
+    }
+    cluster_build(positions, indices)
+}
+
+pub fn stream_world_new(doc: StampDoc, budget: u64,
+    asset_bytes: u64) -> StreamWorld {
+    let docs = Vec.new<StampDoc>()
+    docs.push(doc.clone())
+    docs.push(stream_variant_doc(doc))
+    let cells = Vec.new<StreamCell>()
+    let chars = Vec.new<StreamChar>()
+    for reg in 0..2u64 {
+        for cz in 0..STREAM_GRID {
+            for cx in 0..STREAM_GRID {
+                cells.push(StreamCell { reg: reg, cx: cx,
+                    cz: cz, tier: STREAM_TIER_NONE,
+                    want_tier: STREAM_TIER_NONE, prio: 99.0,
+                    hash: 0u64, props: 0u64, bake_ms: 0.0,
+                    tile: stream_empty_tile() })
+                for k in 0..STREAM_CHARS_PER_CELL {
+                    let id = reg * 1000u64 + cz * 40u64
+                        + cx * 4u64 + k
+                    let ox = -500.0 + cx.to_f64() * STREAM_CELL_M
+                    let oz = -500.0 + cz.to_f64() * STREAM_CELL_M
+                    chars.push(StreamChar { reg: reg,
+                        cx: cx, cz: cz,
+                        home_x: ox + 30.0
+                            + stream_hash01(11u64, id, 1u64)
+                                * 190.0,
+                        home_z: oz + 30.0
+                            + stream_hash01(13u64, id, 2u64)
+                                * 190.0,
+                        phase: stream_hash01(17u64, id, 3u64)
+                            * 6.28,
+                        speed: 0.7
+                            + stream_hash01(19u64, id, 4u64)
+                                * 0.6 })
+                }
+            }
+        }
+    }
+    let portal_x = Vec.new<f64>()
+    let portal_z = Vec.new<f64>()
+    for reg in 0..2u64 {
+        let (px, pz) = stream_pad_centre(docs[reg])
+        portal_x.push(px)
+        portal_z.push(pz)
+    }
+    StreamWorld { docs: docs, cells: cells, chars: chars,
+        reg: 0u64, budget: budget, asset_bytes: asset_bytes,
+        asset_refs: 0u64, portal_x: portal_x,
+        portal_z: portal_z, portal_inside: false,
+        crossings: 0u64, tick: 0u64, bakes: 0u64,
+        evictions: 0u64, downgrades: 0u64, bake_ms_total: 0.0,
+        bake_ms_max: 0.0, resident_bytes: 0u64,
+        tris_dirty: true, proxy: stream_proxy_mesh() }
+}
+
+pub fn stream_cell_index(reg: u64, cx: u64, cz: u64) -> u64 {
+    reg * STREAM_GRID * STREAM_GRID + cz * STREAM_GRID + cx
+}
+
+pub fn stream_cell_at(x: f64, z: f64) -> (u64, u64) {
+    let cx = clampf((x + 500.0) / STREAM_CELL_M, 0.0, 3.999)
+    let cz = clampf((z + 500.0) / STREAM_CELL_M, 0.0, 3.999)
+    (cx.floor().to_u64(), cz.floor().to_u64())
+}
+
+fn stream_cheb(ax: u64, az: u64, bx: u64, bz: u64) -> f64 {
+    let dx = if ax > bx { ax - bx } else { bx - ax }
+    let dz = if az > bz { az - bz } else { bz - az }
+    std.num.max(dx, dz).to_f64()
+}
+
+// Desired tiers around (px,pz) in the current reg, plus the
+// portal destination ring when the player is near the doorway
+// (prefetch: crossing then needs no bake at all).
+fn stream_compute_wants(mut w: StreamWorld, px: f64, pz: f64) {
+    let (pcx, pcz) = stream_cell_at(px, pz)
+    let dx = px - w.portal_x[w.reg]
+    let dz = pz - w.portal_z[w.reg]
+    let near_portal = dx * dx + dz * dz
+        < STREAM_PORTAL_PREFETCH_M * STREAM_PORTAL_PREFETCH_M
+    let other = 1u64 - w.reg
+    let (ocx, ocz) = stream_cell_at(w.portal_x[other],
+        w.portal_z[other] + 4.5)
+    for i in 0..w.cells.len() {
+        let c = w.cells[i]
+        if c.reg == w.reg {
+            let d = stream_cheb(c.cx, c.cz, pcx, pcz)
+            w.cells[i].prio = d
+            w.cells[i].want_tier = if d <= 1.0 {
+                STREAM_TIER_FULL
+            } else if d <= 2.0 { STREAM_TIER_HLOD }
+            else { STREAM_TIER_NONE }
+        } else if near_portal {
+            let d = stream_cheb(c.cx, c.cz, ocx, ocz)
+            w.cells[i].prio = d + 0.5
+            // Destination cell FULL, its ring HLOD: prefetch
+            // must not steal the current ring's budget. Ring
+            // upgrades after crossing (no bake, tile resident).
+            w.cells[i].want_tier = if d < 0.5 {
+                STREAM_TIER_FULL
+            } else if d <= 2.0 { STREAM_TIER_HLOD }
+            else { STREAM_TIER_NONE }
+        } else {
+            w.cells[i].prio = 99.0
+            w.cells[i].want_tier = STREAM_TIER_NONE
+        }
+    }
+}
+
+// Stride for a resident cell: player cell full density, FULL
+// ring half, HLOD by cluster screen-error level (clamped).
+pub fn stream_cell_stride(w: StreamWorld, cell: StreamCell,
+    eye: V3) -> u64 {
+    if cell.tier == STREAM_TIER_FULL {
+        if cell.prio < 0.5 { return 1u64 }
+        return 2u64
+    }
+    let cx = -500.0 + cell.cx.to_f64() * STREAM_CELL_M
+        + STREAM_CELL_M * 0.5
+    let cz = -500.0 + cell.cz.to_f64() * STREAM_CELL_M
+        + STREAM_CELL_M * 0.5
+    let cam = camera_look(eye, v3(cx, eye.y, cz), PLAY_FOV,
+        1080u64)
+    let view = cluster_view(cam, 1920u64, 1080u64, 1.0, false)
+    let level = cluster_pick_level(w.proxy, view,
+        v3(cx, 0.0, cz), STREAM_CELL_M)
+    let stride: u64 = 4
+    for _i in 0..level {
+        if stride < 8u64 { stride = stride * 2u64 }
+    }
+    stride
+}
+
+fn stream_cell_bytes(w: StreamWorld, cell: StreamCell) -> u64 {
+    if cell.tier == STREAM_TIER_NONE { return 0u64 }
+    let tile_bytes = STREAM_TILE_N * STREAM_TILE_N * 40u64
+    let stride = if cell.tier == STREAM_TIER_HLOD { 4u64 }
+        else if cell.prio < 0.5 { 1u64 } else { 2u64 }
+    let quads = (STREAM_TILE_N - 1u64) / stride
+    let tri_bytes = quads * quads * 2u64 * 240u64
+    let prop_bytes = if cell.tier == STREAM_TIER_FULL {
+        cell.props * 96u64 } else { 0u64 }
+    tile_bytes + tri_bytes + prop_bytes
+}
+
+pub fn stream_resident_chars(w: StreamWorld) -> u64 {
+    let n: u64 = 0
+    for ch in w.chars {
+        let cell = w.cells[stream_cell_index(ch.reg, ch.cx,
+            ch.cz)]
+        if cell.tier == STREAM_TIER_FULL { n = n + 1u64 }
+    }
+    n
+}
+
+fn stream_recount(mut w: StreamWorld) {
+    let total: u64 = 0
+    for i in 0..w.cells.len() {
+        total = total + stream_cell_bytes(w, w.cells[i])
+    }
+    let chars = stream_resident_chars(w)
+    w.asset_refs = if chars > 0u64 { 1u64 } else { 0u64 }
+    total = total + chars * 128u64
+    if w.asset_refs > 0u64 { total = total + w.asset_bytes }
+    w.resident_bytes = total
+}
+
+@overflow(wrap)
+fn stream_tile_hash(tile: TerrainTile) -> u64 {
+    let h: u64 = 1469598103934665603
+    for i in 0..tile.height.len() {
+        let q = (tile.height[i] * 1000.0).to_i64().to_u64()
+        h = (h ^ q) * 1099511628211
+    }
+    h
+}
+
+fn stream_count_props(tile: TerrainTile) -> u64 {
+    let n: u64 = 0
+    for iz in 0..16u64 {
+        for ix in 0..16u64 {
+            let fx = ix.to_f64() / 16.0
+            let fz = iz.to_f64() / 16.0
+            let idx = (fz * 64.0).to_u64() * STREAM_TILE_N
+                + (fx * 64.0).to_u64()
+            if tile.biome[idx] == 4u64
+                || tile.biome[idx] == 0u64 {
+                if tile.road_mask[idx] < 0.15
+                    && tile.height[idx] > tile.water + 1.5 {
+                    n = n + 1u64
+                }
+            }
+        }
+    }
+    n
+}
+
+fn stream_bake_cell(mut w: StreamWorld, i: u64) {
+    let c = w.cells[i]
+    let ox = -500.0 + c.cx.to_f64() * STREAM_CELL_M
+    let oz = -500.0 + c.cz.to_f64() * STREAM_CELL_M
+    let t0 = std.perf.now_ns()
+    let tile = terrain_bake_at(w.docs[c.reg],
+        STREAM_TILE_N, ox, oz, STREAM_CELL_M)
+    let ms = (std.perf.now_ns() - t0).to_f64() / 1000000.0
+    w.cells[i].props = stream_count_props(tile)
+    w.cells[i].hash = stream_tile_hash(tile)
+    w.cells[i].tile = tile
+    w.cells[i].bake_ms = ms
+    w.bakes = w.bakes + 1u64
+    w.bake_ms_total = w.bake_ms_total + ms
+    if ms > w.bake_ms_max { w.bake_ms_max = ms }
+}
+
+// Conservative byte estimate for a wanted tier (props at max
+// count), used to cap wants to budget BEFORE applying them:
+// downgrading after upgrade would thrash every update
+// (re-upgrade -> downgrade -> tris rebuild per frame).
+fn stream_want_bytes(cell: StreamCell) -> u64 {
+    if cell.want_tier == STREAM_TIER_NONE { return 0u64 }
+    let tile_bytes = STREAM_TILE_N * STREAM_TILE_N * 40u64
+    let stride = if cell.want_tier == STREAM_TIER_HLOD { 4u64 }
+        else if cell.prio < 0.5 { 1u64 } else { 2u64 }
+    let quads = (STREAM_TILE_N - 1u64) / stride
+    let tri_bytes = quads * quads * 2u64 * 240u64
+    let prop_bytes = if cell.want_tier == STREAM_TIER_FULL {
+        256u64 * 96u64 } else { 0u64 }
+    tile_bytes + tri_bytes + prop_bytes
+}
+
+fn stream_cap_wants_to_budget(mut w: StreamWorld) {
+    loop {
+        let total: u64 = w.asset_bytes
+        let full_cells: u64 = 0
+        for i in 0..w.cells.len() {
+            total = total + stream_want_bytes(w.cells[i])
+            if w.cells[i].want_tier == STREAM_TIER_FULL {
+                full_cells = full_cells + 1u64
+            }
+        }
+        total = total + full_cells * STREAM_CHARS_PER_CELL
+            * 128u64
+        if total <= w.budget { break }
+        // Reduce the farthest want first (any tier): far HLOD
+        // goes before the near FULL ring. Player cell (prio 0)
+        // and portal destination cell (prio 0.5) never reduced.
+        let victim: u64 = w.cells.len()
+        let victim_prio: f64 = -1.0
+        for i in 0..w.cells.len() {
+            if w.cells[i].want_tier != STREAM_TIER_NONE
+                && w.cells[i].prio > 0.5
+                && w.cells[i].prio > victim_prio {
+                victim_prio = w.cells[i].prio
+                victim = i
+            }
+        }
+        if victim >= w.cells.len() { break }
+        w.cells[victim].want_tier =
+            w.cells[victim].want_tier - 1u64
+    }
+}
+
+// One residency update. Returns cells baked this update
+// (<= STREAM_BAKE_PER_UPDATE). Frees/downgrades are immediate;
+// bakes are nearest-first and amortised.
+pub fn stream_update(mut w: StreamWorld, px: f64, pz: f64)
+    -> u64 {
+    w.tick = w.tick + 1u64
+    stream_compute_wants(mut w, px, pz)
+    stream_cap_wants_to_budget(mut w)
+    // Free what is no longer wanted (cheap, no hitch).
+    for i in 0..w.cells.len() {
+        if w.cells[i].want_tier < w.cells[i].tier {
+            if w.cells[i].want_tier == STREAM_TIER_NONE {
+                w.cells[i].tile = stream_empty_tile()
+                w.cells[i].tier = STREAM_TIER_NONE
+                w.evictions = w.evictions + 1u64
+            } else {
+                w.cells[i].tier = STREAM_TIER_HLOD
+                w.downgrades = w.downgrades + 1u64
+            }
+            w.tris_dirty = true
+        }
+    }
+    // Bake / upgrade nearest-first, amortised.
+    let baked: u64 = 0
+    loop {
+        let best: u64 = w.cells.len()
+        let best_prio: f64 = 1000.0
+        for i in 0..w.cells.len() {
+            if w.cells[i].want_tier > w.cells[i].tier
+                && w.cells[i].prio < best_prio {
+                best_prio = w.cells[i].prio
+                best = i
+            }
+        }
+        if best >= w.cells.len() { break }
+        if w.cells[best].tier == STREAM_TIER_NONE {
+            if baked >= STREAM_BAKE_PER_UPDATE { break }
+            stream_bake_cell(mut w, best)
+            baked = baked + 1u64
+        }
+        w.cells[best].tier = w.cells[best].want_tier
+        w.tris_dirty = true
+    }
+    stream_recount(mut w)
+    // Budget: downgrade farthest FULL, then evict farthest
+    // HLOD. The player cell (prio 0) is never touched.
+    while w.resident_bytes > w.budget {
+        let victim: u64 = w.cells.len()
+        let victim_prio: f64 = -1.0
+        for i in 0..w.cells.len() {
+            if w.cells[i].tier == STREAM_TIER_FULL
+                && w.cells[i].prio > 0.5
+                && w.cells[i].prio > victim_prio {
+                victim_prio = w.cells[i].prio
+                victim = i
+            }
+        }
+        if victim < w.cells.len() {
+            w.cells[victim].tier = STREAM_TIER_HLOD
+            w.downgrades = w.downgrades + 1u64
+            w.tris_dirty = true
+            stream_recount(mut w)
+            continue
+        }
+        for i in 0..w.cells.len() {
+            if w.cells[i].tier == STREAM_TIER_HLOD
+                && w.cells[i].prio > victim_prio {
+                victim_prio = w.cells[i].prio
+                victim = i
+            }
+        }
+        if victim >= w.cells.len() { break }
+        w.cells[victim].tile = stream_empty_tile()
+        w.cells[victim].tier = STREAM_TIER_NONE
+        w.evictions = w.evictions + 1u64
+        w.tris_dirty = true
+        stream_recount(mut w)
+    }
+    baked
+}
+
+// Settle residency (tests / spawn): update until nothing
+// pending, bounded. Returns updates used.
+pub fn stream_settle(mut w: StreamWorld, px: f64, pz: f64)
+    -> u64 {
+    let used: u64 = 0
+    while used < 64u64 {
+        stream_update(mut w, px, pz)
+        used = used + 1u64
+        if stream_pending(w) == 0u64 { break }
+    }
+    used
+}
+
+pub fn stream_pending(w: StreamWorld) -> u64 {
+    let n: u64 = 0
+    for i in 0..w.cells.len() {
+        if w.cells[i].want_tier > w.cells[i].tier {
+            n = n + 1u64
+        }
+    }
+    n
+}
+
+// (full, hlod, pending, resident chars)
+pub fn stream_stats(w: StreamWorld)
+    -> (u64, u64, u64, u64) {
+    let full: u64 = 0
+    let hlod: u64 = 0
+    for i in 0..w.cells.len() {
+        if w.cells[i].tier == STREAM_TIER_FULL {
+            full = full + 1u64
+        } else if w.cells[i].tier == STREAM_TIER_HLOD {
+            hlod = hlod + 1u64
+        }
+    }
+    (full, hlod, stream_pending(w), stream_resident_chars(w))
+}
+
+pub fn stream_sample(w: StreamWorld, x: f64, z: f64) -> f64 {
+    let (cx, cz) = stream_cell_at(x, z)
+    let cell = w.cells[stream_cell_index(w.reg, cx, cz)]
+    if cell.tier == STREAM_TIER_NONE { return 0.0 }
+    tile_sample(cell.tile, x, z)
+}
+
+pub fn stream_hud_label(w: StreamWorld) -> str {
+    let (full, hlod, pending, chars) = stream_stats(w)
+    let mb = w.resident_bytes.to_f64() / 1000000.0
+    "CELLS ${full + hlod}/32 FULL ${full} HLOD ${hlod} MEM ${ui_fmt_fixed(mb, 1u64)} MB R${w.reg} CHARS ${chars} PEND ${pending}"
+}
+
+// ---- render tris for resident cells (current reg) --------
+fn stream_cell_tris(w: StreamWorld, cell: StreamCell, eye: V3,
+    mut tris: Vec<Tri>) {
+    let tile = cell.tile
+    let n = tile.n
+    if n == 0u64 { return }
+    let stride = stream_cell_stride(w, cell, eye)
+    let step = tile.size / (n - 1u64).to_f64()
+    let gz: u64 = 0
+    while gz + stride < n {
+        let gx: u64 = 0
+        while gx + stride < n {
+            let pts = Vec.new<V3>()
+            let cols = Vec.new<Col>()
+            for corner in 0..4u64 {
+                let ix = gx + if corner == 1u64
+                    || corner == 2u64 { stride } else { 0u64 }
+                let iz = gz + if corner >= 2u64 { stride }
+                    else { 0u64 }
+                let x = tile.ox + ix.to_f64() * step
+                let z = tile.oz + iz.to_f64() * step
+                let i = iz * n + ix
+                let h = tile.height[i]
+                let xm = if ix == 0u64 { ix } else { ix - 1u64 }
+                let xp = std.num.min(ix + 1u64, n - 1u64)
+                let zm = if iz == 0u64 { iz } else { iz - 1u64 }
+                let zp = std.num.min(iz + 1u64, n - 1u64)
+                let dhx = (tile.height[iz * n + xp]
+                    - tile.height[iz * n + xm]) / (step * 2.0)
+                let dhz = (tile.height[zp * n + ix]
+                    - tile.height[zm * n + ix]) / (step * 2.0)
+                let normal = vnorm(v3(-dhx, 1.0, -dhz))
+                let c = clerp(biome_col(tile.biome[i]),
+                    col(0.45, 0.38, 0.30),
+                    clampf(tile.road_mask[i] * 1.4, 0.0, 1.0))
+                pts.push(v3(x, h, z))
+                cols.push(shade(normal, c))
+            }
+            tris.push(Tri { a: pts[0u64], b: pts[2u64],
+                c: pts[1u64], ca: cols[0u64], cb: cols[2u64],
+                cc: cols[1u64] })
+            tris.push(Tri { a: pts[0u64], b: pts[3u64],
+                c: pts[2u64], ca: cols[0u64], cb: cols[3u64],
+                cc: cols[2u64] })
+            gx = gx + stride
+        }
+        gz = gz + stride
+    }
+    // Water quad for the cell.
+    if tile.water > -900.0 {
+        let wc = col(0.08, 0.30, 0.55)
+        let x0 = tile.ox
+        let z0 = tile.oz
+        let x1 = tile.ox + tile.size
+        let z1 = tile.oz + tile.size
+        tris.push(Tri { a: v3(x0, tile.water, z0),
+            b: v3(x1, tile.water, z1), c: v3(x1, tile.water, z0),
+            ca: wc, cb: wc, cc: wc })
+        tris.push(Tri { a: v3(x0, tile.water, z0),
+            b: v3(x0, tile.water, z1), c: v3(x1, tile.water, z1),
+            ca: wc, cb: wc, cc: wc })
+    }
+    // Props only at FULL: deterministic pines from biome mask.
+    if cell.tier != STREAM_TIER_FULL { return }
+    let placed: u64 = 0
+    for iz in 0..16u64 {
+        for ix in 0..16u64 {
+            if placed >= 220u64 { break }
+            let id = cell.reg * 10000u64 + cell.cz * 400u64
+                + cell.cx * 25u64 + iz * 16u64 + ix
+            let x = tile.ox + (ix.to_f64() + 0.5)
+                * (STREAM_CELL_M / 16.0)
+                + (stream_hash01(7u64, id, 1u64) - 0.5) * 8.0
+            let z = tile.oz + (iz.to_f64() + 0.5)
+                * (STREAM_CELL_M / 16.0)
+                + (stream_hash01(13u64, id, 2u64) - 0.5) * 8.0
+            let fx = clampf((x - tile.ox) / tile.size, 0.0, 1.0)
+                * 64.0
+            let fz = clampf((z - tile.oz) / tile.size, 0.0, 1.0)
+                * 64.0
+            let idx = fz.to_u64() * n + fx.to_u64()
+            if tile.road_mask[idx] > 0.15 { continue }
+            let density = if tile.biome[idx] == 4u64 { 0.75 }
+                else if tile.biome[idx] == 0u64 { 0.16 }
+                else { 0.0 }
+            if stream_hash01(21u64, id, 3u64) > density {
+                continue
+            }
+            let h = tile_sample(tile, x, z)
+            if h < tile.water + 1.5 || h > 52.0 { continue }
+            let s = 0.8 + stream_hash01(33u64, id, 4u64) * 0.7
+            push_box(mut tris, x, h, z, 0.5, 2.2 * s, 0.5,
+                col(0.30, 0.20, 0.12))
+            push_cone(mut tris, x, h + 1.6 * s, z, 2.4 * s,
+                7.0 * s, col(0.09, 0.32, 0.14))
+            placed = placed + 1u64
+        }
+    }
+    // Town houses when this cell holds the pad centre.
+    let (pad_x, pad_z) = stream_pad_centre(w.docs[cell.reg])
+    let (pcx, pcz) = stream_cell_at(pad_x, pad_z)
+    if pcx == cell.cx && pcz == cell.cz {
+        for hi in 0..9u64 {
+            let hx = pad_x + (hi % 3u64).to_f64() * 26.0 - 26.0
+            let hz = pad_z + (hi / 3u64).to_f64() * 26.0 - 26.0
+            let hy = tile_sample(tile, hx, hz)
+            let wall = if hi % 3u64 == 0u64 {
+                col(0.85, 0.78, 0.66)
+            } else if hi % 3u64 == 1u64 { col(0.72, 0.42, 0.30) }
+            else { col(0.80, 0.82, 0.85) }
+            push_box(mut tris, hx, hy, hz, 14.0, 7.5, 11.0,
+                wall)
+            push_cone(mut tris, hx, hy + 7.5, hz, 10.0, 5.0,
+                col(0.45, 0.22, 0.16))
+        }
+    }
+}
+
+// All resident current-reg tris. Other-reg prefetched
+// cells are resident but not drawn (no portal stencil view yet;
+// docs/STREAMING.md) -- crossing swaps the drawn set whole.
+pub fn stream_tris(w: StreamWorld, eye: V3) -> Vec<Tri> {
+    let tris = Vec.new<Tri>()
+    for i in 0..w.cells.len() {
+        if w.cells[i].reg == w.reg
+            && w.cells[i].tier != STREAM_TIER_NONE {
+            stream_cell_tris(w, w.cells[i], eye, mut tris)
+        }
+    }
+    tris
+}
+
+// Portal doorway prop (dynamic tris, redrawn per frame):
+// two posts, lintel, glowing inner quad. At the pad, facing
+// the spawn approach (+Z south).
+pub fn stream_portal_tris(w: StreamWorld) -> Vec<Tri> {
+    let tris = Vec.new<Tri>()
+    let px = w.portal_x[w.reg]
+    let pz = w.portal_z[w.reg]
+    let gy = stream_sample(w, px, pz)
+    let stone = col(0.55, 0.52, 0.60)
+    push_box(mut tris, px - 2.2, gy, pz, 0.8, 4.6, 0.8, stone)
+    push_box(mut tris, px + 2.2, gy, pz, 0.8, 4.6, 0.8, stone)
+    push_box(mut tris, px, gy + 4.6, pz, 5.6, 0.8, 0.9, stone)
+    let glow = if w.reg == 0u64 { col(0.35, 0.85, 0.95) }
+        else { col(0.95, 0.55, 0.35) }
+    tris.push(Tri { a: v3(px - 1.8, gy + 0.1, pz),
+        b: v3(px + 1.8, gy + 4.5, pz),
+        c: v3(px + 1.8, gy + 0.1, pz),
+        ca: glow, cb: glow, cc: glow })
+    tris.push(Tri { a: v3(px - 1.8, gy + 0.1, pz),
+        b: v3(px - 1.8, gy + 4.5, pz),
+        c: v3(px + 1.8, gy + 4.5, pz),
+        ca: glow, cb: glow, cc: glow })
+    tris
+}
+
+// ---- portal + player step ------------------------------------
+// Doorway volume check. Crossing swaps reg in place: player
+// yaw/pitch/dist/ticks preserved, exit south of the other
+// doorway (outside its volume, so no bounce), residency
+// recomputed around the exit -- destination ring was
+// prefetched while approaching, so this bakes ~nothing.
+pub fn stream_portal_check(mut w: StreamWorld,
+    mut p: Player) -> bool {
+    let px = w.portal_x[w.reg]
+    let pz = w.portal_z[w.reg]
+    let inside = p.x > px - 2.0 && p.x < px + 2.0
+        && p.z > pz - 1.2 && p.z < pz + 1.2
+    if !inside {
+        w.portal_inside = false
+        return false
+    }
+    if w.portal_inside { return false }
+    w.reg = 1u64 - w.reg
+    w.crossings = w.crossings + 1u64
+    w.portal_inside = true
+    w.tris_dirty = true
+    p.x = w.portal_x[w.reg]
+    p.z = w.portal_z[w.reg] + 4.5
+    p.vy = 0.0
+    p.grounded = false
+    stream_update(mut w, p.x, p.z)
+    p.y = stream_sample(w, p.x, p.z)
+    true
+}
+
+// Resident characters advance; dormant records freeze in place
+// (phase preserved across eviction and portal crossings).
+pub fn stream_chars_step(mut w: StreamWorld, dt: f64) {
+    for i in 0..w.chars.len() {
+        let ch = w.chars[i]
+        let cell = w.cells[stream_cell_index(ch.reg, ch.cx,
+            ch.cz)]
+        if cell.tier == STREAM_TIER_FULL {
+            w.chars[i].phase = ch.phase + dt * ch.speed
+        }
+    }
+}
+
+// Character placement for resident chars: small deterministic
+// wander around home, grounded on the resident tile.
+pub fn stream_char_pos(w: StreamWorld, ch: StreamChar)
+    -> (V3, f64) {
+    let x = ch.home_x + (ch.phase * 0.35).sin() * 6.0
+    let z = ch.home_z + (ch.phase * 0.23).cos() * 6.0
+    let yaw = (ch.phase * 0.35).cos().atan2(
+        -(ch.phase * 0.23).sin())
+    (v3(x, stream_sample(w, x, z), z), yaw)
+}
+
+// One fixed step in the streamed world: residency first (player
+// cell bakes first, <=2 bakes), move on resident ground, then
+// portal volume. Same speeds/slope rules as play_step.
+pub fn stream_step(mut w: StreamWorld, mut p: Player,
+    input: WinInput) -> bool {
+    stream_update(mut w, p.x, p.z)
+    let dt = sim_step_dt()
+    if p.ticks == 0u64 {
+        p.y = stream_sample(w, p.x, p.z) + 2.0
+    }
+    p.yaw = p.yaw + input.mouse_dx * 0.0025
+    p.pitch = clampf(p.pitch - input.mouse_dy * 0.0025,
+        -1.45, 1.45)
+    if input.toggle_view { p.third_person = !p.third_person }
+    let fwd_in: f64 = (if input.w { 1.0 } else { 0.0 })
+        - (if input.s { 1.0 } else { 0.0 })
+    let right_in: f64 = (if input.d { 1.0 } else { 0.0 })
+        - (if input.a { 1.0 } else { 0.0 })
+    let len = (fwd_in * fwd_in + right_in * right_in).sqrt()
+    p.speed_now = 0.0
+    if len > 0.0 {
+        let speed = if input.shift { PLAY_RUN_SPEED }
+            else { PLAY_SPEED }
+        let step = speed * dt / len
+        let dx = (p.yaw.sin() * fwd_in + p.yaw.cos() * right_in)
+            * step
+        let dz = (-p.yaw.cos() * fwd_in + p.yaw.sin() * right_in)
+            * step
+        let nx = clampf(p.x + dx, -498.0, 498.0)
+        let nz = clampf(p.z + dz, -498.0, 498.0)
+        let ground_new = stream_sample(w, nx, nz)
+        let run = (dx * dx + dz * dz).sqrt()
+        let rise = ground_new - p.y
+        let blocked = p.grounded && rise > PLAY_STEP_UP
+            && run > 0.0 && rise / run > PLAY_MAX_SLOPE
+        if !blocked {
+            p.x = nx
+            p.z = nz
+            p.dist = p.dist + speed * dt
+            p.speed_now = speed
+            p.face_yaw = dx.atan2(-dz)
+        }
+    }
+    let ground = stream_sample(w, p.x, p.z)
+    if input.space && p.grounded {
+        p.vy = PLAY_JUMP
+        p.grounded = false
+    }
+    if !p.grounded || p.y > ground + 0.01 {
+        p.vy = p.vy - PLAY_GRAVITY * dt
+        p.y = p.y + p.vy * dt
+        if p.y <= ground {
+            p.y = ground
+            p.vy = 0.0
+            p.grounded = true
+        }
+    } else {
+        if ground - p.y <= PLAY_STEP_UP { p.y = ground }
+        p.vy = 0.0
+        p.grounded = true
+    }
+    if p.boom < 5.0 {
+        p.boom = clampf(p.boom + dt * 3.0, 0.0, 5.0)
+    }
+    p.ticks = p.ticks + 1u64
+    stream_chars_step(mut w, dt)
+    stream_portal_check(mut w, mut p)
+}
+
+pub fn stream_eye(w: StreamWorld, p: Player) -> V3 {
+    let feet = if p.ticks == 0u64 {
+        stream_sample(w, p.x, p.z) } else { p.y }
+    let head = v3(p.x, feet + PLAY_EYE, p.z)
+    if !p.third_person { return head }
+    let cp = p.pitch.cos()
+    let fwd = v3(p.yaw.sin() * cp, p.pitch.sin(),
+        -p.yaw.cos() * cp)
+    let eye = v3(head.x - fwd.x * p.boom,
+        head.y - fwd.y * p.boom + 0.4,
+        head.z - fwd.z * p.boom)
+    let ground = stream_sample(w, eye.x, eye.z) + 0.4
+    if eye.y < ground { eye.y = ground }
+    eye
+}
+
+pub fn stream_target(w: StreamWorld, p: Player) -> V3 {
+    let feet = if p.ticks == 0u64 {
+        stream_sample(w, p.x, p.z) } else { p.y }
+    let head = v3(p.x, feet + PLAY_EYE, p.z)
+    let cp = p.pitch.cos()
+    vadd(head, v3(p.yaw.sin() * cp, p.pitch.sin(),
+        -p.yaw.cos() * cp))
+}
+
+// ---- headless proof: stream-test -----------------------------
+// Traversal across the 4x4, residency counts, bake ms/cell,
+// eviction + deterministic rebake, tight-budget downgrade,
+// portal prefetch + crossing with state preserved, HLOD
+// stride from the cluster error model. Returns
+// (passed, failed, log) like ui_self_test.
+pub fn stream_self_test(doc: StampDoc) -> (u64, u64, str) {
+    let passed: u64 = 0
+    let failed: u64 = 0
+    let log = ""
+    let w = stream_world_new(doc, STREAM_BUDGET_BYTES,
+        1000000u64)
+
+    // Traversal: corner to corner across cell boundaries.
+    let path_x = [-375.0f64, -125.0, 125.0, 375.0, 375.0, -375.0]
+    let path_z = [-375.0f64, -125.0, 125.0, 375.0, -375.0, 375.0]
+    let max_baked_per_update: u64 = 0
+    let resident_min: u64 = 99
+    let resident_max: u64 = 0
+    let bytes_max: u64 = 0
+    for k in 0..6u64 {
+        let used: u64 = 0
+        while used < 64u64 {
+            let baked = stream_update(mut w, path_x[k],
+                path_z[k])
+            if baked > max_baked_per_update {
+                max_baked_per_update = baked
+            }
+            used = used + 1u64
+            if stream_pending(w) == 0u64 { break }
+        }
+        let (full, hlod, pending, chars) = stream_stats(w)
+        let resident = full + hlod
+        if resident < resident_min { resident_min = resident }
+        if resident > resident_max { resident_max = resident }
+        if w.resident_bytes > bytes_max {
+            bytes_max = w.resident_bytes
+        }
+        let (pcx, pcz) = stream_cell_at(path_x[k], path_z[k])
+        let player_tier = w.cells[stream_cell_index(0u64, pcx,
+            pcz)].tier
+        log = "${log}  at (${path_x[k]},${path_z[k]}) cell=(${pcx},${pcz}) full=${full} hlod=${hlod} chars=${chars} mem=${w.resident_bytes} pending=${pending}\n"
+        if pending == 0u64 && player_tier == STREAM_TIER_FULL
+            && resident >= 4u64 && resident <= 16u64
+            && w.resident_bytes <= w.budget {
+            passed = passed + 1u64
+        } else { failed = failed + 1u64 }
+    }
+    log = "${log}  traversal resident=[${resident_min},${resident_max}] bytes-max=${bytes_max} budget=${w.budget} bakes=${w.bakes} evictions=${w.evictions} downgrades=${w.downgrades} bake-ms avg=${w.bake_ms_total / w.bakes.to_f64()} max=${w.bake_ms_max} max-baked-per-update=${max_baked_per_update}\n"
+    if max_baked_per_update <= STREAM_BAKE_PER_UPDATE
+        && w.evictions > 0u64 && w.bakes >= 16u64 {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+
+    // Deterministic rebake: hash a cell, evict it by leaving,
+    // come back, hash must match.
+    stream_settle(mut w, -375.0, -375.0)
+    let cell00 = stream_cell_index(0u64, 0u64, 0u64)
+    let hash_before = w.cells[cell00].hash
+    stream_settle(mut w, 375.0, 375.0)
+    let evicted = w.cells[cell00].tier == STREAM_TIER_NONE
+    stream_settle(mut w, -375.0, -375.0)
+    let hash_after = w.cells[cell00].hash
+    log = "${log}  rebake cell(0,0) hash=${hash_before} evicted=${evicted} hash-after=${hash_after}\n"
+    if evicted && hash_before != 0u64
+        && hash_before == hash_after {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+
+    // Edge agreement: neighbouring resident cells sample the
+    // same height on their shared edge (world-coordinate bake).
+    stream_settle(mut w, -125.0, -125.0)
+    let edge_a = tile_sample(
+        w.cells[stream_cell_index(0u64, 1u64, 1u64)].tile,
+        0.0, -125.0)
+    let edge_b = tile_sample(
+        w.cells[stream_cell_index(0u64, 2u64, 1u64)].tile,
+        0.0, -125.0)
+    let edge_gap = if edge_a > edge_b { edge_a - edge_b }
+        else { edge_b - edge_a }
+    log = "${log}  shared-edge height gap=${edge_gap} m\n"
+    if edge_gap < 0.5 { passed = passed + 1u64 }
+    else { failed = failed + 1u64 }
+
+    // HLOD: far resident cell is HLOD with stride >= 4 from the
+    // cluster error model; player cell stride 1.
+    let (fcx, fcz) = stream_cell_at(-125.0, -125.0)
+    let far_cell = w.cells[stream_cell_index(0u64, 3u64, 3u64)]
+    let eye = v3(-125.0, 30.0, -125.0)
+    let far_stride = stream_cell_stride(w, far_cell, eye)
+    let near_stride = stream_cell_stride(w,
+        w.cells[stream_cell_index(0u64, fcx, fcz)], eye)
+    log = "${log}  hlod far-tier=${far_cell.tier} far-stride=${far_stride} near-stride=${near_stride} proxy-levels=${cluster_level_count(w.proxy)}\n"
+    if far_cell.tier == STREAM_TIER_HLOD && far_stride >= 4u64
+        && near_stride == 1u64 {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+
+    // Tight budget: downgrade/evict until under budget, player
+    // cell stays FULL.
+    let tight = stream_world_new(doc, 4000000u64, 1000000u64)
+    stream_settle(mut tight, -125.0, -125.0)
+    let (tfull, thlod, _tp, _tc) = stream_stats(tight)
+    let tight_player = tight.cells[stream_cell_index(0u64,
+        1u64, 1u64)].tier
+    log = "${log}  tight-budget mem=${tight.resident_bytes} budget=4000000 full=${tfull} hlod=${thlod} downgrades=${tight.downgrades} evictions=${tight.evictions}\n"
+    if tight.resident_bytes <= 4000000u64
+        && tight_player == STREAM_TIER_FULL
+        && tfull <= 2u64 {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+
+    // Portal: approach prefetches reg 1; crossing preserves
+    // player + character state and needs no bake burst; cross
+    // back the same way.
+    let pw = stream_world_new(doc, STREAM_BUDGET_BYTES,
+        1000000u64)
+    let player = play_spawn(doc)
+    stream_settle(mut pw, player.x, player.z)
+    // Walk to just south of the doorway (prefetch zone).
+    player.x = pw.portal_x[0u64]
+    player.z = pw.portal_z[0u64] + 20.0
+    stream_settle(mut pw, player.x, player.z)
+    let (pfull, phlod, _pp, _pc) = stream_stats(pw)
+    let other_resident: u64 = 0
+    for i in 0..pw.cells.len() {
+        if pw.cells[i].reg == 1u64
+            && pw.cells[i].tier != STREAM_TIER_NONE {
+            other_resident = other_resident + 1u64
+        }
+    }
+    log = "${log}  portal approach full=${pfull} hlod=${phlod} region1-resident=${other_resident} mem=${pw.resident_bytes}\n"
+    if other_resident >= 4u64 { passed = passed + 1u64 }
+    else { failed = failed + 1u64 }
+    // Advance resident chars, snapshot state, then cross.
+    for _i in 0..60u64 { stream_chars_step(mut pw, 1.0 / 60.0) }
+    let phase_before = pw.chars[0u64].phase
+    player.dist = 123.5
+    player.ticks = 999u64
+    player.yaw = 0.7
+    let bakes_before = pw.bakes
+    player.z = pw.portal_z[0u64]
+    let crossed = stream_portal_check(mut pw, mut player)
+    let cross_bakes = pw.bakes - bakes_before
+    let (dcx, dcz) = stream_cell_at(player.x, player.z)
+    let dest_tier = pw.cells[stream_cell_index(1u64, dcx,
+        dcz)].tier
+    log = "${log}  portal cross crossed=${crossed} reg=${pw.reg} pos=(${player.x},${player.z}) dest-tier=${dest_tier} cross-bakes=${cross_bakes} dist=${player.dist} ticks=${player.ticks} yaw=${player.yaw}\n"
+    if crossed && pw.reg == 1u64
+        && dest_tier == STREAM_TIER_FULL
+        && cross_bakes <= STREAM_BAKE_PER_UPDATE
+        && player.dist == 123.5 && player.ticks == 999u64
+        && player.yaw == 0.7
+        && pw.chars[0u64].phase == phase_before {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+    // No bounce while standing at the exit; cross back.
+    let bounce = stream_portal_check(mut pw, mut player)
+    stream_settle(mut pw, player.x, player.z)
+    player.x = pw.portal_x[1u64]
+    player.z = pw.portal_z[1u64]
+    pw.portal_inside = false
+    let back = stream_portal_check(mut pw, mut player)
+    log = "${log}  portal back bounce=${bounce} crossed=${back} reg=${pw.reg} crossings=${pw.crossings}\n"
+    if !bounce && back && pw.reg == 0u64
+        && pw.crossings == 2u64 {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+
+    // Tris build for the resident set (CPU ms, headless).
+    stream_settle(mut pw, player.x, player.z)
+    let t0 = std.perf.now_ns()
+    let tris = stream_tris(pw, v3(player.x, player.y + 2.0,
+        player.z))
+    let tris_ms = (std.perf.now_ns() - t0).to_f64() / 1000000.0
+    log = "${log}  resident tris=${tris.len()} build ${tris_ms} ms ${stream_hud_label(pw)}\n"
+    if tris.len() > 1000u64 { passed = passed + 1u64 }
+    else { failed = failed + 1u64 }
+
+    (passed, failed, log)
+}
+
+// ---- stream play loop (play --stream) ------------------------
+// Same window/GPU/UI seams as play_loop; the world is the
+// streamed cells. Set tris rebuild only when residency changes
+// (gpu_play_rebuild_set); portal prop + HUD are per-frame.
+// Resident characters draw through the crowd instances; the
+// nav NPC world is not part of stream mode (characters here
+// are residency records with deterministic wander).
+pub fn stream_play_loop(doc: StampDoc, w: u64, h: u64,
+    max_frames: u64, uncapped: bool, move model: GltfModel,
+    light_count: u64, hour: f64, cycle: bool)
+    needs { std.sys.Stdio, std.sys.Env, X11Lib, bgpu.Gpu,
+        std.Log }
+    fails { std.sys.IoError } {
+    let hour = hour // owned copy; --cycle advances it
+    let (opened, why) = window_open(w, h, "Cannibal stream")
+    let .Some(win) = opened else {
+        out("play --stream unavailable: ${why}\n")?
+        out("headless proof instead: ./bin/cannibal stream-test\n")?
+        return
+    }
+    let asset_bytes = model.positions.len() * 32u64
+        + model.indices.len() * 4u64
+    let world = stream_world_new(doc, STREAM_BUDGET_BYTES,
+        asset_bytes)
+    let player = play_spawn(doc)
+    stream_update(mut world, player.x, player.z)
+    player.y = stream_sample(world, player.x, player.z)
+    let char_base = character_place(model, 0.5, 0.0)
+    let has_model = !model.positions.is_empty()
+    let scene = SceneDraw {
+        sky_top: col(0.10, 0.32, 0.85),
+        sky_horizon: col(0.78, 0.80, 0.82),
+        eye: stream_eye(world, player),
+        target: stream_target(world, player),
+        fov_deg: PLAY_FOV,
+        far: 2500.0,
+        set: stream_tris(world, stream_eye(world, player)),
+        has_ground: false,
+        ground_albedo: col(0.62, 0.65, 0.70),
+        ground_radius: 6.0,
+        ground_centre: v3(0.0, 0.0, 0.0),
+        character: if has_model {
+            .Some(character_draw(move model, 0.5, 0.0))
+        } else { .None },
+        hair: Vec.new<Tri>(),
+        outfit: 0u64,
+        lighting: lighting_at_hour(10.2,
+            Vec.new<Light>(), 140.0),
+    }
+    world.tris_dirty = false
+    // Lighting demo rig at the pad (docs/LIGHTING.md);
+    // fixtures ride the dynamic tri stream with the portal
+    // (the static set rebuilds on residency change).
+    let pad_x = player.x
+    let pad_z = player.z - 70.0
+    let pad_y = stream_sample(world, pad_x, pad_z)
+    let demo_lights = lighting_demo_lights(light_count,
+        v3(pad_x, pad_y, pad_z))
+    for i in 0..demo_lights.len() {
+        let lp = demo_lights[i].pos
+        demo_lights[i].pos = v3(lp.x,
+            stream_sample(world, lp.x, lp.z) + (lp.y - pad_y),
+            lp.z)
+    }
+    let fixture_tris = lighting_demo_tris(demo_lights)
+    scene_set_lighting(mut scene,
+        lighting_at_hour(hour, demo_lights, 140.0))
+    let tris0 = scene.set.len()
+    let opened_gpu = try {
+        gpu_play_open(move scene, win.dpy, win.win, win.w,
+            win.h, uncapped, 32u64)?
+    } catch {
+        e => {
+            out("play --stream gpu unavailable: ${e.message}\n")?
+            window_close(move win)
+            return
+        }
+    }
+    let gpu = opened_gpu
+    errdefer gpu_play_close(move gpu)
+    out("play --stream ${win.w}x${win.h} adapter=\"${gpu.adapter_label}\" msaa=${gpu.msaa_count} present=${gpu.present_label} tris=${tris0} lights=${light_count} time=${hour} cycle=${cycle} cells=4x4x2 portal at pad, WASD + mouse, Shift run, Space jump, V view, Esc mouse lock, Q quit\n")?
+    let input = win_input_new()
+    let sim = sim_new()
+    let frames: u64 = 0
+    let frame_total_ms: f64 = 0.0
+    let frame_worst_ms: f64 = 0.0
+    let frame_times = Vec.new<f64>()
+    let hud_ms: f64 = 0.0
+    let ui_font = ui_font_new()
+    let ui_ptr = ui_pointer_new()
+    let rebuilds: u64 = 0
+    let last_ns = std.perf.now_ns()
+    loop {
+        let frame_t0 = std.perf.now_ns()
+        let dt = (frame_t0 - last_ns).to_f64() / 1000000000.0
+        last_ns = frame_t0
+        if cycle {
+            hour = hour + dt / 120.0
+            lighting_set_hour(mut gpu.scene.lighting, hour)
+            gpu.scene.sky_top = gpu.scene.lighting.sky_top
+            gpu.scene.sky_horizon
+                = gpu.scene.lighting.sky_horizon
+        }
+        input.mouse_dx = 0.0
+        input.mouse_dy = 0.0
+        input.resized = false
+        input.click = false
+        input.interact = false
+        input.possess = false
+        window_poll(mut win, mut input)
+        if input.toggle_lock {
+            input.toggle_lock = false
+            if win.grabbed {
+                win.lock_wanted = false
+                window_ungrab(mut win)
+            } else {
+                win.lock_wanted = true
+                window_grab(mut win)
+            }
+        }
+        if max_frames > 0u64 {
+            input.w = true
+            input.mouse_dx = 1.5
+        }
+        if input.quit { break }
+        if input.resized {
+            gpu_play_resize(mut gpu, win.w, win.h)
+        }
+        let steps = sim_advance(mut sim, dt)
+        for _i in 0..steps {
+            let step_input = input
+            if _i > 0u64 {
+                step_input.mouse_dx = 0.0
+                step_input.mouse_dy = 0.0
+                step_input.toggle_view = false
+            }
+            let crossed = stream_step(mut world, mut player,
+                step_input)
+            if crossed {
+                out("portal crossed reg=${world.reg} pos=(${player.x},${player.z})\n")?
+            }
+        }
+        if steps == 0u64 {
+            // Residency still amortises between sim ticks.
+            stream_update(mut world, player.x, player.z)
+        }
+        let eye = stream_eye(world, player)
+        let target = stream_target(world, player)
+        if world.tris_dirty {
+            gpu_play_rebuild_set(mut gpu,
+                stream_tris(world, eye))
+            world.tris_dirty = false
+            rebuilds = rebuilds + 1u64
+        }
+        let instances = Vec.new<CrowdInstance>()
+        if has_model {
+            for ch in world.chars {
+                let cell = world.cells[stream_cell_index(
+                    ch.reg, ch.cx, ch.cz)]
+                if cell.tier != STREAM_TIER_FULL
+                    || ch.reg != world.reg {
+                    continue
+                }
+                let (pos, yaw) = stream_char_pos(world, ch)
+                let rot = mat_identity()
+                let c = yaw.cos()
+                let sn = yaw.sin()
+                rot.m[0u64] = c
+                rot.m[2u64] = -sn
+                rot.m[8u64] = sn
+                rot.m[10u64] = c
+                let place = mat_mul(rot, char_base.clone())
+                place.m[12u64] = place.m[12u64] + pos.x
+                place.m[13u64] = place.m[13u64] + pos.y
+                place.m[14u64] = place.m[14u64] + pos.z
+                instances.push(CrowdInstance { place: place,
+                    phase: ch.phase, face: Vec.new<f64>(),
+                    joints: Vec.new<u8>() })
+                if instances.len() >= 30u64 { break }
+            }
+            if player.third_person {
+                let rot = mat_identity()
+                let body_yaw = 3.14159265358979
+                    - player.face_yaw
+                let c = body_yaw.cos()
+                let sn = body_yaw.sin()
+                rot.m[0u64] = c
+                rot.m[2u64] = -sn
+                rot.m[8u64] = sn
+                rot.m[10u64] = c
+                let place = mat_mul(rot, char_base.clone())
+                place.m[12u64] = place.m[12u64] + player.x
+                place.m[13u64] = place.m[13u64] + player.y
+                place.m[14u64] = place.m[14u64] + player.z
+                instances.push(CrowdInstance { place: place,
+                    phase: player.dist * 0.35,
+                    face: Vec.new<f64>(),
+                    joints: Vec.new<u8>() })
+            }
+        }
+        // HUD: frame ms + residency (cells / memory / reg).
+        let fps = if hud_ms > 0.0 { 1000.0 / hud_ms }
+            else { 0.0 }
+        let ms_label = ui_label(
+            "${ui_fmt_fixed(hud_ms, 1u64)} ms ${ui_fmt_fixed(fps, 0u64)} fps",
+            30.0)
+        ms_label.r = 0.55; ms_label.g = 1.0; ms_label.b = 0.65
+        let stream_label = ui_label(stream_hud_label(world),
+            17.0)
+        stream_label.r = 0.85; stream_label.g = 0.92
+        stream_label.b = 1.0
+        let hint = ui_label(
+            "WALK CELLS - PORTAL AT PAD - NO LOADING", 14.0)
+        hint.r = 0.70; hint.g = 0.78; hint.b = 0.85
+        let kids = Vec.new<UiNode>()
+        kids.push(ms_label)
+        kids.push(stream_label)
+        kids.push(hint)
+        let panel = ui_panel(kids)
+        let d = ui_draw_new()
+        ui_emit_root(mut d, ui_font, panel, ui_ptr)
+        let (ox, oy) = ui_anchor_origin(UI_ANCHOR_TL, 16.0,
+            d.root_w, d.root_h, win.w.to_f64(),
+            win.h.to_f64())
+        let placed = Vec.new<UiPlaced>()
+        placed.push(UiPlaced {
+            surface: ui_surface_screen(ox, oy, UI_DEPTH_TOP),
+            draw: d })
+        let cross = ui_label("+", 20.0)
+        cross.a = 0.8
+        let cd = ui_draw_new()
+        ui_emit_root(mut cd, ui_font, cross, ui_ptr)
+        let (cx, cy) = ui_anchor_origin(UI_ANCHOR_MC, 0.0,
+            cd.root_w, cd.root_h, win.w.to_f64(),
+            win.h.to_f64())
+        placed.push(UiPlaced {
+            surface: ui_surface_screen(cx, cy, UI_DEPTH_TOP),
+            draw: cd })
+        let dyn = stream_portal_tris(world)
+        for t in fixture_tris { dyn.push(t) }
+        gpu_play_frame(mut gpu, eye, target, placed, instances,
+            dyn)
+        input.toggle_view = false
+        frames = frames + 1u64
+        let frame_ms = (std.perf.now_ns() - frame_t0).to_f64()
+            / 1000000.0
+        frame_total_ms = frame_total_ms + frame_ms
+        if frame_ms > frame_worst_ms {
+            frame_worst_ms = frame_ms
+        }
+        frame_times.push(frame_ms)
+        hud_ms = if hud_ms == 0.0 { frame_ms }
+            else { hud_ms * 0.9 + frame_ms * 0.1 }
+        if max_frames > 0u64 && frames >= max_frames { break }
+        let spent = (std.perf.now_ns() - frame_t0).to_f64()
+            / 1000000.0
+        if !uncapped && spent < 16.0 {
+            sleep_ms(16.0 - spent)
+        }
+    }
+    let mean = if frames > 0u64 {
+        frame_total_ms / frames.to_f64() } else { 0.0 }
+    let mode = if max_frames > 0u64 {
+        "proof(synthetic-input)" } else { "interactive" }
+    let (full, hlod, pending, chars) = stream_stats(world)
+    out("play --stream exit mode=${mode} frames=${frames} ticks=${player.ticks} pos=(${player.x},${player.z}) reg=${world.reg} crossings=${world.crossings} dist=${player.dist} cells full=${full} hlod=${hlod} pending=${pending} chars=${chars} mem=${world.resident_bytes} bakes=${world.bakes} evictions=${world.evictions} rebuilds=${rebuilds} frame-mean ${mean} ms p95 ${frame_percentile(frame_times, 0.95)} frame-worst ${frame_worst_ms} ms present=${gpu.present_label} lights=${light_count} time=${hour} shadow-redraws=${gpu.shadow_redraws} shadow-skips=${gpu.shadow_skips} cluster-assign ${gpu.light_assign_ms} ms adapter=\"${gpu.adapter_label}\"\n")?
+    gpu_play_close(move gpu)
+    window_close(move win)
+}
+
+test "stream residency, eviction, portal state preserved" {
+    let doc = stamp_doc_parse(move std.bytes.of_str(
+        "seed 42\nsize 1000\nwater 1.5\ndetail 11 55\nstamp 0 88 170 1.0 1 4 -500 -500 0 -500 0 0 -500 0\npad 9 55 0 0 4 -150 90 30 70 55 205 -120 235\nroad 9 0.07 3 -500 330 0 120 470 300\n"))
+    let (passed, failed, _log) = stream_self_test(doc)
+    assert failed == 0u64
+    assert passed >= 12u64
+}

@@ -16,6 +16,10 @@ pub struct PhysWorld {
     boxes: Vec<PhysBox>
     step_ms: f64
     steps: u64
+    // Depth v1: dynamic crates + distance joints (bbox3d).
+    crates: Vec<bbox3d.BodyId>
+    crate_half: Vec<f64>
+    joints: u64
 }
 
 // Town landmark colliders: plaza set footprint blocks on the pad
@@ -78,13 +82,17 @@ pub fn phys_world_new(tile: TerrainTile, boxes: Vec<PhysBox>)
             bbox3d.Hull.from_box(hx, hy, hz))
     }
     PhysWorld { world: world, boxes: boxes.clone(),
-        step_ms: 0.0, steps: 0u64 }
+        step_ms: 0.0, steps: 0u64,
+        crates: Vec.new<bbox3d.BodyId>(),
+        crate_half: Vec.new<f64>(), joints: 0u64 }
 }
 
 pub fn phys_step(mut pw: PhysWorld) -> f64 {
     let t0 = std.perf.now_ns()
     let _ = try pw.world.step(0.016666668f32, 4)
-    (std.perf.now_ns() - t0).to_f64() / 1000000.0
+    pw.step_ms = (std.perf.now_ns() - t0).to_f64() / 1000000.0
+    pw.steps = pw.steps + 1u64
+    pw.step_ms
 }
 
 // Boom raycast: fraction of translation hit, 1.0 = clear.
@@ -158,3 +166,305 @@ test "phys boxes push capsule out smallest axis" {
     assert clear.x == 20.0
 }
 
+
+// ---- Depth v1: dynamic crates, joints, cloth ----
+//
+// Crates are real bbox3d dynamic bodies in the same world as
+// terrain/town boxes; play draws them through the dynamic Tri
+// stream. Distance joints are wrapped for real; other bbox3d
+// joint kinds (revolute/prismatic/etc.) are unwrapped -- the
+// seam adds them as games need them, not speculatively.
+// Cloth is a verlet patch (CPU), pinned top row by default.
+
+pub fn phys_add_crate(mut pw: PhysWorld, pos: V3, half: f64)
+    -> u64 {
+    let body = try {
+        pw.world.create_body(bbox3d.BodyDef {
+            body_type: .Dynamic,
+            position: bbox3d.Pos.new(pos.x.to_f32(),
+                pos.y.to_f32(), pos.z.to_f32()),
+        })?
+    } catch { _e => return pw.crates.len() }
+    let _ = try pw.world.create_hull(body,
+        bbox3d.ShapeDef { density: 1.0 },
+        bbox3d.Hull.from_cube(half.to_f32()))
+    pw.crates.push(body)
+    pw.crate_half.push(half)
+    pw.crates.len() - 1u64
+}
+
+// nx*ny*nz stack centred at base (base = ground point under
+// centre). Returns crates added.
+pub fn phys_add_crate_stack(mut pw: PhysWorld, base: V3,
+    nx: u64, ny: u64, nz: u64, half: f64) -> u64 {
+    let added: u64 = 0
+    let spacing = half * 2.0 + 0.02
+    for y in 0..ny {
+        for x in 0..nx {
+            for z in 0..nz {
+                let px = base.x
+                    + (x.to_f64() - (nx - 1u64).to_f64() * 0.5)
+                    * spacing
+                let pz = base.z
+                    + (z.to_f64() - (nz - 1u64).to_f64() * 0.5)
+                    * spacing
+                let py = base.y + half + 0.02
+                    + y.to_f64() * spacing
+                let before = pw.crates.len()
+                let _id = phys_add_crate(mut pw,
+                    v3(px, py, pz), half)
+                if pw.crates.len() > before {
+                    added = added + 1u64
+                }
+            }
+        }
+    }
+    added
+}
+
+pub fn phys_crate_pos(pw: PhysWorld, id: u64) -> V3 {
+    if id >= pw.crates.len() { return v3(0.0, 0.0, 0.0) }
+    let p = try {
+        pw.world.body_position(pw.crates[id])?
+    } catch { _e => bbox3d.Pos.new(0.0, 0.0, 0.0) }
+    v3(p.x.to_f64(), p.y.to_f64(), p.z.to_f64())
+}
+
+fn quat_rotate(q: bbox3d.Quat, v: V3) -> V3 {
+    // v' = v + 2 * qv x (qv x v + s*v)
+    let qv = v3(q.v.x.to_f64(), q.v.y.to_f64(),
+        q.v.z.to_f64())
+    let s = q.s.to_f64()
+    let inner = vadd(vcross(qv, v), vscale(v, s))
+    vadd(v, vscale(vcross(qv, inner), 2.0))
+}
+
+// Crate boxes as oriented tris for the dynamic stream.
+pub fn phys_crate_tris(pw: PhysWorld, albedo: Col)
+    -> Vec<Tri> {
+    let tris = Vec.new<Tri>()
+    for id in 0..pw.crates.len() {
+        let centre = phys_crate_pos(pw, id)
+        let q = try {
+            pw.world.body_rotation(pw.crates[id])?
+        } catch { _e => bbox3d.Quat {} }
+        let half = pw.crate_half[id]
+        add_obox(mut tris, centre,
+            vscale(quat_rotate(q, v3(1.0, 0.0, 0.0)), half),
+            vscale(quat_rotate(q, v3(0.0, 1.0, 0.0)), half),
+            vscale(quat_rotate(q, v3(0.0, 0.0, 1.0)), half),
+            albedo)
+    }
+    tris
+}
+
+// Distance joint between two crates (rod; spring variant via
+// hertz > 0). False on bad ids / bbox3d refusal.
+pub fn phys_add_distance_joint(mut pw: PhysWorld, a: u64,
+    b: u64, length: f64, hertz: f64) -> bool {
+    if a >= pw.crates.len() || b >= pw.crates.len()
+        || a == b {
+        return false
+    }
+    let def = bbox3d.DistanceJointDef {
+        base: bbox3d.JointDef {
+            body_a: pw.crates[a],
+            body_b: pw.crates[b],
+        },
+        length: length.to_f32(),
+        enable_spring: hertz > 0.0,
+        hertz: hertz.to_f32(),
+        damping_ratio: 0.7f32,
+    }
+    let ok = try {
+        let _j = pw.world.create_distance_joint(def)?
+        true
+    } catch { _e => false }
+    if ok { pw.joints = pw.joints + 1u64 }
+    ok
+}
+
+// Flat-ground test world (no terrain): ground slab top y=0.
+pub fn phys_flat_world() -> PhysWorld
+    fails { bbox3d.WorldError } {
+    let world = bbox3d.World.new(bbox3d.WorldDef {})?
+    let pw = PhysWorld { world: world,
+        boxes: Vec.new<PhysBox>(), step_ms: 0.0, steps: 0u64,
+        crates: Vec.new<bbox3d.BodyId>(),
+        crate_half: Vec.new<f64>(), joints: 0u64 }
+    let ground = try {
+        pw.world.create_body(bbox3d.BodyDef {
+            position: bbox3d.Pos.new(0.0, -1.0, 0.0) })?
+    } catch { _e => bbox3d.BodyId {} }
+    let _ = try pw.world.create_hull(ground,
+        bbox3d.ShapeDef {},
+        bbox3d.Hull.from_box(50.0, 1.0, 50.0))
+    pw
+}
+
+// Verlet cloth patch in the XY plane at origin, top row
+// pinned. Wind is a constant acceleration; constraints are
+// distance iterations (structural only, no shear/bend v1).
+pub struct Cloth {
+    pos: Vec<V3>
+    prev: Vec<V3>
+    pinned: Vec<bool>
+    cols: u64
+    rows: u64
+    spacing: f64
+    wind: V3
+}
+
+pub fn cloth_new(cols: u64, rows: u64, spacing: f64,
+    origin: V3) -> Cloth {
+    let pos = Vec.new<V3>()
+    let prev = Vec.new<V3>()
+    let pinned = Vec.new<bool>()
+    for y in 0..rows {
+        for x in 0..cols {
+            let p = v3(origin.x + x.to_f64() * spacing,
+                origin.y - y.to_f64() * spacing, origin.z)
+            pos.push(p)
+            prev.push(p)
+            pinned.push(y == 0u64)
+        }
+    }
+    Cloth { pos: pos, prev: prev, pinned: pinned,
+        cols: cols, rows: rows, spacing: spacing,
+        wind: v3(0.0, 0.0, 0.0) }
+}
+
+pub fn cloth_step(mut c: Cloth, dt: f64, iterations: u64) {
+    let gravity = v3(0.0, -9.8, 0.0)
+    let accel = vadd(gravity, c.wind)
+    for i in 0..c.pos.len() {
+        if c.pinned[i] { continue }
+        let p = c.pos[i]
+        let vel = vscale(vsub(p, c.prev[i]), 0.98)
+        c.prev[i] = p
+        c.pos[i] = vadd(vadd(p, vel),
+            vscale(accel, dt * dt))
+    }
+    for _it in 0..iterations {
+        for y in 0..c.rows {
+            for x in 0..c.cols {
+                let i = y * c.cols + x
+                if x + 1u64 < c.cols {
+                    cloth_constrain(mut c, i, i + 1u64)
+                }
+                if y + 1u64 < c.rows {
+                    cloth_constrain(mut c, i, i + c.cols)
+                }
+            }
+        }
+    }
+}
+
+fn cloth_constrain(mut c: Cloth, a: u64, b: u64) {
+    let delta = vsub(c.pos[b], c.pos[a])
+    let dist = vlen(delta)
+    if dist < 0.000001 { return }
+    let diff = (dist - c.spacing) / dist
+    let wa: f64 = if c.pinned[a] { 0.0 } else { 1.0 }
+    let wb: f64 = if c.pinned[b] { 0.0 } else { 1.0 }
+    let wsum = wa + wb
+    if wsum == 0.0 { return }
+    c.pos[a] = vadd(c.pos[a],
+        vscale(delta, diff * wa / wsum))
+    c.pos[b] = vsub(c.pos[b],
+        vscale(delta, diff * wb / wsum))
+}
+
+pub fn cloth_tris(c: Cloth, albedo: Col) -> Vec<Tri> {
+    let tris = Vec.new<Tri>()
+    for y in 0..(c.rows - 1u64) {
+        for x in 0..(c.cols - 1u64) {
+            let a = c.pos[y * c.cols + x]
+            let b = c.pos[y * c.cols + x + 1u64]
+            let d = c.pos[(y + 1u64) * c.cols + x]
+            let e = c.pos[(y + 1u64) * c.cols + x + 1u64]
+            tris.push(Tri { a: a, b: d, c: b,
+                ca: albedo, cb: albedo, cc: albedo })
+            tris.push(Tri { a: b, b: d, c: e,
+                ca: albedo, cb: albedo, cc: albedo })
+        }
+    }
+    tris
+}
+
+pub fn phys_depth_self_test() -> (u64, u64, str)
+    fails { bbox3d.WorldError } {
+    let passed: u64 = 0
+    let failed: u64 = 0
+    let log = ""
+    // Crate stack settles: 3x3x3 of 1 m crates.
+    let pw = phys_flat_world()?
+    let added = phys_add_crate_stack(mut pw, v3(0.0, 0.0, 0.0),
+        3u64, 3u64, 3u64, 0.5)
+    let t0 = std.perf.now_ns()
+    for _s in 0..240u64 { let _ms = phys_step(mut pw) }
+    let step_ms = (std.perf.now_ns() - t0).to_f64()
+        / 240.0 / 1000000.0
+    let min_y: f64 = 1000000.0
+    let max_y: f64 = -1000000.0
+    let max_xz: f64 = 0.0
+    let checksum: i64 = 0
+    for id in 0..pw.crates.len() {
+        let p = phys_crate_pos(pw, id)
+        if p.y < min_y { min_y = p.y }
+        if p.y > max_y { max_y = p.y }
+        let xz = std.num.max(p.x.abs(), p.z.abs())
+        if xz > max_xz { max_xz = xz }
+        checksum = checksum + (p.x * 1000.0).to_i64()
+            + (p.y * 1000.0).to_i64() * 3i64
+            + (p.z * 1000.0).to_i64() * 7i64
+    }
+    if added == 27u64 && min_y > 0.3 && min_y < 0.7
+        && max_y > 2.2 && max_y < 2.8 && max_xz < 2.2 {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+    log = "${log}stack27 min-y=${min_y} max-y=${max_y} max-xz=${max_xz} checksum=${checksum} step=${step_ms}ms "
+    let tris = phys_crate_tris(pw, col(0.7, 0.5, 0.3))
+    if tris.len() == 27u64 * 12u64 {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+    // Distance joint: two crates dropped apart stay ~length.
+    let pw2 = phys_flat_world()?
+    let a = phys_add_crate(mut pw2, v3(-2.0, 3.0, 0.0), 0.4)
+    let b = phys_add_crate(mut pw2, v3(2.0, 3.0, 0.0), 0.4)
+    let joined = phys_add_distance_joint(mut pw2, a, b, 2.0,
+        0.0)
+    for _s in 0..240u64 { let _ms = phys_step(mut pw2) }
+    let pa = phys_crate_pos(pw2, a)
+    let pb = phys_crate_pos(pw2, b)
+    let joint_dist = vlen(vsub(pb, pa))
+    if joined && pw2.joints == 1u64
+        && joint_dist > 1.7 && joint_dist < 2.3 {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+    log = "${log}joint-dist=${joint_dist} "
+    // Cloth: pinned row fixed, free corner falls + wind moves
+    // it +Z, edge lengths stay near spacing.
+    let cloth = cloth_new(8u64, 6u64, 0.25, v3(0.0, 2.0, 0.0))
+    cloth.wind = v3(0.0, 0.0, 6.0)
+    for _s in 0..120u64 {
+        cloth_step(mut cloth, 1.0 / 60.0, 3u64)
+    }
+    let corner = cloth.pos[cloth.pos.len() - 1u64]
+    let pinned_ok = cloth.pos[0u64].y == 2.0
+    let edge = vlen(vsub(cloth.pos[1u64], cloth.pos[0u64]))
+    let cloth_tris_n = cloth_tris(cloth, col(0.8, 0.3, 0.3))
+    if pinned_ok && corner.z > 0.1 && corner.y < 2.0
+        && edge > 0.2 && edge < 0.3
+        && cloth_tris_n.len() == 7u64 * 5u64 * 2u64 {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+    log = "${log}cloth-corner=(${corner.x},${corner.y},${corner.z}) edge=${edge} "
+    (passed, failed, log)
+}
+
+test "phys crates stack joint cloth" {
+    let (passed, failed, _log) = phys_depth_self_test()?
+    assert failed == 0u64
+    assert passed >= 4u64
+}

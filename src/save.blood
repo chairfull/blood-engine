@@ -1,0 +1,486 @@
+// Save v1: versioned world/person/quest document.
+//
+// Text document (diffable, agent-readable like stamps/quests),
+// all floats quantised to milli-units so serialise -> parse ->
+// serialise is byte-identical and the FNV-1a checksum in the
+// document verifies the body. Version line first; unknown
+// lines are ignored on load (forward-compatible within v1),
+// a checksum mismatch or wrong magic/version refuses the load
+// rather than half-applying. Names/ids must be single tokens
+// (quest ids and flag names already are).
+//
+//   cannibal-save 1
+//   tick <u64>            hour <milli>
+//   player x y z yaw pitch dist ticks third   (milli)
+//   person idx name kind x y z yaw hunger energy social
+//          state rel_player rel_group alert stage
+//          home_x home_z post_x post_z          (milli)
+//   memory person kind who tick salience_milli
+//   quest id stage count active done transitions
+//   flag name value_milli
+//   item name taken
+//   checksum <16 hex>
+//   end
+namespace atrium
+
+pub const SAVE_VERSION: u64 = 1
+pub const SAVE_PATH: str = "save.cannibal"
+
+pub struct SavePerson {
+    idx: u64
+    name_idx: u64
+    kind: u64
+    pos: V3
+    yaw: f64
+    hunger: f64
+    energy: f64
+    social: f64
+    state: u64
+    rel_player: f64
+    rel_group: f64
+    alert: f64
+    dialogue_stage: u64
+    home: V3
+    post: V3
+}
+
+pub struct SaveMemory {
+    person: u64
+    kind: u64
+    who: u64
+    tick: u64
+    salience: f64
+}
+
+pub struct SaveQuest {
+    id: str
+    stage: u64
+    count: u64
+    active: bool
+    done: bool
+    transitions: u64
+}
+
+pub struct SaveDoc {
+    version: u64
+    tick: u64
+    hour: f64
+    player_pos: V3
+    player_yaw: f64
+    player_pitch: f64
+    player_dist: f64
+    player_ticks: u64
+    player_third: bool
+    persons: Vec<SavePerson>
+    memories: Vec<SaveMemory>
+    quests: Vec<SaveQuest>
+    flags: Vec<Flag>
+    items: Vec<QuestItem>
+    checksum_ok: bool
+}
+
+pub fn save_doc_empty() -> SaveDoc {
+    SaveDoc {
+        version: SAVE_VERSION, tick: 0u64, hour: 9.0,
+        player_pos: v3(0.0, 0.0, 0.0), player_yaw: 0.0,
+        player_pitch: 0.0, player_dist: 0.0,
+        player_ticks: 0u64, player_third: true,
+        persons: Vec.new<SavePerson>(),
+        memories: Vec.new<SaveMemory>(),
+        quests: Vec.new<SaveQuest>(),
+        flags: Vec.new<Flag>(),
+        items: Vec.new<QuestItem>(),
+        checksum_ok: false,
+    }
+}
+
+fn milli(v: f64) -> i64 {
+    let scaled = v * 1000.0
+    if scaled >= 0.0 { (scaled + 0.5).floor().to_i64() }
+    else { (scaled - 0.5).ceil().to_i64() }
+}
+fn unmilli(v: i64) -> f64 { v.to_f64() / 1000.0 }
+
+@overflow(wrap)
+pub fn save_hash_bytes(data: Vec<u8>) -> u64 {
+    // FNV-1a 64.
+    let hash: u64 = 14695981039346656037u64
+    for b in data {
+        hash = hash ^ b.to_u64()
+        hash = hash * 1099511628211u64
+    }
+    hash
+}
+
+pub fn save_hash_str(s: str) -> u64 {
+    let bytes = Vec.new<u8>()
+    for i in 0..s.len() { bytes.push(s.byte(i)) }
+    save_hash_bytes(bytes)
+}
+
+pub fn save_hex(v: u64) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    for i in 0..16u64 {
+        let shift = (15u64 - i) * 4u64
+        let nib = (v >> shift.to_u32()) & 15u64
+        out = "${out}${digits[nib..nib + 1u64]}"
+    }
+    out
+}
+
+pub fn save_capture(player: Player, world: NpcWorld,
+    quests: QuestWorld) -> SaveDoc {
+    let doc = save_doc_empty()
+    doc.tick = world.ticks
+    doc.hour = world.hour
+    doc.player_pos = v3(player.x, player.y, player.z)
+    doc.player_yaw = player.yaw
+    doc.player_pitch = player.pitch
+    doc.player_dist = player.dist
+    doc.player_ticks = player.ticks
+    doc.player_third = player.third_person
+    for i in 0..world.npcs.len() {
+        let npc = world.npcs[i]
+        doc.persons.push(SavePerson {
+            idx: i, name_idx: npc.name_idx, kind: npc.kind,
+            pos: npc.pos, yaw: npc.yaw, hunger: npc.hunger,
+            energy: npc.energy, social: npc.social,
+            state: npc.state, rel_player: npc.rel_player,
+            rel_group: npc.rel_group, alert: npc.alert,
+            dialogue_stage: npc.dialogue_stage,
+            home: npc.home, post: npc.post,
+        })
+        for m in 0..npc.mem_kind.len() {
+            doc.memories.push(SaveMemory {
+                person: i, kind: npc.mem_kind[m],
+                who: npc.mem_who[m], tick: npc.mem_tick[m],
+                salience: npc.mem_salience[m],
+            })
+        }
+    }
+    for s in quests.states {
+        if s.quest >= quests.quests.len() { continue }
+        doc.quests.push(SaveQuest {
+            id: quests.quests[s.quest].id.clone(),
+            stage: s.stage, count: s.count,
+            active: s.active, done: s.done,
+            transitions: s.transitions,
+        })
+    }
+    for f in quests.flags { doc.flags.push(f.clone()) }
+    for item in quests.items { doc.items.push(item.clone()) }
+    doc
+}
+
+pub fn save_serialize(doc: SaveDoc) -> str {
+    let body = "cannibal-save ${doc.version}\n"
+    body = "${body}tick ${doc.tick}\nhour ${milli(doc.hour)}\n"
+    body = "${body}player ${milli(doc.player_pos.x)} ${milli(doc.player_pos.y)} ${milli(doc.player_pos.z)} ${milli(doc.player_yaw)} ${milli(doc.player_pitch)} ${milli(doc.player_dist)} ${doc.player_ticks} ${if doc.player_third { 1u64 } else { 0u64 }}\n"
+    for p in doc.persons {
+        body = "${body}person ${p.idx} ${p.name_idx} ${p.kind} ${milli(p.pos.x)} ${milli(p.pos.y)} ${milli(p.pos.z)} ${milli(p.yaw)} ${milli(p.hunger)} ${milli(p.energy)} ${milli(p.social)} ${p.state} ${milli(p.rel_player)} ${milli(p.rel_group)} ${milli(p.alert)} ${p.dialogue_stage} ${milli(p.home.x)} ${milli(p.home.z)} ${milli(p.post.x)} ${milli(p.post.z)}\n"
+    }
+    for m in doc.memories {
+        body = "${body}memory ${m.person} ${m.kind} ${m.who} ${m.tick} ${milli(m.salience)}\n"
+    }
+    for q in doc.quests {
+        body = "${body}quest ${q.id} ${q.stage} ${q.count} ${if q.active { 1u64 } else { 0u64 }} ${if q.done { 1u64 } else { 0u64 }} ${q.transitions}\n"
+    }
+    for f in doc.flags {
+        body = "${body}flag ${f.name} ${milli(f.value)}\n"
+    }
+    for item in doc.items {
+        body = "${body}item ${item.name} ${if item.taken { 1u64 } else { 0u64 }}\n"
+    }
+    "${body}checksum ${save_hex(save_hash_str(body))}\nend\n"
+}
+
+pub fn save_parse_i64(s: str) -> i64 {
+    let value: i64 = 0
+    let neg = false
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 45u8 { neg = true }
+        else if b >= 48u8 && b <= 57u8 {
+            value = value * 10i64 + (b - 48u8).to_i64()
+        }
+    }
+    if neg { -value } else { value }
+}
+
+// Parse; checksum_ok false on magic/version/checksum failure
+// (caller must refuse). Unknown lines ignored.
+pub fn save_parse(text: str) -> SaveDoc {
+    let doc = save_doc_empty()
+    doc.version = 0u64
+    let body = ""
+    let seen_checksum = ""
+    for line in split_lines(text) {
+        let words = split_words(line)
+        if words.is_empty() { continue }
+        if words[0u64] == "checksum" && words.len() > 1u64 {
+            seen_checksum = words[1u64].clone()
+            continue
+        }
+        if words[0u64] == "end" { continue }
+        body = "${body}${line}\n"
+        if words[0u64] == "cannibal-save"
+            && words.len() > 1u64 {
+            doc.version = parse_u64(words[1u64])
+        } else if words[0u64] == "tick" && words.len() > 1u64 {
+            doc.tick = parse_u64(words[1u64])
+        } else if words[0u64] == "hour" && words.len() > 1u64 {
+            doc.hour = unmilli(save_parse_i64(words[1u64]))
+        } else if words[0u64] == "player"
+            && words.len() > 8u64 {
+            doc.player_pos = v3(
+                unmilli(save_parse_i64(words[1u64])),
+                unmilli(save_parse_i64(words[2u64])),
+                unmilli(save_parse_i64(words[3u64])))
+            doc.player_yaw = unmilli(save_parse_i64(words[4u64]))
+            doc.player_pitch = unmilli(
+                save_parse_i64(words[5u64]))
+            doc.player_dist = unmilli(
+                save_parse_i64(words[6u64]))
+            doc.player_ticks = parse_u64(words[7u64])
+            doc.player_third = words[8u64] == "1"
+        } else if words[0u64] == "person"
+            && words.len() > 18u64 {
+            doc.persons.push(SavePerson {
+                idx: parse_u64(words[1u64]),
+                name_idx: parse_u64(words[2u64]),
+                kind: parse_u64(words[3u64]),
+                pos: v3(unmilli(save_parse_i64(words[4u64])),
+                    unmilli(save_parse_i64(words[5u64])),
+                    unmilli(save_parse_i64(words[6u64]))),
+                yaw: unmilli(save_parse_i64(words[7u64])),
+                hunger: unmilli(save_parse_i64(words[8u64])),
+                energy: unmilli(save_parse_i64(words[9u64])),
+                social: unmilli(save_parse_i64(words[10u64])),
+                state: parse_u64(words[11u64]),
+                rel_player: unmilli(
+                    save_parse_i64(words[12u64])),
+                rel_group: unmilli(
+                    save_parse_i64(words[13u64])),
+                alert: unmilli(save_parse_i64(words[14u64])),
+                dialogue_stage: parse_u64(words[15u64]),
+                home: v3(unmilli(save_parse_i64(words[16u64])),
+                    0.0, unmilli(save_parse_i64(words[17u64]))),
+                post: v3(unmilli(save_parse_i64(words[18u64])),
+                    0.0,
+                    if words.len() > 19u64 {
+                        unmilli(save_parse_i64(words[19u64]))
+                    } else { 0.0 }),
+            })
+        } else if words[0u64] == "memory"
+            && words.len() > 5u64 {
+            doc.memories.push(SaveMemory {
+                person: parse_u64(words[1u64]),
+                kind: parse_u64(words[2u64]),
+                who: parse_u64(words[3u64]),
+                tick: parse_u64(words[4u64]),
+                salience: unmilli(save_parse_i64(words[5u64])),
+            })
+        } else if words[0u64] == "quest"
+            && words.len() > 6u64 {
+            doc.quests.push(SaveQuest {
+                id: words[1u64].clone(),
+                stage: parse_u64(words[2u64]),
+                count: parse_u64(words[3u64]),
+                active: words[4u64] == "1",
+                done: words[5u64] == "1",
+                transitions: parse_u64(words[6u64]),
+            })
+        } else if words[0u64] == "flag" && words.len() > 2u64 {
+            doc.flags.push(Flag { name: words[1u64].clone(),
+                value: unmilli(save_parse_i64(words[2u64])) })
+        } else if words[0u64] == "item" && words.len() > 2u64 {
+            doc.items.push(QuestItem {
+                name: words[1u64].clone(),
+                pos: v3(0.0, 0.0, 0.0), radius: 0.0,
+                taken: words[2u64] == "1",
+            })
+        }
+    }
+    doc.checksum_ok = doc.version == SAVE_VERSION
+        && seen_checksum != ""
+        && seen_checksum == save_hex(save_hash_str(body))
+    doc
+}
+
+// Apply to live state. Persons matched by index (same spawn
+// order/count expected; extra saved persons ignored, missing
+// keep current), quests by id, flags/items by name.
+// Returns (persons, quests) applied.
+pub fn save_apply(doc: SaveDoc, mut player: Player,
+    mut world: NpcWorld, mut quests: QuestWorld)
+    -> (u64, u64) {
+    player.x = doc.player_pos.x
+    player.y = doc.player_pos.y
+    player.z = doc.player_pos.z
+    player.yaw = doc.player_yaw
+    player.face_yaw = doc.player_yaw
+    player.pitch = doc.player_pitch
+    player.dist = doc.player_dist
+    player.ticks = doc.player_ticks
+    player.third_person = doc.player_third
+    player.vy = 0.0
+    world.ticks = doc.tick
+    world.hour = doc.hour
+    let persons_applied: u64 = 0
+    for p in doc.persons {
+        if p.idx >= world.npcs.len() { continue }
+        let npc = world.npcs[p.idx].clone()
+        npc.pos = p.pos
+        npc.yaw = p.yaw
+        npc.kind = p.kind
+        npc.hunger = p.hunger
+        npc.energy = p.energy
+        npc.social = p.social
+        npc.state = p.state
+        npc.rel_player = p.rel_player
+        npc.rel_group = p.rel_group
+        npc.alert = p.alert
+        npc.dialogue_stage = p.dialogue_stage
+        npc.home = v3(p.home.x, npc.home.y, p.home.z)
+        npc.post = v3(p.post.x, npc.post.y, p.post.z)
+        npc.mem_kind.clear()
+        npc.mem_who.clear()
+        npc.mem_tick.clear()
+        npc.mem_salience.clear()
+        world.npcs[p.idx] = npc
+        persons_applied = persons_applied + 1u64
+    }
+    for m in doc.memories {
+        if m.person >= world.npcs.len() { continue }
+        let npc = world.npcs[m.person].clone()
+        if npc.mem_kind.len() < NPC_MEM_CAP {
+            npc.mem_kind.push(m.kind)
+            npc.mem_who.push(m.who)
+            npc.mem_tick.push(m.tick)
+            npc.mem_salience.push(m.salience)
+            world.npcs[m.person] = npc
+        }
+    }
+    let quests_applied: u64 = 0
+    for q in doc.quests {
+        for i in 0..quests.states.len() {
+            let s = quests.states[i]
+            if s.quest < quests.quests.len()
+                && quests.quests[s.quest].id == q.id {
+                s.stage = q.stage
+                s.count = q.count
+                s.active = q.active
+                s.done = q.done
+                s.transitions = q.transitions
+                quests.states[i] = s
+                quests_applied = quests_applied + 1u64
+            }
+        }
+    }
+    for f in doc.flags {
+        quest_flag_set(mut quests, f.name, f.value)
+    }
+    for saved in doc.items {
+        for i in 0..quests.items.len() {
+            if quests.items[i].name == saved.name {
+                quests.items[i].taken = saved.taken
+            }
+        }
+    }
+    (persons_applied, quests_applied)
+}
+
+pub fn save_self_test() -> (u64, u64, str) {
+    let passed: u64 = 0
+    let failed: u64 = 0
+    let log = ""
+    // Synthetic live state.
+    let stamp = stamp_doc_parse(move std.bytes.of_str(
+        "seed 1\nsize 400\nwater -10\npad 5 20 0 0 4 -40 -40 40 -40 40 40 -40 40\n"))
+    let tile = terrain_bake(stamp, 65u64)
+    let player = play_spawn(stamp)
+    player.x = 12.345
+    player.z = -67.89
+    player.yaw = 0.75
+    player.dist = 123.5
+    player.ticks = 9999u64
+    let grid = nav_grid_new(100u64, 100u64, 4.0, -200.0,
+        -200.0)
+    let world = npc_world_new(move grid, 6u64, 42u64,
+        v3(0.0, 0.0, 0.0))
+    world.hour = 14.25
+    world.ticks = 123456u64
+    npc_memory_record(mut world, 1u64, MEM_SAW_RUNNING, 0u64,
+        0.9)
+    npc_rel_adjust(mut world, 1u64, 25.0)
+    let quests = quest_world_new()
+    quests.quests.push(QuestDef { id: "fetch".clone(),
+        title: "Fetch".clone(), autostart: true,
+        stages: Vec.new<StageDef>() })
+    quests.states.push(QuestState { quest: 0u64, stage: 2u64,
+        count: 1u64, active: true, done: false,
+        transitions: 3u64 })
+    quest_flag_set(mut quests, "gate_open", 1.0)
+    quests.items.push(QuestItem { name: "key".clone(),
+        pos: v3(1.0, 0.0, 2.0), radius: 2.0, taken: true })
+    // Roundtrip: serialise -> parse -> serialise identical,
+    // checksum verifies, hash stable.
+    let doc = save_capture(player, world, quests)
+    let text1 = save_serialize(doc)
+    let parsed = save_parse(text1)
+    let text2 = save_serialize(parsed)
+    let hash1 = save_hash_str(text1)
+    if parsed.checksum_ok && text1 == text2
+        && parsed.persons.len() == 6u64
+        && parsed.memories.len() >= 1u64
+        && parsed.quests.len() == 1u64
+        && parsed.quests[0u64].stage == 2u64 {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+    log = "${log}bytes=${text1.len()} hash=${save_hex(hash1)} persons=${parsed.persons.len()} "
+    // Tamper detection.
+    let flipped = save_parse(
+        "cannibal-save 1\ntick 5\nchecksum 0000000000000000\nend\n")
+    if !flipped.checksum_ok {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+    let _ = tile
+    // Apply onto fresh state and verify fields land.
+    let player2 = play_spawn(stamp)
+    let grid2 = nav_grid_new(100u64, 100u64, 4.0, -200.0,
+        -200.0)
+    let world2 = npc_world_new(move grid2, 6u64, 99u64,
+        v3(0.0, 0.0, 0.0))
+    let quests2 = quest_world_new()
+    quests2.quests.push(QuestDef { id: "fetch".clone(),
+        title: "Fetch".clone(), autostart: true,
+        stages: Vec.new<StageDef>() })
+    quests2.states.push(QuestState { quest: 0u64, stage: 0u64,
+        count: 0u64, active: false, done: false,
+        transitions: 0u64 })
+    quests2.items.push(QuestItem { name: "key".clone(),
+        pos: v3(1.0, 0.0, 2.0), radius: 2.0, taken: false })
+    let (persons_applied, quests_applied) = save_apply(parsed,
+        mut player2, mut world2, mut quests2)
+    if persons_applied == 6u64 && quests_applied == 1u64
+        && player2.x > 12.34 && player2.x < 12.35
+        && player2.ticks == 9999u64
+        && world2.hour > 14.24 && world2.hour < 14.26
+        && world2.npcs[1u64].rel_player > 20.0
+        && npc_memory_salience(world2, 1u64,
+            MEM_SAW_RUNNING) > 0.0
+        && quests2.states[0u64].stage == 2u64
+        && quest_flag(quests2, "gate_open") == 1.0
+        && quests2.items[0u64].taken {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+    log = "${log}applied persons=${persons_applied} quests=${quests_applied} "
+    (passed, failed, log)
+}
+
+test "save roundtrip hash apply tamper" {
+    let (passed, failed, _log) = save_self_test()
+    assert failed == 0u64
+    assert passed >= 3u64
+}

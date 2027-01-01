@@ -43,22 +43,23 @@ lands with its acceptance test measured on R9 + generic build.
 
 | System | Current | AAA gap |
 |---|---|---|
-| Animation/face | Single clip, phase, pose cache, GPU skinning, sparse morphs stored | Blend tree, additive, IK, root motion, **face blending** (sparse morph apply, visemes, expression layers), ragdoll |
-| Hair | 460 cards, strand grooves, KK sheen | Elliptical GGX, deep opacity shadows, guide/wisp tiers, far-field LOD/impostor |
-| Lighting | 1 dir light, 2048 shadow, wrap+GGX skin, ACES | Cascades + static cache, clustered point/spot, area lights, GI probes, volumetrics, day/night |
-| Materials | Base colour, procedural detail | **Full PBR** normal/rough/metal/AO, BC7, anisotropy, SSS, decals |
-| Streaming | Whole 1 km tile resident | **Streaming everything**: clipmap, async residency, portals, HLOD, texture streaming, no loading bars |
-| Pawn/mount | Player capsule only, NPCs separate path | Possess any pawn, mount vehicles/chairs/beds, controller swap player↔AI |
-| NPC root | Brains v1 needs/schedule/perception | Memory, relationships, dialogue, jobs, types per game, 500-thinker census |
-| Quest | None | Event-driven root quest system (below) |
-| Cinematics | None | Look-at triggers, area volumes, staging, bark/dialogue presentation |
-| Physics | bbox3d, kinematic capsule | Dynamics, joints, vehicles (as pawns), cloth, destruction |
-| Particles/VFX | None | GPU particles, trails, decals, weather, post/TAA |
-| Audio | None | Mixer, 3D spatial, occlusion, music, voice/TTS hook |
-| UI/text | Bitmap-digit HUD, bark log | MSDF text, layout, menus, gamepad, localisation |
-| Save | None | Versioned world/person/quest save |
-| Tooling/profiling | Verbs, replay, frame HUD | Hot reload, inspector, GPU pass timestamps, CPU zones |
-| Platform | Linux X11/XWayland Vulkan | Native Wayland, Windows, gamepad, dynamic res |
+| Animation/face | **Animation v1: 1D/2D blend trees, additive look/aim, root motion, foot IK + look-at, foot-plant transition solver, ACL-style packing + quantised pose cache (`anim-test`, docs/ANIMATION.md)**; face blending v1 (docs/FACE-HAIR.md) | Authored multi-clip bake, ragdoll, hand/weapon IK; anim + face R9 verdicts owed |
+| Hair | 460 cards, strand grooves, **elliptical GGX + shifted KK, deep-opacity approx, card LOD tiers + shell impostor (docs/FACE-HAIR.md)** | True deep opacity maps, guide/wisp strand skinning, per-instance hair in play, hair shadows |
+| Lighting | Lighting v1: 3 cascades + static cache/stagger, clustered point/spot/area (256, CPU froxels), day/night, sky-probe ambient (docs/LIGHTING.md) | GI probes, volumetrics, shadowed spots, true LTC tables, albedo set relight |
+| Materials | PBR v1: MR/normal/AO maps + slots/bank, GGX + procedural env, shot-pbr grid (docs/PBR.md) | BC7 bake, per-material residency, anisotropy, SSS, decals |
+| Streaming | Cells v1: 4x4x2 regions, budget tiers FULL/HLOD/evict, bake-on-demand, portal prefetch+swap (`stream-test`, docs/STREAMING.md) | **Streaming everything**: async bake/upload, portal stencil, texture streaming, nav/physics per cell, no loading bars |
+| Geometry | Whole meshes, per-instance draws | **Nanite-lite clusters** (docs/NANITE.md): v1 CPU partition/LOD/select landed; GPU cull + indirect + DAG cut gated on R9 dense-scene bench |
+| Pawn/mount | Pawn v1: controller possesses any pawn (capsule/NPC/cart/seat), one mount verb chair/bed/vehicle, NPC sits (docs/PAWN.md) | Sit/lie/drive clips+IK, multi-seat, vehicle dynamics, AI driving |
+| NPC root | Brains v1 + depth v1: types (worker/guard/social), memory, relationships, dialogue (`npc-test`, docs/SYSTEMS.md) | Dialogue trees, jobs beyond post, per-game type data, R9 census |
+| Quest | Quest v1: event bus, data quest documents (fetch+witness), storylets, witness memory (`quest-test`, docs/QUEST.md) | Dialogue trees, save, HTN execution |
+| Cinematics | Volumes v1: sphere/box areas enter/exit/stay, look-at cone+dwell, pad/sign demo in play (docs/QUEST.md) | Actor staging verbs, bark/dialogue presentation depth |
+| Physics | bbox3d + dynamic crates, distance joints, verlet cloth (`phys-test`); kinematic capsule | Vehicle dynamics, other joint kinds, destruction, ragdoll |
+| Particles/VFX | CPU pool + billboards, post reference bloom/SMAA-lite/TRAA-lite (`particles-test`, docs/SYSTEMS.md) | GPU particles/post passes, trails, decals, weather |
+| Audio | Mixer v1: 64 voices, 3D attenuation/pan, occlusion approx, WAV, ALSA/dlopen or null sink (`audio-test`) | Streaming music/TTS decode, reverb/HRTF, audible verdict |
+| UI/text | 3D-native UI v1: one tree screen+world, SDF stroke text, layout, raycast/mouse pointer, nameplates/barks/prompt/sign (docs/UI.md) | MSDF typeface, menus/focus/gamepad, localisation, wrapping/scroll |
+| Save | Save v1: versioned world/person/quest document, checksum, F5/F9 + replay verbs (`save-test`) | Slots, pawn/streaming state, migration |
+| Tooling/profiling | CPU zones + pass ring, `profile` verb, P HUD (docs/SYSTEMS.md) | GPU pass timestamps, hot reload, inspector |
+| Platform | X11/XWayland + gamepad stub (probe/parser/merge), dynres controller `--dynres`, Wayland probe/design | Native Wayland, Windows, pad device read, dynres R9 verdict |
 | Networking | None | **Removed — no multiplayer planned** |
 
 ## Quest system design proposal
@@ -96,40 +97,101 @@ zero game-specific code in engine.
 
 ## Ranked slices (acceptance test each)
 
-1. **Lighting + hair + face** — cascades/static cache,
-   clustered lights; elliptical-GGX hair, deep opacity,
-   far LOD; sparse morph face blending + visemes.
-   Accept: 256-light scene + hero closeup shots, R9 ms;
-   face blend replay expects (weights→landmarks).
-2. **PBR materials** — maps + BC7 bake. Accept: material
-   grid shot; bake ≥3× smaller than raw.
-3. **Animation core** — blend tree, root motion, foot/look
-   IK. Accept: no foot-slide 3 speeds, replay weights.
-4. **Streaming everything** — residency budgets, async
-   tiles/assets, portal volumes. Accept: 4×4 km traversal
-   p99 + memory ceiling, portal crossing no hitch >1 frame.
-5. **Pawn + mounting** — possess any pawn, mount
-   chair/bed/vehicle. Accept: replay possess/mount/dismount
-   expects; NPC mounts same verb.
-6. **NPC root depth** — memory, relationships, dialogue,
-   types. Accept: day-cycle replay, remember expects,
-   500-thinker census ms.
-7. **Quest root** — event bus + quest documents + storylets.
-   Accept: proposal test above.
-8. **Cinematics volumes** — areas, look-at triggers, staging.
-   Accept: HL2-style scene replay, player never locked.
-9. **Profiling** — GPU pass timestamps, CPU zones.
+1. **Lighting + hair + face** — lighting v1 landed:
+   cascades/static cache, clustered lights, day/night
+   (`bench-lights`, `play --lights 256 --time 19.5`;
+   docs/LIGHTING.md, R9 ms owed); face/hair v1 landed:
+   elliptical-GGX hair + deep-opacity approx + LOD tiers,
+   sparse morph face blending + visemes (`face-test`,
+   `shot-face`, replay face expects weights→displacement;
+   docs/FACE-HAIR.md). Accept: 256-light scene + hero
+   closeup shots, R9 ms + visual verdict owed.
+2. **PBR materials** — v1 landed: maps/slots/bank, GGX +
+   procedural env, `shot-pbr` grid (R9 verdict owed). Next:
+   BC7 bake. Accept: material grid shot judged on R9;
+   bake ≥3× smaller than raw (BC7).
+3. **Animation core** — v1 landed: blend trees, additive
+   look/aim, root motion, foot/look IK, transition solver
+   (`anim-test` weights/root/IK asserts, no foot-slide at
+   4 speeds; docs/ANIMATION.md). Next: authored multi-clip
+   bake + packed-clip section. Accept: R9 play verdict
+   (strafe/look/planting, frame-mean at 20/50 NPCs).
+4. **Streaming everything** — v1 landed: residency budgets,
+   bake-on-demand cells, portal volumes + prefetch
+   (`stream-test` headless, `play --stream`; docs/STREAMING.md).
+   Next: async bake/upload, portal stencil, texture residency.
+   Accept: 4×4 km traversal p99 + memory ceiling, portal
+   crossing no hitch >1 frame (R9 numbers owed).
+5. **Pawn + mounting** — v1 landed: possess any pawn, mount
+   chair/bed/cart, NPC mounts same verb, replay
+   possess/mount/dismount/drive/NPC-sit expects green
+   (docs/PAWN.md). Next: pose clips/IK, vehicle dynamics.
+6. **NPC root depth** — v1 landed: memory/relationships/
+   dialogue/types on root brain, 500 census in `npc-test`
+   (docs/SYSTEMS.md). Next: dialogue trees, per-game types.
+7. **Quest root** — v1 landed: event bus + quest documents
+   + storylets + memory (`quest-test` replay asserts fetch/
+   witness transitions, docs/QUEST.md). Next: dialogue, save.
+8. **Cinematics volumes** — v1 landed: areas + look-at
+   triggers, pad/sign demo in play, player never locked.
+   Next: actor staging verbs.
+9. **Profiling** — v1 landed: CPU zones + pass ring,
+   `profile` verb, P HUD. Next: GPU pass timestamps.
    Accept: passes sum to frame ±10% R9.
-10. **Audio** — mixer/3D/occlusion. Accept: 64-voice CPU ms.
-11. **Particles/VFX/post** — GPU particles, bloom, TAA.
-    Accept: 100k bench, ghosting shot pair.
-12. **UI/text + save** — MSDF, layout, gamepad; versioned
-    save. Accept: dialogue shot scales; save hash round-trip.
-13. **Physics depth** — dynamics/joints/cloth (vehicles via
-    pawn). Accept: stack bench, replay.
-14. **Platform** — Wayland/Windows/gamepad/dynamic res.
-    Accept: verbs green per platform.
+10. **Audio** — v1 landed: mixer/3D/occlusion approx/WAV,
+    ALSA dlopen or null sink (`audio-test`, 64-voice ms).
+    Next: streaming/TTS, audible R9 verdict.
+11. **Particles/VFX/post** — v1 landed: CPU pool +
+    billboards, post reference bloom/SMAA-lite/TRAA-lite.
+    Next: GPU particles/post. Accept: 100k bench, ghosting
+    shot pair (TRAA first, SMAA only if TRAA fails).
+12. **UI/text + save** — 3D-native UI v1 landed (screen+world
+    same tree, SDF stroke text, raycast pointer; `ui-test`).
+    Save v1 landed: versioned document, hash round-trip
+    (`save-test`), F5/F9. Next: MSDF typeface, menus/gamepad.
+13. **Physics depth** — v1 landed: dynamic crate stack,
+    distance joints, verlet cloth (`phys-test`). Next:
+    vehicle dynamics. Accept: stack bench, replay.
+14. **Platform** — v1 landed: gamepad stub, dynres
+    controller, Wayland probe/design (`platform-test`).
+    Next: native Wayland, pad read, Windows.
+15. **Nanite-lite geometry** — v1 CPU prototype landed
+    (`src/cluster.blood`, `bench-cluster`, docs/NANITE.md):
+    128-tri BFS clusters, sphere+cone bounds, vertex-clustering
+    LOD chain, monotonic error, screen-error select + frustum/
+    cone cull. Next: quadric group-simplify-split DAG at bake,
+    GPU compute cull + indirect draws. Accept: R9 dense-scene
+    bench (docs/NANITE.md) — frame ms tracks pixels not source
+    tris, beats draw-all-L0 at 500+ instances, no visible
+    popping at 1 px. Kill criteria in docs/NANITE.md.
 
 Removed: networking/multiplayer (no game planned).
+
+## Benchmark discipline (ThreeBlood census, Jan 1 2027)
+
+ThreeBlood claims ~3× Godot 4.7.1's best arm (1309 vs 441 FPS,
+RTX 2080, 1280×720 stress scene; docs/CANNIBALISE.md) — with
+static-shadow caching Godot doesn't do and different lighting.
+**AAA target: 2–3× Godot on matched scenes, measured not
+claimed.** Rules, adopted from their discipline:
+
+- **Matched bench scenes**: crowd / interior / overdraw /
+  terrain, same assets, camera path, resolution, MSAA in both
+  engines; frame ms mean + p95, CPU/GPU split, tris + draws
+  submitted. Compare against the godot-plus baseline when the
+  user's R9 numbers land; VM/lavapipe numbers never substitute.
+- **Alternating A/B pairs**, quiet machine, warm-up + sample
+  windows named, discarded runs and caveats printed beside the
+  numbers (lighting/shadow differences named, not buried).
+- **Digest-verified streams**: optimisation must prove it draws
+  the identical thing — hash command words + upload payloads
+  before/after (ThreeBlood practice), or byte-identical shot.
+- **Adopted techniques** (census organs, in slice order):
+  retained draw/command stream with generation invalidation,
+  static shadow cache with caster signatures, clustered
+  lighting + CSM + LTC area lights, per-instance culling +
+  impostors, ACL-style crowd clip compression policy, KTX2/
+  Draco/meshopt as bake-time decoders, TRAA/SMAA, morph sparse
+  updates. Skip: scene graph, TSL, browser host, patched std.
 Buildings/interiors: per-game content on streaming+portal+
 volume systems, not engine slices.

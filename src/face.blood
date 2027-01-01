@@ -1,0 +1,988 @@
+// Face blending: sparse morph runtime, expression layers,
+// visemes, blink/breath idle (docs/FACE-HAIR.md).
+//
+// Morphs arrive as bake CSR (asset.blood: row per morph target,
+// entries = touched verts only). Runtime apply is sparse: a
+// zero weight costs one compare, an active morph costs its
+// entries, untouched verts are never visited. That is the
+// ThreeBlood morph organ's update discipline (docs/
+// CANNIBALISE.md: one buffer for all targets, weights ride in
+// an existing per-instance buffer, unmorphed meshes pay
+// nothing, a weight change writes a few numbers) taken onto
+// our CSR storage: CPU apply below, GPU transposed-CSR storage
+// + per-instance weights uniform in gpu.blood, weight uploads
+// change-only there.
+//
+// Semantic channels are asset-agnostic: 5 expression channels
+// (neutral/happy/angry/surprised/blink) + 15 visemes
+// (SIL AA EE IH OH OO MM FV TH DD KK CH SS NN RR). A FaceRig
+// maps channels to morph rows by target name (bake v4 stores
+// names; v2/v3 assets map nothing and stay neutral, never
+// guess by index). One shape authored per primitive is several
+// rows with one name; all of them take the channel weight.
+namespace atrium
+
+pub const FACE_CHANNELS: u64 = 20
+pub const FACE_EXPR_COUNT: u64 = 5
+pub const FACE_VISEME_FIRST: u64 = 5
+pub const FACE_VISEME_COUNT: u64 = 15
+pub const FACE_NEUTRAL: u64 = 0
+pub const FACE_HAPPY: u64 = 1
+pub const FACE_ANGRY: u64 = 2
+pub const FACE_SURPRISED: u64 = 3
+pub const FACE_BLINK: u64 = 4
+// Viseme channel offsets (add FACE_VISEME_FIRST).
+pub const VISEME_SIL: u64 = 0
+pub const VISEME_AA: u64 = 1
+pub const VISEME_EE: u64 = 2
+pub const VISEME_IH: u64 = 3
+pub const VISEME_OH: u64 = 4
+pub const VISEME_OO: u64 = 5
+pub const VISEME_MM: u64 = 6
+pub const VISEME_FV: u64 = 7
+pub const VISEME_TH: u64 = 8
+pub const VISEME_DD: u64 = 9
+pub const VISEME_KK: u64 = 10
+pub const VISEME_CH: u64 = 11
+pub const VISEME_SS: u64 = 12
+pub const VISEME_NN: u64 = 13
+pub const VISEME_RR: u64 = 14
+
+// GPU morph contract (gpu.blood WGSL mirrors these exactly;
+// uniform asserts live in gpu.blood + tests below). Weights
+// uniform: params vec4 (enabled, morph count, 0, 0) + 32 vec4
+// = 128 morph rows max on GPU (CPU apply is uncapped; rows
+// past the cap are excluded from the GPU entry buffer).
+// Stride is the next 256 B dynamic-offset multiple.
+pub const FACE_GPU_MAX_MORPHS: u64 = 128
+pub const FACE_WEIGHTS_SIZE: u64 = 16 + 32 * 16
+pub const FACE_WEIGHTS_STRIDE: u64 = 768
+// One transposed-CSR entry: dpos vec4 (xyz, morph row as f32)
+// + dnrm vec4 (xyz, 0).
+pub const FACE_MORPH_ENTRY_SIZE: u64 = 32
+
+pub struct FacePose {
+    // FACE_CHANNELS weights, each 0..1 (neutral is the
+    // all-zero baseline; its slot records the expression
+    // layer's neutral share for replay/debug, it drives no
+    // morph rows unless a shape is literally named neutral).
+    channels: Vec<f64>
+    breath: f64 // 0..1 idle breath phase value
+    blink: f64  // composed blink weight (also in channels)
+}
+
+pub struct FaceRig {
+    morph_count: u64
+    // Per channel: morph rows it drives.
+    rows: Vec<Vec<u64>>
+    mapped_channels: u64
+}
+
+pub fn face_channel_name(ch: u64) -> str {
+    match ch {
+        0u64 => "neutral", 1u64 => "happy", 2u64 => "angry",
+        3u64 => "surprised", 4u64 => "blink", 5u64 => "SIL",
+        6u64 => "AA", 7u64 => "EE", 8u64 => "IH",
+        9u64 => "OH", 10u64 => "OO", 11u64 => "MM",
+        12u64 => "FV", 13u64 => "TH", 14u64 => "DD",
+        15u64 => "KK", 16u64 => "CH", 17u64 => "SS",
+        18u64 => "NN", _ => "RR",
+    }
+}
+
+// Expression name -> channel, -1 unknown. "smile" is happy.
+pub fn face_expr_from_name(name: str) -> i64 {
+    if name == "neutral" { 0i64 }
+    else if name == "happy" || name == "smile" { 1i64 }
+    else if name == "angry" { 2i64 }
+    else if name == "surprised" || name == "surprise" { 3i64 }
+    else if name == "blink" { 4i64 }
+    else { -1i64 }
+}
+
+pub fn face_hash01(seed: u64, salt: u64) -> f64 {
+    let x = ((seed * 2654435761u64 + salt * 40503u64)
+        % 1000003u64).to_f64() / 1000003.0
+    let y = (x * 43758.5453).sin() * 0.5 + x * 0.5
+    y - y.floor()
+}
+
+// Lowercase alphanumerics only: "viseme_AA" -> "visemeaa",
+// "mouthSmileLeft" -> "mouthsmileleft".
+pub fn face_normalize_name(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 { out.push_byte(b + 32u8) }
+        else if (b >= 97u8 && b <= 122u8)
+            || (b >= 48u8 && b <= 57u8) { out.push_byte(b) }
+    }
+    match try out.to_str() {
+        Result.Ok(v) => v,
+        Result.Err(_) => "",
+    }
+}
+
+fn face_alias_hit(norm: str, alias: str) -> bool {
+    if norm == alias { return true }
+    // Long aliases may sit inside a compound name
+    // (mouthsmileleft); short codes (aa, ee) must be exact or
+    // carry the viseme prefix in the alias table, or half the
+    // shape library would match "aa".
+    if alias.len() >= 5u64 && str_contains_ci(norm, alias) {
+        return true
+    }
+    alias.len() >= 4u64 && norm.ends_with(alias)
+}
+
+// Does a normalized morph name belong to this channel?
+// Alias tables are the mapping contract (docs/FACE-HAIR.md):
+// ARKit/Oculus-style names first, plain words second.
+pub fn face_name_matches_channel(norm: str, ch: u64) -> bool {
+    match ch {
+        0u64 => face_alias_hit(norm, "neutral")
+            || norm == "basis" || norm == "rest",
+        1u64 => face_alias_hit(norm, "mouthsmile")
+            || face_alias_hit(norm, "smile")
+            || face_alias_hit(norm, "happy")
+            || face_alias_hit(norm, "joy")
+            || face_alias_hit(norm, "cheekraise"),
+        2u64 => face_alias_hit(norm, "angry")
+            || face_alias_hit(norm, "browdown")
+            || face_alias_hit(norm, "frown")
+            || face_alias_hit(norm, "nosesneer"),
+        3u64 => face_alias_hit(norm, "surprised")
+            || face_alias_hit(norm, "surprise")
+            || face_alias_hit(norm, "browup")
+            || face_alias_hit(norm, "eyewide")
+            || face_alias_hit(norm, "jawdrop"),
+        4u64 => face_alias_hit(norm, "eyeblink")
+            || face_alias_hit(norm, "blink")
+            || face_alias_hit(norm, "eyesclosed")
+            || face_alias_hit(norm, "eyeclose"),
+        5u64 => face_alias_hit(norm, "visemesil")
+            || face_alias_hit(norm, "silence")
+            || norm == "sil",
+        6u64 => face_alias_hit(norm, "visemeaa")
+            || face_alias_hit(norm, "jawopen")
+            || face_alias_hit(norm, "mouthopen")
+            || norm == "aa",
+        7u64 => face_alias_hit(norm, "visemee")
+            || face_alias_hit(norm, "mouthstretch")
+            || norm == "ee",
+        8u64 => face_alias_hit(norm, "visemeih")
+            || norm == "ih",
+        9u64 => face_alias_hit(norm, "visemeoh")
+            || face_alias_hit(norm, "mouthfunnel")
+            || norm == "oh",
+        10u64 => face_alias_hit(norm, "visemeou")
+            || face_alias_hit(norm, "visemeoo")
+            || face_alias_hit(norm, "mouthpucker")
+            || face_alias_hit(norm, "lipspucker")
+            || norm == "oo",
+        11u64 => face_alias_hit(norm, "visemepp")
+            || face_alias_hit(norm, "mouthpress")
+            || face_alias_hit(norm, "lipsclose")
+            || norm == "pp" || norm == "mm",
+        12u64 => face_alias_hit(norm, "visemeff")
+            || norm == "ff" || norm == "fv",
+        13u64 => face_alias_hit(norm, "visemeth")
+            || norm == "th",
+        14u64 => face_alias_hit(norm, "visemedd")
+            || norm == "dd",
+        15u64 => face_alias_hit(norm, "visemekk")
+            || norm == "kk",
+        16u64 => face_alias_hit(norm, "visemech")
+            || norm == "ch",
+        17u64 => face_alias_hit(norm, "visemess")
+            || norm == "ss",
+        18u64 => face_alias_hit(norm, "visemenn")
+            || norm == "nn",
+        _ => face_alias_hit(norm, "visemerr")
+            || norm == "rr",
+    }
+}
+
+// Channel priority when a name matches several: blink and
+// expressions before visemes (mouthSmile is happy, not EE;
+// jawOpen is AA, not surprised).
+fn face_channel_for_name(norm: str) -> i64 {
+    for ch in [FACE_BLINK, FACE_HAPPY, FACE_ANGRY,
+        FACE_SURPRISED, FACE_NEUTRAL] {
+        if face_name_matches_channel(norm, ch) {
+            return ch.to_i64()
+        }
+    }
+    for v in 0..FACE_VISEME_COUNT {
+        let ch = FACE_VISEME_FIRST + v
+        if face_name_matches_channel(norm, ch) {
+            return ch.to_i64()
+        }
+    }
+    -1i64
+}
+
+pub fn face_rig_empty() -> FaceRig {
+    let rows = Vec.new<Vec<u64>>()
+    for _i in 0..FACE_CHANNELS { rows.push(Vec.new<u64>()) }
+    FaceRig { morph_count: 0u64, rows: rows,
+        mapped_channels: 0u64 }
+}
+
+pub fn face_rig_from_model(model: GltfModel) -> FaceRig {
+    let rig = face_rig_empty()
+    rig.morph_count = model.morph_count
+    for row in 0..model.morph_count {
+        let name = if row < model.morph_names.len() {
+            model.morph_names[row] } else { "" }
+        if name == "" { continue }
+        let ch = face_channel_for_name(
+            face_normalize_name(name))
+        if ch >= 0i64 {
+            rig.rows[ch.to_u64()].push(row)
+        }
+    }
+    let mapped: u64 = 0
+    for ch in 0..FACE_CHANNELS {
+        if !rig.rows[ch].is_empty() { mapped = mapped + 1u64 }
+    }
+    rig.mapped_channels = mapped
+    rig
+}
+
+// Pose channels -> per-morph-row weights (len morph_count).
+pub fn face_morph_weights(rig: FaceRig, pose: FacePose)
+    -> Vec<f64> {
+    let out = Vec.filled<f64>(rig.morph_count, 0.0)
+    for ch in 0..FACE_CHANNELS {
+        let w = if ch < pose.channels.len() {
+            clampf(pose.channels[ch], 0.0, 1.0) } else { 0.0 }
+        if w <= 0.0 { continue }
+        for row in rig.rows[ch] {
+            if row < out.len() && w > out[row] { out[row] = w }
+        }
+    }
+    out
+}
+
+pub fn face_weights_any(weights: Vec<f64>) -> bool {
+    for w in weights { if w != 0.0 { return true } }
+    false
+}
+
+// ---- Sparse CPU apply ----------------------------------------
+// In-place on bind-space pos/nrm copies (morph before skin,
+// glTF order). Only active morphs' entries are visited;
+// touched normals renormalise once. Returns touched verts.
+pub fn morph_apply(model: GltfModel, weights: Vec<f64>,
+    mut pos: Vec<V3>, mut nrm: Vec<V3>) -> u64 {
+    let verts = pos.len()
+    let stamp = Vec.filled<u64>(verts, 0u64)
+    let touched = Vec.new<u64>()
+    let rows = std.num.min(model.morph_count, weights.len())
+    for row in 0..rows {
+        let w = weights[row]
+        if w == 0.0 { continue }
+        if row + 1u64 >= model.morph_row_ptr.len() { continue }
+        let begin = model.morph_row_ptr[row]
+        let end = model.morph_row_ptr[row + 1u64]
+        for e in begin..end {
+            if e >= model.morph_verts.len() { continue }
+            let v = model.morph_verts[e]
+            if v >= verts { continue }
+            let p = pos[v]
+            pos[v] = v3(
+                p.x + w * model.morph_dpos[e * 3u64].to_f64(),
+                p.y + w * model.morph_dpos[e * 3u64 + 1u64].to_f64(),
+                p.z + w * model.morph_dpos[e * 3u64 + 2u64].to_f64())
+            if v < nrm.len() {
+                let n = nrm[v]
+                nrm[v] = v3(
+                    n.x + w * model.morph_dnrm[e * 3u64].to_f64(),
+                    n.y + w * model.morph_dnrm[e * 3u64 + 1u64].to_f64(),
+                    n.z + w * model.morph_dnrm[e * 3u64 + 2u64].to_f64())
+            }
+            if stamp[v] == 0u64 {
+                stamp[v] = 1u64
+                touched.push(v)
+            }
+        }
+    }
+    for v in touched {
+        if v < nrm.len() { nrm[v] = vnorm(nrm[v]) }
+    }
+    touched.len()
+}
+
+// Weights -> vertex displacement summary: (max metres, argmax
+// vert, touched verts). The replay/face-test expect surface.
+pub fn morph_displacement(model: GltfModel, weights: Vec<f64>)
+    -> (f64, u64, u64) {
+    let verts = model.positions.len()
+    let disp = Vec.filled<V3>(verts, v3(0.0, 0.0, 0.0))
+    let stamp = Vec.filled<u64>(verts, 0u64)
+    let touched: u64 = 0
+    let rows = std.num.min(model.morph_count, weights.len())
+    for row in 0..rows {
+        let w = weights[row]
+        if w == 0.0 { continue }
+        if row + 1u64 >= model.morph_row_ptr.len() { continue }
+        for e in model.morph_row_ptr[row]
+            ..model.morph_row_ptr[row + 1u64] {
+            if e >= model.morph_verts.len() { continue }
+            let v = model.morph_verts[e]
+            if v >= verts { continue }
+            let d = disp[v]
+            disp[v] = v3(
+                d.x + w * model.morph_dpos[e * 3u64].to_f64(),
+                d.y + w * model.morph_dpos[e * 3u64 + 1u64].to_f64(),
+                d.z + w * model.morph_dpos[e * 3u64 + 2u64].to_f64())
+            if stamp[v] == 0u64 {
+                stamp[v] = 1u64
+                touched = touched + 1u64
+            }
+        }
+    }
+    let best: f64 = 0.0
+    let best_v: u64 = 0
+    for v in 0..verts {
+        let m = vlen(disp[v])
+        if m > best { best = m; best_v = v }
+    }
+    (best, best_v, touched)
+}
+
+// Morphed copy of a SkinPrep (software backend): sparse deltas
+// into the SoA bind arrays, then skin_fast as usual.
+pub fn face_prep_morphed(model: GltfModel, prep: SkinPrep,
+    weights: Vec<f64>) -> SkinPrep {
+    let out = SkinPrep {
+        px: prep.px.clone(), py: prep.py.clone(),
+        pz: prep.pz.clone(), nx: prep.nx.clone(),
+        ny: prep.ny.clone(), nz: prep.nz.clone(),
+        joints: prep.joints.clone(),
+        weights: prep.weights.clone(), count: prep.count,
+    }
+    let stamp = Vec.filled<u64>(prep.count, 0u64)
+    let touched = Vec.new<u64>()
+    let rows = std.num.min(model.morph_count, weights.len())
+    for row in 0..rows {
+        let w = weights[row].to_f32()
+        if w == 0.0f32 { continue }
+        if row + 1u64 >= model.morph_row_ptr.len() { continue }
+        for e in model.morph_row_ptr[row]
+            ..model.morph_row_ptr[row + 1u64] {
+            if e >= model.morph_verts.len() { continue }
+            let v = model.morph_verts[e]
+            if v >= prep.count { continue }
+            out.px[v] = out.px[v] + w * model.morph_dpos[e * 3u64]
+            out.py[v] = out.py[v]
+                + w * model.morph_dpos[e * 3u64 + 1u64]
+            out.pz[v] = out.pz[v]
+                + w * model.morph_dpos[e * 3u64 + 2u64]
+            out.nx[v] = out.nx[v] + w * model.morph_dnrm[e * 3u64]
+            out.ny[v] = out.ny[v]
+                + w * model.morph_dnrm[e * 3u64 + 1u64]
+            out.nz[v] = out.nz[v]
+                + w * model.morph_dnrm[e * 3u64 + 2u64]
+            if stamp[v] == 0u64 {
+                stamp[v] = 1u64
+                touched.push(v)
+            }
+        }
+    }
+    for v in touched {
+        let n = vnorm(v3(out.nx[v].to_f64(), out.ny[v].to_f64(),
+            out.nz[v].to_f64()))
+        out.nx[v] = n.x.to_f32()
+        out.ny[v] = n.y.to_f32()
+        out.nz[v] = n.z.to_f32()
+    }
+    out
+}
+
+// GPU weights uniform bytes for one instance slot, padded to
+// FACE_WEIGHTS_STRIDE. Change-only upload compares these.
+// params = (enabled, morph count, character vertex base in
+// the combined mesh buffer, 0): the vertex shader indexes
+// the transposed CSR ranges by vertex_index - base, so the
+// ranges buffer is character-sized and set rebuilds (stream
+// residency) never invalidate it.
+pub fn morph_weights_bytes(weights: Vec<f64>, enabled: bool,
+    char_base: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(FACE_WEIGHTS_STRIDE)
+    // params vec4.
+    out.push_u32_le((if enabled { 1.0f64 } else { 0.0 })
+        .to_f32().to_bits())
+    out.push_u32_le(weights.len().to_f64().to_f32().to_bits())
+    out.push_u32_le(char_base.to_f64().to_f32().to_bits())
+    out.push_u32_le(0u32)
+    for i in 0..FACE_GPU_MAX_MORPHS {
+        let w = if i < weights.len() {
+            clampf(weights[i], 0.0, 1.0) } else { 0.0 }
+        out.push_u32_le(w.to_f32().to_bits())
+    }
+    while out.len() < FACE_WEIGHTS_STRIDE { out.push_byte(0u8) }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// ---- Idle: blink + breath ------------------------------------
+// Deterministic in (t, seed): replay and NPCs agree without
+// state. Blink: close 70 ms, hold 40 ms, open 120 ms, period
+// 2.8-4.6 s per seed. Breath: 4.2 s cycle, 0..1.
+
+pub fn face_blink_at(t: f64, seed: u64) -> f64 {
+    let period = 2.8 + face_hash01(seed, 11u64) * 1.8
+    let phase = face_hash01(seed, 23u64) * period
+    let local = t + phase
+    let cycle = local - (local / period).floor() * period
+    if cycle < 0.07 { cycle / 0.07 }
+    else if cycle < 0.11 { 1.0 }
+    else if cycle < 0.23 { 1.0 - (cycle - 0.11) / 0.12 }
+    else { 0.0 }
+}
+
+pub fn face_breath_at(t: f64, seed: u64) -> f64 {
+    let phase = face_hash01(seed, 37u64) * 6.2831853
+    0.5 - 0.5 * (t * 6.2831853 / 4.2 + phase).cos()
+}
+
+pub fn face_pose_neutral() -> FacePose {
+    FacePose { channels: Vec.filled<f64>(FACE_CHANNELS, 0.0),
+        breath: 0.0, blink: 0.0 }
+}
+
+// Compose layers into one pose. Rules (docs/FACE-HAIR.md):
+// expression layer is the base; viseme layer adds mouth
+// shapes and suppresses the happy mouth share by up to half
+// (speech wins the mouth, cheeks keep smiling); blink is
+// max(expression blink, idle blink); breath adds a whisper
+// of AA at full inhale only when not speaking.
+pub fn face_compose(expr: Vec<f64>, viseme: Vec<f64>,
+    idle_blink: f64, breath: f64) -> FacePose {
+    let pose = face_pose_neutral()
+    let mouth: f64 = 0.0
+    for v in 0..FACE_VISEME_COUNT {
+        let w = if v < viseme.len() {
+            clampf(viseme[v], 0.0, 1.0) } else { 0.0 }
+        pose.channels[FACE_VISEME_FIRST + v] = w
+        if v != VISEME_SIL && w > mouth { mouth = w }
+    }
+    for e in 0..FACE_EXPR_COUNT {
+        let w = if e < expr.len() {
+            clampf(expr[e], 0.0, 1.0) } else { 0.0 }
+        pose.channels[e] = w
+    }
+    pose.channels[FACE_HAPPY] = pose.channels[FACE_HAPPY]
+        * (1.0 - 0.5 * mouth)
+    let blink = std.num.max(pose.channels[FACE_BLINK],
+        clampf(idle_blink, 0.0, 1.0))
+    pose.channels[FACE_BLINK] = blink
+    pose.blink = blink
+    pose.breath = clampf(breath, 0.0, 1.0)
+    if mouth < 0.05 {
+        let aa = FACE_VISEME_FIRST + VISEME_AA
+        pose.channels[aa] = std.num.max(pose.channels[aa],
+            pose.breath * 0.03)
+    }
+    pose
+}
+
+// One expression at gain, plus idle blink/breath at time t.
+pub fn face_pose_expr(expr: u64, gain: f64, t: f64, seed: u64)
+    -> FacePose {
+    let e = Vec.filled<f64>(FACE_EXPR_COUNT, 0.0)
+    if expr < FACE_EXPR_COUNT { e[expr] = clampf(gain, 0.0, 1.0) }
+    face_compose(e, Vec.filled<f64>(FACE_VISEME_COUNT, 0.0),
+        face_blink_at(t, seed), face_breath_at(t, seed))
+}
+
+// Expression cycle for the play demo: neutral -> happy ->
+// surprised -> angry, 2.5 s each, 0.6 s crossfades, seed
+// offsets the phase so a crowd does not emote in unison.
+pub fn face_expr_cycle(t: f64, seed: u64) -> Vec<f64> {
+    let order = [FACE_NEUTRAL, FACE_HAPPY, FACE_SURPRISED,
+        FACE_ANGRY]
+    let local = t + face_hash01(seed, 41u64) * 10.0
+    let slot = 2.5
+    let idx = ((local / slot).floor().to_u64()) % 4u64
+    let frac = local - (local / slot).floor() * slot
+    let e = Vec.filled<f64>(FACE_EXPR_COUNT, 0.0)
+    let fade = 0.6
+    if frac < fade && local >= slot {
+        let f = frac / fade
+        let prev = order[(idx + 3u64) % 4u64]
+        e[prev] = 1.0 - f
+        e[order[idx]] = f
+    } else {
+        e[order[idx]] = 1.0
+    }
+    // Demo gain: readable, not a mask.
+    for i in 0..FACE_EXPR_COUNT { e[i] = e[i] * 0.8 }
+    e
+}
+
+// ---- Visemes --------------------------------------------------
+// A speech track is timed viseme events; sampling applies
+// coarticulation windows (40 ms attack, 70 ms release,
+// smoothstep) and caps the sum, so neighbours blend instead
+// of popping. This is the timing surface TTS/lipsync drives.
+
+pub struct VisemeEvent {
+    viseme: u64 // 0..FACE_VISEME_COUNT
+    start: f64
+    dur: f64
+}
+
+fn face_smooth01(x: f64) -> f64 {
+    let t = clampf(x, 0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+pub fn viseme_weights_at(events: Vec<VisemeEvent>, t: f64)
+    -> Vec<f64> {
+    let out = Vec.filled<f64>(FACE_VISEME_COUNT, 0.0)
+    for ev in events {
+        if ev.viseme >= FACE_VISEME_COUNT { continue }
+        let attack = face_smooth01((t - ev.start) / 0.04)
+        let release = 1.0
+            - face_smooth01((t - ev.start - ev.dur) / 0.07)
+        let w = attack * release
+        if w > out[ev.viseme] { out[ev.viseme] = w }
+    }
+    // Cap total mouth energy; dominance order preserved.
+    let sum: f64 = 0.0
+    for v in 0..FACE_VISEME_COUNT { sum = sum + out[v] }
+    if sum > 1.0 {
+        for v in 0..FACE_VISEME_COUNT { out[v] = out[v] / sum }
+    }
+    out
+}
+
+// Deterministic demo phrase loop (talk/greet bark lipsync
+// stand-in until TTS timing lands): AA EE MM OO FV SS AA OH.
+pub fn viseme_demo_track() -> Vec<VisemeEvent> {
+    let seq = [VISEME_AA, VISEME_EE, VISEME_MM, VISEME_OO,
+        VISEME_FV, VISEME_SS, VISEME_AA, VISEME_OH]
+    let durs = [0.16f64, 0.12, 0.10, 0.14, 0.12, 0.10, 0.18,
+        0.14]
+    let out = Vec.new<VisemeEvent>()
+    let at: f64 = 0.0
+    for i in 0..8u64 {
+        out.push(VisemeEvent { viseme: seq[i], start: at,
+            dur: durs[i] })
+        at = at + durs[i]
+    }
+    out
+}
+
+pub fn viseme_demo_period() -> f64 { 1.06 }
+
+pub fn face_pose_talk(t: f64, seed: u64) -> FacePose {
+    let period = viseme_demo_period()
+    let local = t - (t / period).floor() * period
+    let viseme = viseme_weights_at(viseme_demo_track(), local)
+    let e = Vec.filled<f64>(FACE_EXPR_COUNT, 0.0)
+    e[FACE_HAPPY] = 0.25
+    face_compose(e, viseme, face_blink_at(t, seed),
+        face_breath_at(t, seed))
+}
+
+// ---- Stateful layer blender -----------------------------------
+// For a possessed/hero face: expression crossfade, viseme
+// attack/release smoothing, greet-smile envelope, idle.
+// NPC crowds use the pure functions above (no per-NPC state).
+
+pub struct FaceState {
+    expr: Vec<f64>
+    viseme: Vec<f64>
+    time: f64
+    seed: u64
+    greet_until: f64
+}
+
+pub fn face_state_new(seed: u64) -> FaceState {
+    FaceState {
+        expr: Vec.filled<f64>(FACE_EXPR_COUNT, 0.0),
+        viseme: Vec.filled<f64>(FACE_VISEME_COUNT, 0.0),
+        time: 0.0, seed: seed, greet_until: -1.0,
+    }
+}
+
+// Step the layers. greet=true (re)arms a 2.5 s smile envelope
+// that overrides the expression target while it lasts.
+pub fn face_state_step(mut s: FaceState, dt: f64,
+    expr_target: u64, talking: bool, greet: bool) -> FacePose {
+    s.time = s.time + dt
+    if greet { s.greet_until = s.time + 2.5 }
+    let greet_left = s.greet_until - s.time
+    let want = Vec.filled<f64>(FACE_EXPR_COUNT, 0.0)
+    if greet_left > 0.0 {
+        // Smile envelope: fast in, hold, ease out last 0.8 s.
+        want[FACE_HAPPY] = if greet_left < 0.8 {
+            greet_left / 0.8 } else { 1.0 }
+    } else if expr_target < FACE_EXPR_COUNT {
+        want[expr_target] = 1.0
+    }
+    let k_expr = 1.0 - (-6.0 * dt).exp()
+    for e in 0..FACE_EXPR_COUNT {
+        s.expr[e] = s.expr[e] + (want[e] - s.expr[e]) * k_expr
+    }
+    let period = viseme_demo_period()
+    let local = s.time - (s.time / period).floor() * period
+    let target = if talking {
+        viseme_weights_at(viseme_demo_track(), local)
+    } else { Vec.filled<f64>(FACE_VISEME_COUNT, 0.0) }
+    for v in 0..FACE_VISEME_COUNT {
+        let rate = if target[v] > s.viseme[v] { 18.0 }
+            else { 10.0 }
+        let k = 1.0 - (-rate * dt).exp()
+        s.viseme[v] = s.viseme[v]
+            + (target[v] - s.viseme[v]) * k
+    }
+    face_compose(s.expr.clone(), s.viseme.clone(),
+        face_blink_at(s.time, s.seed),
+        face_breath_at(s.time, s.seed))
+}
+
+// ---- Synthetic demo / proof model -----------------------------
+// 12 landmark verts, 9 named morphs. Replay expects and
+// face-test measure weights->displacement on this, so the
+// proof needs no asset and no render.
+pub fn face_demo_model() -> GltfModel {
+    let model = model_empty()
+    // 0/1 mouth corners, 2 jaw, 3/4 brows, 5/6 lids,
+    // 7/8 lips centre, 9 nose, 10/11 cheeks.
+    let pts = [
+        v3(-0.03, 1.52, 0.09), v3(0.03, 1.52, 0.09),
+        v3(0.0, 1.47, 0.08), v3(-0.035, 1.62, 0.09),
+        v3(0.035, 1.62, 0.09), v3(-0.035, 1.595, 0.095),
+        v3(0.035, 1.595, 0.095), v3(0.0, 1.53, 0.10),
+        v3(0.0, 1.505, 0.10), v3(0.0, 1.565, 0.11),
+        v3(-0.055, 1.55, 0.07), v3(0.055, 1.55, 0.07),
+    ]
+    for p in pts {
+        model.positions.push(p)
+        model.normals.push(v3(0.0, 0.0, 1.0))
+        model.uvs.push(0.0)
+        model.uvs.push(0.0)
+        for _c in 0..4u64 {
+            model.joints.push(0u64)
+            model.weights.push(0.0)
+        }
+    }
+    // (name, [(vert, dx, dy, dz), ...]) flattened by hand.
+    let names = ["mouthSmile", "browDown", "surprised",
+        "eyeBlink", "viseme_aa", "viseme_E", "viseme_OU",
+        "viseme_PP", "viseme_FF"]
+    // Entry table: morph, vert, dx, dy, dz.
+    let table = [
+        [0.0f64, 0.0, -0.008, 0.012, 0.0],
+        [0.0, 1.0, 0.008, 0.012, 0.0],
+        [0.0, 10.0, 0.0, 0.006, 0.002],
+        [0.0, 11.0, 0.0, 0.006, 0.002],
+        [1.0, 3.0, 0.006, -0.010, 0.002],
+        [1.0, 4.0, -0.006, -0.010, 0.002],
+        [1.0, 0.0, 0.0, -0.006, 0.0],
+        [1.0, 1.0, 0.0, -0.006, 0.0],
+        [2.0, 3.0, 0.0, 0.014, 0.0],
+        [2.0, 4.0, 0.0, 0.014, 0.0],
+        [2.0, 2.0, 0.0, -0.016, 0.0],
+        [3.0, 5.0, 0.0, -0.011, 0.001],
+        [3.0, 6.0, 0.0, -0.011, 0.001],
+        [4.0, 2.0, 0.0, -0.024, -0.002],
+        [4.0, 8.0, 0.0, -0.014, 0.0],
+        [5.0, 0.0, -0.010, 0.002, 0.0],
+        [5.0, 1.0, 0.010, 0.002, 0.0],
+        [6.0, 7.0, 0.0, -0.002, 0.012],
+        [6.0, 8.0, 0.0, 0.002, 0.012],
+        [6.0, 0.0, 0.010, 0.0, 0.006],
+        [6.0, 1.0, -0.010, 0.0, 0.006],
+        [7.0, 7.0, 0.0, -0.006, 0.002],
+        [7.0, 8.0, 0.0, 0.006, 0.002],
+        [8.0, 8.0, 0.0, 0.004, -0.004],
+        [8.0, 7.0, 0.0, -0.002, 0.003],
+    ]
+    model.morph_count = 9u64
+    for nm in names { model.morph_names.push(nm.clone()) }
+    model.morph_row_ptr.push(0u64)
+    for row in 0..9u64 {
+        for entry in table {
+            if entry[0u64].to_u64() != row { continue }
+            model.morph_verts.push(entry[1u64].to_u64())
+            model.morph_dpos.push(entry[2u64].to_f32())
+            model.morph_dpos.push(entry[3u64].to_f32())
+            model.morph_dpos.push(entry[4u64].to_f32())
+            model.morph_dnrm.push(0.0f32)
+            model.morph_dnrm.push(0.0f32)
+            model.morph_dnrm.push(0.0f32)
+        }
+        model.morph_row_ptr.push(model.morph_verts.len())
+    }
+    model
+}
+
+// Headless proof (face-test verb): sparse-vs-dense, layer
+// blend, viseme timing, blink/breath, rig mapping,
+// displacement per expression, hair LOD counts, GPU sizes.
+// Returns (passed, failed, log).
+pub fn face_self_test() -> (u64, u64, str) {
+    let passed: u64 = 0
+    let failed: u64 = 0
+    let log = ""
+    let model = face_demo_model()
+    let rig = face_rig_from_model(model)
+    let rig_ok = rig.mapped_channels >= 8u64
+        && rig.rows[FACE_HAPPY].len() == 1u64
+        && rig.rows[FACE_VISEME_FIRST + VISEME_AA].len() == 1u64
+    if rig_ok { passed = passed + 1u64 }
+    else { failed = failed + 1u64 }
+    log = "${log}rig mapped=${rig.mapped_channels}/20 morphs=${rig.morph_count}\n"
+
+    // Displacement per expression/viseme (weights -> verts).
+    for expr in [FACE_HAPPY, FACE_ANGRY, FACE_SURPRISED,
+        FACE_BLINK] {
+        let pose = face_pose_expr(expr, 1.0, 100.0, 7u64)
+        // Pin blink channel to the expression alone.
+        pose.channels[FACE_BLINK] = if expr == FACE_BLINK {
+            1.0 } else { 0.0 }
+        let w = face_morph_weights(rig, pose)
+        let (disp, vert, touched) = morph_displacement(model, w)
+        if disp > 0.005 && touched > 0u64 {
+            passed = passed + 1u64
+        } else { failed = failed + 1u64 }
+        log = "${log}${face_channel_name(expr)} disp=${disp} vert=${vert} touched=${touched}\n"
+    }
+    let talk = face_pose_talk(0.08, 7u64)
+    let aa = talk.channels[FACE_VISEME_FIRST + VISEME_AA]
+    if aa > 0.8 { passed = passed + 1u64 }
+    else { failed = failed + 1u64 }
+    log = "${log}talk@0.08 AA=${aa} breath=${talk.breath}\n"
+
+    // Hair LOD tiers shrink monotonically to the impostor.
+    let counts = [hair_lod_counts(0u64), hair_lod_counts(1u64),
+        hair_lod_counts(2u64), hair_lod_counts(3u64)]
+    let lod_ok = counts[0u64].3 > counts[1u64].3
+        && counts[1u64].3 > counts[2u64].3
+        && counts[2u64].3 > counts[3u64].3
+        && counts[3u64].0 == 0u64
+    if lod_ok { passed = passed + 1u64 }
+    else { failed = failed + 1u64 }
+    log = "${log}hair tris lod0=${counts[0u64].3} lod1=${counts[1u64].3} lod2=${counts[2u64].3} impostor=${counts[3u64].3}\n"
+
+    // GPU uniform contract.
+    let bytes = morph_weights_bytes([0.5f64, 1.0], true, 0u64)
+    if bytes.len() == FACE_WEIGHTS_STRIDE
+        && FACE_WEIGHTS_SIZE == 528u64
+        && FACE_WEIGHTS_STRIDE % 256u64 == 0u64 {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+    log = "${log}weights uniform size=${FACE_WEIGHTS_SIZE} stride=${FACE_WEIGHTS_STRIDE} entry=${FACE_MORPH_ENTRY_SIZE}\n"
+    (passed, failed, log)
+}
+
+test "sparse morph apply is exact vs dense reference" {
+    // Dyadic weights/deltas: accumulation order cannot round,
+    // so sparse (morph-major) must equal dense (vert-major)
+    // bit for bit.
+    let model = model_empty()
+    for i in 0..6u64 {
+        model.positions.push(v3(i.to_f64() * 0.25, 1.0, 0.0))
+        model.normals.push(v3(0.0, 0.0, 1.0))
+    }
+    model.morph_count = 3u64
+    // Row 0: verts 0,2,5. Row 1: verts 2,3. Row 2: empty.
+    model.morph_row_ptr = [0u64, 3u64, 5u64, 5u64]
+    model.morph_verts = [0u64, 2u64, 5u64, 2u64, 3u64]
+    model.morph_dpos = [0.5f32, 0.0f32, 0.0f32,
+        0.0f32, 0.25f32, 0.0f32, 0.0f32, 0.0f32, -0.5f32,
+        0.125f32, 0.0f32, 0.25f32, -0.25f32, 0.5f32, 0.0f32]
+    model.morph_dnrm = Vec.filled<f32>(15u64, 0.0f32)
+    let weights = Vec.new<f64>()
+    weights.push(0.5)
+    weights.push(0.25)
+    weights.push(1.0)
+    let pos = model.positions.clone()
+    let nrm = model.normals.clone()
+    let touched = morph_apply(model, weights, mut pos, mut nrm)
+    assert touched == 4u64
+    // Dense reference, independently accumulated per vertex.
+    for v in 0..6u64 {
+        let want = model.positions[v]
+        for row in 0..3u64 {
+            for e in model.morph_row_ptr[row]
+                ..model.morph_row_ptr[row + 1u64] {
+                if model.morph_verts[e] == v {
+                    want = v3(
+                        want.x + weights[row]
+                            * model.morph_dpos[e * 3u64].to_f64(),
+                        want.y + weights[row]
+                            * model.morph_dpos[e * 3u64 + 1u64]
+                                .to_f64(),
+                        want.z + weights[row]
+                            * model.morph_dpos[e * 3u64 + 2u64]
+                                .to_f64())
+                }
+            }
+        }
+        assert pos[v].x == want.x
+        assert pos[v].y == want.y
+        assert pos[v].z == want.z
+    }
+    // Zero weights touch nothing and change nothing.
+    let pos2 = model.positions.clone()
+    let nrm2 = model.normals.clone()
+    assert morph_apply(model, Vec.filled<f64>(3u64, 0.0),
+        mut pos2, mut nrm2) == 0u64
+    assert pos2[2u64].y == 1.0
+    let (disp, vert, dtouched) = morph_displacement(model,
+        weights)
+    assert dtouched == 4u64
+    // Verts 0 and 5 tie at 0.25 m; argmax keeps the first.
+    assert disp == 0.25 && vert == 0u64
+}
+
+test "face rig maps names to channels, duplicates share" {
+    let model = face_demo_model()
+    let rig = face_rig_from_model(model)
+    assert rig.rows[FACE_HAPPY].len() == 1u64
+    assert rig.rows[FACE_ANGRY].len() == 1u64
+    assert rig.rows[FACE_SURPRISED].len() == 1u64
+    assert rig.rows[FACE_BLINK].len() == 1u64
+    assert rig.rows[FACE_VISEME_FIRST + VISEME_AA].len() == 1u64
+    assert rig.rows[FACE_VISEME_FIRST + VISEME_EE].len() == 1u64
+    assert rig.rows[FACE_VISEME_FIRST + VISEME_OO].len() == 1u64
+    assert rig.rows[FACE_VISEME_FIRST + VISEME_MM].len() == 1u64
+    assert rig.rows[FACE_VISEME_FIRST + VISEME_FV].len() == 1u64
+    // ARKit left/right rows both take the channel weight;
+    // short codes do not substring-match unrelated names.
+    let m2 = model_empty()
+    m2.morph_count = 4u64
+    m2.morph_names = ["eyeBlinkLeft", "eyeBlinkRight",
+        "mouthSmileLeft", "banana"]
+    let rig2 = face_rig_from_model(m2)
+    assert rig2.rows[FACE_BLINK].len() == 2u64
+    assert rig2.rows[FACE_HAPPY].len() == 1u64
+    assert rig2.mapped_channels == 2u64
+    let pose = face_pose_expr(FACE_BLINK, 0.75, 100.0, 3u64)
+    pose.channels[FACE_BLINK] = 0.75
+    let w = face_morph_weights(rig2, pose)
+    assert w[0u64] == 0.75 && w[1u64] == 0.75
+    assert w[3u64] == 0.0
+}
+
+test "expression layers blend and greet smile envelopes" {
+    let s = face_state_new(5u64)
+    // Crossfade neutral -> happy over ~0.5 s of steps.
+    let pose = face_state_step(mut s, 1.0 / 60.0, FACE_HAPPY,
+        false, false)
+    assert pose.channels[FACE_HAPPY] > 0.05
+    assert pose.channels[FACE_HAPPY] < 0.2
+    for _i in 0..60u64 {
+        pose = face_state_step(mut s, 1.0 / 60.0, FACE_HAPPY,
+            false, false)
+    }
+    assert pose.channels[FACE_HAPPY] > 0.99
+    // Greet overrides angry with a smile, then releases.
+    pose = face_state_step(mut s, 1.0 / 60.0, FACE_ANGRY,
+        false, true)
+    for _i in 0..30u64 {
+        pose = face_state_step(mut s, 1.0 / 60.0, FACE_ANGRY,
+            false, false)
+    }
+    assert pose.channels[FACE_HAPPY] > 0.9
+    assert pose.channels[FACE_ANGRY] < 0.1
+    for _i in 0..240u64 {
+        pose = face_state_step(mut s, 1.0 / 60.0, FACE_ANGRY,
+            false, false)
+    }
+    assert pose.channels[FACE_ANGRY] > 0.9
+    // Cycle visits happy and angry, never both at full.
+    let saw_happy = false
+    let saw_angry = false
+    for i in 0..600u64 {
+        let e = face_expr_cycle(i.to_f64() / 60.0, 9u64)
+        if e[FACE_HAPPY] > 0.7 { saw_happy = true }
+        if e[FACE_ANGRY] > 0.7 { saw_angry = true }
+        assert e[FACE_HAPPY] + e[FACE_ANGRY] <= 0.81
+    }
+    assert saw_happy && saw_angry
+}
+
+test "viseme timing attacks blends and releases" {
+    let track = viseme_demo_track()
+    // Before the phrase: silence.
+    let w0 = viseme_weights_at(track, -0.1)
+    assert w0[VISEME_AA] == 0.0
+    // AA centre (0.08): dominant.
+    let w1 = viseme_weights_at(track, 0.08)
+    assert w1[VISEME_AA] > 0.8
+    assert w1[VISEME_EE] < 0.2
+    // Boundary AA->EE (0.16): coarticulation blend, capped.
+    let w2 = viseme_weights_at(track, 0.17)
+    assert w2[VISEME_AA] > 0.05
+    assert w2[VISEME_EE] > 0.05
+    let sum: f64 = 0.0
+    for v in 0..FACE_VISEME_COUNT { sum = sum + w2[v] }
+    assert sum <= 1.001
+    // MM centre: lips closed shape dominant, AA gone.
+    let w3 = viseme_weights_at(track, 0.33)
+    assert w3[VISEME_MM] > 0.7
+    assert w3[VISEME_AA] < 0.05
+    // After the phrase + release: silence again.
+    let w4 = viseme_weights_at(track, 1.30)
+    assert w4[VISEME_OH] < 0.01
+    // Talk pose carries the viseme layer + breath/blink idle.
+    let pose = face_pose_talk(0.08, 7u64)
+    assert pose.channels[FACE_VISEME_FIRST + VISEME_AA] > 0.8
+    assert pose.breath >= 0.0 && pose.breath <= 1.0
+}
+
+test "blink and breath idle are periodic and bounded" {
+    let peak: f64 = 0.0
+    let closed: u64 = 0
+    for i in 0..1200u64 {
+        let b = face_blink_at(i.to_f64() / 60.0, 42u64)
+        assert b >= 0.0 && b <= 1.0
+        if b > peak { peak = b }
+        if b > 0.5 { closed = closed + 1u64 }
+    }
+    // 20 s: several full blinks, eyes mostly open.
+    assert peak == 1.0
+    assert closed > 10u64 && closed < 200u64
+    let b0 = face_breath_at(0.0, 42u64)
+    let b1 = face_breath_at(2.1, 42u64)
+    assert (b0 - b1).abs() > 0.4
+    for i in 0..420u64 {
+        let br = face_breath_at(i.to_f64() / 100.0, 42u64)
+        assert br >= 0.0 && br <= 1.0
+    }
+    // Different seeds blink out of phase.
+    let same: u64 = 0
+    for i in 0..600u64 {
+        if face_blink_at(i.to_f64() / 60.0, 1u64)
+            == face_blink_at(i.to_f64() / 60.0, 2u64) {
+            same = same + 1u64
+        }
+    }
+    assert same < 600u64
+}
+
+test "gpu weights uniform bytes match the contract" {
+    assert FACE_WEIGHTS_SIZE == 16u64 + 128u64 * 4u64
+    assert FACE_WEIGHTS_STRIDE == 768u64
+    assert FACE_WEIGHTS_STRIDE % 256u64 == 0u64
+    assert FACE_WEIGHTS_SIZE <= 16384u64
+    assert FACE_MORPH_ENTRY_SIZE == 32u64
+    let bytes = morph_weights_bytes([0.5f64, 1.0, 2.0], true, 17u64)
+    assert bytes.len() == FACE_WEIGHTS_STRIDE
+    // params.x = 1.0f32 LE, params.y = count 3.
+    assert read_f32le(bytes.view_of(), 0u64) == 1.0
+    assert read_f32le(bytes.view_of(), 4u64) == 3.0
+    assert read_f32le(bytes.view_of(), 8u64) == 17.0
+    // Weight 0 at offset 16; clamped weight 2 at offset 24.
+    assert read_f32le(bytes.view_of(), 16u64) == 0.5
+    assert read_f32le(bytes.view_of(), 24u64) == 1.0
+    let off = morph_weights_bytes(Vec.new<f64>(), false, 0u64)
+    assert read_f32le(off.view_of(), 0u64) == 0.0
+}

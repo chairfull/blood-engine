@@ -1,20 +1,31 @@
 // Baked runtime asset (.atrium-asset): flat, versioned, mmap-friendly.
+// v4 adds morph target names (face blending, docs/FACE-HAIR.md);
+// v3 added PBR material slots + texture bank (docs/PBR.md). The
+// loader still reads v2/v3 (morph names empty there). Summary
+// below is v4.
 // Authoring glTF/GLB + external atlas -> `atrium bake` -> this format;
 // the runtime loads it blind: no JSON, no JPEG, no accessor logic.
 // Full spec: docs/BAKE.md. Summary:
 //
 //   header 64 B: magic "ATRMASST", version, flags, counts
-//   directory: 21 sections x 24 B {kind u32, pad u32, offset u64, len u64}
+//   directory: 24 sections x 24 B {kind u32, pad u32, offset u64, len u64}
 //   sections 16 B-aligned, little-endian, SoA arrays:
 //     meta, positions f32[3V], normals f32[3V], uvs f32[2V],
 //     joints u16[4V], weights f32[4V], indices u32[I],
-//     tri_material u16[T], materials, nodes, children u32[],
-//     skin_joints u32[J], inverse_bind f32[16J], channel headers,
-//     channel data f32[], morph CSR (row_ptr u32[M+1],
-//     entry_vert u32[E], entry_dpos f32[3E], entry_dnrm i16[3E]
-//     at 1/16384), texture RGBA8[w*h*4], material names
-//     (u32 len + bytes per material; eye/roughness looks survive
-//     the bake, so a baked studio shot matches the GLB shot)
+//     tri_material u16[T], materials (72 B: rgb/rough/metal/
+//     normal-scale/ao-strength f64 + 4 texture-slot i32), nodes,
+//     children u32[], skin_joints u32[J], inverse_bind f32[16J],
+//     channel headers, channel data f32[], morph CSR (row_ptr
+//     u32[M+1], entry_vert u32[E], entry_dpos f32[3E], entry_dnrm
+//     i16[3E] at 1/16384), texture (v2 only, empty in v3),
+//     material names (u32 len + bytes per material; eye looks
+//     survive the bake), morph names (u32 len + bytes per morph
+//     row; expression/viseme mapping survives the bake),
+//     texture-bank headers (32 B: w/h/channels/
+//     format u32, offset/len u64; format 0=RGBA8 raw, 1=BC7
+//     reserved), texture-bank pixels RGBA8 concatenated. Material
+//     slots index the bank (-1 = no map); shared images (ORM)
+//     are stored once.
 //
 // Values that were f32 in the GLB stay bit-exact; node TRS/matrix and
 // material colours (JSON f64) are stored f64, so a baked shot is
@@ -45,6 +56,15 @@ pub struct GltfChannel {
     comps: u64
 }
 
+// One decoded image in the texture bank. channels is the source
+// channel count; bake normalises pixels to RGBA8.
+pub struct TexImage {
+    w: u64
+    h: u64
+    channels: u64
+    pixels: Vec<u8>
+}
+
 pub struct GltfModel {
     positions: Vec<V3>
     normals: Vec<V3>
@@ -60,9 +80,17 @@ pub struct GltfModel {
     base_color: Col
     tri_material: Vec<u64>
     mat_colors: Vec<Col>
-    mat_tex: Vec<u64>
     mat_names: Vec<str>
     mat_rough: Vec<f64>
+    mat_metal: Vec<f64>
+    mat_normal_scale: Vec<f64>
+    mat_ao_strength: Vec<f64>
+    // Texture-bank slot per material (-1 = no map).
+    mat_slot_base: Vec<i64>
+    mat_slot_mr: Vec<i64>
+    mat_slot_normal: Vec<i64>
+    mat_slot_ao: Vec<i64>
+    textures: Vec<TexImage>
     tex_material: u64
     prim_count: u64
     morph_count: u64
@@ -73,6 +101,10 @@ pub struct GltfModel {
     morph_verts: Vec<u64>
     morph_dpos: Vec<f32>
     morph_dnrm: Vec<f32>
+    // One name per morph row (glTF mesh extras.targetNames;
+    // "" when the source carried none). Rows repeat per
+    // primitive: one semantic shape = several rows, same name.
+    morph_names: Vec<str>
     tex_w: u64
     tex_h: u64
     tex_pixels: Vec<u8>
@@ -95,9 +127,16 @@ pub fn model_empty() -> GltfModel {
         base_color: col(1.0, 1.0, 1.0),
         tri_material: Vec.new<u64>(),
         mat_colors: Vec.new<Col>(),
-        mat_tex: Vec.new<u64>(),
         mat_names: Vec.new<str>(),
         mat_rough: Vec.new<f64>(),
+        mat_metal: Vec.new<f64>(),
+        mat_normal_scale: Vec.new<f64>(),
+        mat_ao_strength: Vec.new<f64>(),
+        mat_slot_base: Vec.new<i64>(),
+        mat_slot_mr: Vec.new<i64>(),
+        mat_slot_normal: Vec.new<i64>(),
+        mat_slot_ao: Vec.new<i64>(),
+        textures: Vec.new<TexImage>(),
         tex_material: 0u64,
         prim_count: 0u64,
         morph_count: 0u64,
@@ -105,6 +144,7 @@ pub fn model_empty() -> GltfModel {
         morph_verts: Vec.new<u64>(),
         morph_dpos: Vec.new<f32>(),
         morph_dnrm: Vec.new<f32>(),
+        morph_names: Vec.new<str>(),
         tex_w: 0u64,
         tex_h: 0u64,
         tex_pixels: Vec.new<u8>(),
@@ -149,9 +189,16 @@ pub fn read_f64le(data: [u8], at: u64) -> f64 {
 
 // ---- format constants ----
 
-pub fn asset_version() -> u64 { 2u64 }
-pub fn asset_sections() -> u64 { 21u64 }
-pub fn asset_header_bytes() -> u64 { 64u64 + 21u64 * 24u64 }
+pub fn asset_version() -> u64 { 4u64 }
+pub fn asset_sections() -> u64 { 24u64 }
+pub fn asset_header_bytes() -> u64 { 64u64 + 24u64 * 24u64 }
+// v2 files (21 sections, 40 B materials, single texture section)
+// and v3 files (23 sections, no morph names) still load; see
+// asset_load.blood.
+pub fn asset_v2_sections() -> u64 { 21u64 }
+pub fn asset_v3_sections() -> u64 { 23u64 }
+pub fn asset_material_bytes() -> u64 { 72u64 }
+pub fn asset_bank_header_bytes() -> u64 { 32u64 }
 
 // Section kinds, in directory order.
 pub fn sec_meta() -> u64 { 0u64 }
@@ -175,6 +222,9 @@ pub fn sec_morph_dpos() -> u64 { 17u64 }
 pub fn sec_morph_dnrm() -> u64 { 18u64 }
 pub fn sec_texture() -> u64 { 19u64 }
 pub fn sec_mat_names() -> u64 { 20u64 }
+pub fn sec_bank_headers() -> u64 { 21u64 }
+pub fn sec_bank_pixels() -> u64 { 22u64 }
+pub fn sec_morph_names() -> u64 { 23u64 }
 
 fn push_f32(mut out: std.bytes.Bytes, v: f64) {
     out.push_u32_le(v.to_f32().to_bits())
@@ -188,8 +238,38 @@ fn pad16(mut out: std.bytes.Bytes) {
     while out.len() % 16u64 != 0u64 { out.push_byte(0u8) }
 }
 
-// Serialise a model. Texture is normalised to RGBA8 (alpha 255 when
-// the source had fewer channels); morphs included when present.
+fn push_rgba(mut out: std.bytes.Bytes, tex: TexImage) {
+    if tex.w == 0u64 || tex.h == 0u64 || tex.channels == 0u64 {
+        return
+    }
+    if tex.channels == 4u64 {
+        out.push_bytes(tex.pixels.view_of())
+    } else {
+        for i in 0..(tex.w * tex.h) {
+            let at = i * tex.channels
+            out.push_byte(tex.pixels[at])
+            out.push_byte(if tex.channels > 1u64 {
+                tex.pixels[at + 1u64] } else { tex.pixels[at] })
+            out.push_byte(if tex.channels > 2u64 {
+                tex.pixels[at + 2u64] } else { tex.pixels[at] })
+            out.push_byte(255u8)
+        }
+    }
+}
+
+fn slot_at(slots: Vec<i64>, i: u64) -> i64 {
+    if i < slots.len() { slots[i] } else { -1i64 }
+}
+
+fn factor_at(values: Vec<f64>, i: u64, fallback: f64) -> f64 {
+    if i < values.len() { values[i] } else { fallback }
+}
+
+// Serialise a model (v4). Bank textures are normalised to RGBA8
+// (alpha 255 when the source had fewer channels); morphs included
+// when present. The legacy single-texture section is written
+// empty: the primary base colour lives in the bank like every
+// other map, and the loader rebuilds tex_* from its slot.
 pub fn asset_bake(model: GltfModel) -> Vec<u8> {
     let verts = model.positions.len()
     let morph_entries = model.morph_verts.len()
@@ -199,9 +279,10 @@ pub fn asset_bake(model: GltfModel) -> Vec<u8> {
     for ch in model.channels {
         channel_data_len = channel_data_len + ch.times.len() + ch.values.len()
     }
+    let bank_bytes = model_bank_bytes(model)
     let est = asset_header_bytes() + verts * 64u64
         + model.indices.len() * 6u64 + morph_entries * 22u64
-        + model.tex_w * model.tex_h * 4u64 + 65536u64
+        + bank_bytes + 65536u64
     let out = std.bytes.Bytes.with_capacity(est)
     // Header placeholder, patched at the end via a rebuild: Bytes has
     // no random-access put for u64, so write header+directory first
@@ -211,7 +292,13 @@ pub fn asset_bake(model: GltfModel) -> Vec<u8> {
         let nm = if i < model.mat_names.len() { model.mat_names[i] } else { "" }
         name_bytes = name_bytes + 4u64 + nm.len()
     }
-    let sizes = Vec.filled<u64>(21u64, 0u64)
+    let morph_name_bytes: u64 = 0
+    for i in 0..model.morph_count {
+        let nm = if i < model.morph_names.len() {
+            model.morph_names[i] } else { "" }
+        morph_name_bytes = morph_name_bytes + 4u64 + nm.len()
+    }
+    let sizes = Vec.filled<u64>(asset_sections(), 0u64)
     sizes[sec_meta()] = 64u64
     sizes[sec_positions()] = verts * 12u64
     sizes[sec_normals()] = verts * 12u64
@@ -220,7 +307,8 @@ pub fn asset_bake(model: GltfModel) -> Vec<u8> {
     sizes[sec_weights()] = verts * 16u64
     sizes[sec_indices()] = model.indices.len() * 4u64
     sizes[sec_tri_material()] = model.tri_material.len() * 2u64
-    sizes[sec_materials()] = model.mat_colors.len() * 40u64
+    sizes[sec_materials()] = model.mat_colors.len()
+        * asset_material_bytes()
     sizes[sec_nodes()] = model.nodes.len() * 240u64
     sizes[sec_children()] = child_total * 4u64
     sizes[sec_skin_joints()] = model.skin_joints.len() * 4u64
@@ -231,11 +319,15 @@ pub fn asset_bake(model: GltfModel) -> Vec<u8> {
     sizes[sec_morph_verts()] = morph_entries * 4u64
     sizes[sec_morph_dpos()] = morph_entries * 12u64
     sizes[sec_morph_dnrm()] = morph_entries * 6u64
-    sizes[sec_texture()] = model.tex_w * model.tex_h * 4u64
+    sizes[sec_texture()] = 0u64
     sizes[sec_mat_names()] = name_bytes
-    let offsets = Vec.filled<u64>(21u64, 0u64)
+    sizes[sec_bank_headers()] = model.textures.len()
+        * asset_bank_header_bytes()
+    sizes[sec_bank_pixels()] = bank_bytes
+    sizes[sec_morph_names()] = morph_name_bytes
+    let offsets = Vec.filled<u64>(asset_sections(), 0u64)
     let cursor = asset_header_bytes()
-    for s in 0..21u64 {
+    for s in 0..asset_sections() {
         if cursor % 16u64 != 0u64 { cursor = cursor + (16u64 - cursor % 16u64) }
         offsets[s] = cursor
         cursor = cursor + sizes[s]
@@ -247,8 +339,10 @@ pub fn asset_bake(model: GltfModel) -> Vec<u8> {
     let flags: u64 = 0
     if model.morph_count > 0u64 { flags = flags + 1u64 }
     if model.tex_w > 0u64 { flags = flags + 2u64 }
+    if model.textures.len() > 0u64 { flags = flags + 4u64 }
+    if pbr_map_material(model) >= 0i64 { flags = flags + 8u64 }
     out.push_u32_le(flags.to_u32())
-    out.push_u32_le(21u32)
+    out.push_u32_le(asset_sections().to_u32())
     out.push_u32_le(verts.to_u32())
     out.push_u32_le(model.indices.len().to_u32())
     out.push_u32_le(model.skin_joints.len().to_u32())
@@ -260,7 +354,7 @@ pub fn asset_bake(model: GltfModel) -> Vec<u8> {
     out.push_u32_le(model.tex_w.to_u32())
     out.push_u32_le(model.tex_h.to_u32())
     // Directory.
-    for s in 0..21u64 {
+    for s in 0..asset_sections() {
         out.push_u32_le(s.to_u32())
         out.push_u32_le(0u32)
         out.push_u64_le(offsets[s])
@@ -275,8 +369,9 @@ pub fn asset_bake(model: GltfModel) -> Vec<u8> {
     out.push_u32_le(model.tex_material.to_u32())
     out.push_u32_le(model.prim_count.to_u32())
     out.push_u32_le(4u32)
+    out.push_u32_le(model.textures.len().to_u32())
+    out.push_u32_le(pbr_map_material(model).to_u32())
     out.push_u32_le(0u32)
-    out.push_u64_le(0u64)
     out.push_u64_le(0u64)
     // Positions / normals / uvs.
     pad16(mut out)
@@ -306,17 +401,21 @@ pub fn asset_bake(model: GltfModel) -> Vec<u8> {
     for m in model.tri_material {
         out.push_u16_le(std.num.min(m, 65535u64).to_u16())
     }
-    // Materials: rgb f64 + roughness f64 + tex flag (40 B each).
+    // Materials: 72 B each (see header comment). Factor
+    // fallbacks are the glTF defaults.
     pad16(mut out)
     for i in 0..model.mat_colors.len() {
         push_f64(mut out, model.mat_colors[i].r)
         push_f64(mut out, model.mat_colors[i].g)
         push_f64(mut out, model.mat_colors[i].b)
-        push_f64(mut out, if i < model.mat_rough.len() {
-            model.mat_rough[i] } else { 0.85 })
-        let t = if i < model.mat_tex.len() { model.mat_tex[i] } else { 0u64 }
-        out.push_u32_le(t.to_u32())
-        out.push_u32_le(0u32)
+        push_f64(mut out, factor_at(model.mat_rough, i, 1.0))
+        push_f64(mut out, factor_at(model.mat_metal, i, 1.0))
+        push_f64(mut out, factor_at(model.mat_normal_scale, i, 1.0))
+        push_f64(mut out, factor_at(model.mat_ao_strength, i, 1.0))
+        out.push_u32_le(slot_at(model.mat_slot_base, i).to_u32())
+        out.push_u32_le(slot_at(model.mat_slot_mr, i).to_u32())
+        out.push_u32_le(slot_at(model.mat_slot_normal, i).to_u32())
+        out.push_u32_le(slot_at(model.mat_slot_ao, i).to_u32())
     }
     // Nodes: 240 B each (see docs/BAKE.md).
     pad16(mut out)
@@ -388,28 +487,37 @@ pub fn asset_bake(model: GltfModel) -> Vec<u8> {
         let q = clampf(v.to_f64() * 16384.0, -32768.0, 32767.0)
         out.push_u16_le(q.to_i64().to_u16())
     }
-    // Texture RGBA8.
+    // Legacy texture section: empty in v3 (bank below).
     pad16(mut out)
-    let channels = model.tex_channels
-    if model.tex_w > 0u64 && channels > 0u64 {
-        if channels == 4u64 {
-            out.push_bytes(model.tex_pixels.view_of())
-        } else {
-            for i in 0..(model.tex_w * model.tex_h) {
-                let at = i * channels
-                out.push_byte(model.tex_pixels[at])
-                out.push_byte(if channels > 1u64 {
-                    model.tex_pixels[at + 1u64] } else { model.tex_pixels[at] })
-                out.push_byte(if channels > 2u64 {
-                    model.tex_pixels[at + 2u64] } else { model.tex_pixels[at] })
-                out.push_byte(255u8)
-            }
-        }
-    }
     // Material names: u32 len + bytes, in material order.
     pad16(mut out)
     for i in 0..model.mat_colors.len() {
         let nm = if i < model.mat_names.len() { model.mat_names[i] } else { "" }
+        out.push_u32_le(nm.len().to_u32())
+        out.push_str(nm)
+    }
+    // Texture bank: headers, then RGBA8 pixels concatenated.
+    // Header offset/len are relative to the pixels section.
+    pad16(mut out)
+    let bank_off: u64 = 0
+    for tex in model.textures {
+        out.push_u32_le(tex.w.to_u32())
+        out.push_u32_le(tex.h.to_u32())
+        out.push_u32_le(4u32)
+        out.push_u32_le(0u32)
+        out.push_u64_le(bank_off)
+        out.push_u64_le(tex.w * tex.h * 4u64)
+        bank_off = bank_off + tex.w * tex.h * 4u64
+    }
+    pad16(mut out)
+    for tex in model.textures {
+        push_rgba(mut out, tex)
+    }
+    // Morph names: u32 len + bytes, in morph-row order.
+    pad16(mut out)
+    for i in 0..model.morph_count {
+        let nm = if i < model.morph_names.len() {
+            model.morph_names[i] } else { "" }
         out.push_u32_le(nm.len().to_u32())
         out.push_str(nm)
     }

@@ -1,0 +1,509 @@
+// PBR materials (docs/PBR.md): glTF metallic-roughness factors and
+// texture slots, the CPU mirror of the GPU GGX + procedural-env
+// shading (energy sanity is tested here, the WGSL in gpu.blood is
+// the same maths), and the shot-pbr material-grid demo model.
+//
+// Slot convention everywhere: a material has four texture slots
+// (base colour, metallic-roughness, normal, occlusion) holding
+// indices into the model's texture bank, -1 = no map. glTF channel
+// packing: metallicRoughness G=roughness B=metallic, occlusion
+// R=occlusion (the same image often serves both: ORM), normal
+// RGB tangent-space +Y. Factors multiply maps.
+namespace atrium
+
+pub struct PbrFactors {
+    metallic: f64
+    roughness: f64
+    normal_scale: f64
+    ao_strength: f64
+}
+
+// glTF 2.0 defaults: metallic 1, roughness 1, normal scale 1,
+// occlusion strength 1, base colour white. (Pre-PBR code defaulted
+// roughness to 0.85; authored assets carry explicit factors, and
+// spec defaults are what other tools assume.)
+pub fn pbr_defaults() -> PbrFactors {
+    PbrFactors { metallic: 1.0, roughness: 1.0,
+        normal_scale: 1.0, ao_strength: 1.0 }
+}
+
+pub fn pbr_clamp_factors(f: PbrFactors) -> PbrFactors {
+    PbrFactors {
+        metallic: clampf(f.metallic, 0.0, 1.0),
+        roughness: clampf(f.roughness, 0.0, 1.0),
+        normal_scale: clampf(f.normal_scale, 0.0, 4.0),
+        ao_strength: clampf(f.ao_strength, 0.0, 1.0),
+    }
+}
+
+// Texture-index slots parsed from one glTF material object:
+// (base, metallic-roughness, normal, occlusion), -1 = absent.
+// These are glTF texture indices; the loader resolves them to
+// texture-bank indices after decoding.
+pub fn material_texture_refs(mat: Json) -> (i64, i64, i64, i64) {
+    let pbr = json_get(mat, "pbrMetallicRoughness")
+    (tex_ref_index(json_get(pbr, "baseColorTexture")),
+     tex_ref_index(json_get(pbr, "metallicRoughnessTexture")),
+     tex_ref_index(json_get(mat, "normalTexture")),
+     tex_ref_index(json_get(mat, "occlusionTexture")))
+}
+
+fn tex_ref_index(ref_json: Json) -> i64 {
+    match json_get(ref_json, "index") {
+        Json.Num(v) => v.to_i64(),
+        _ => -1i64,
+    }
+}
+
+// One glTF material -> (base colour, factors, texture refs).
+pub fn material_parse(mat: Json)
+    -> (Col, PbrFactors, (i64, i64, i64, i64)) {
+    let pbr = json_get(mat, "pbrMetallicRoughness")
+    let d = pbr_defaults()
+    let factor = json_get(pbr, "baseColorFactor")
+    let base = if json_count(factor) >= 3u64 {
+        col(json_num(json_at(factor, 0u64), 1.0),
+            json_num(json_at(factor, 1u64), 1.0),
+            json_num(json_at(factor, 2u64), 1.0))
+    } else { col(1.0, 1.0, 1.0) }
+    let normal_ref = json_get(mat, "normalTexture")
+    let ao_ref = json_get(mat, "occlusionTexture")
+    let factors = pbr_clamp_factors(PbrFactors {
+        metallic: json_num(json_get(pbr, "metallicFactor"),
+            d.metallic),
+        roughness: json_num(json_get(pbr, "roughnessFactor"),
+            d.roughness),
+        normal_scale: json_num(json_get(normal_ref, "scale"),
+            d.normal_scale),
+        ao_strength: json_num(json_get(ao_ref, "strength"),
+            d.ao_strength),
+    })
+    (base, factors, material_texture_refs(mat))
+}
+
+// Per-vertex PBR params for the GPU vertex stream (gpu.blood):
+// (metallic, roughness, normal_scale, ao_strength). A normal_scale
+// or ao_strength of 0 means "no map for this vertex" (the shader
+// still samples the bound 1x1 defaults, multiplied out). The
+// metallic-roughness map gate rides in the roughness sign, since
+// authored roughness is never negative: has_mr stores -1-rough.
+// One vec4, no second attribute; decode mirrors this in WGSL.
+pub fn pbr_pack(f: PbrFactors, has_mr: bool, has_normal: bool,
+    has_ao: bool) -> Vec<f64> {
+    [f.metallic,
+     if has_mr { -1.0 - f.roughness } else { f.roughness },
+     if has_normal { f.normal_scale } else { 0.0 },
+     if has_ao { f.ao_strength } else { 0.0 }]
+}
+
+pub fn pbr_unpack_rough(packed_y: f64) -> (f64, bool) {
+    if packed_y < 0.0 { (-1.0 - packed_y, true) }
+    else { (packed_y, false) }
+}
+
+// Which material's map set the GPU uploads (one set in v1, see
+// docs/PBR.md): the material with the most of MR/normal/AO maps,
+// ties broken toward the base-colour material. -1 when no
+// material has any of the three.
+pub fn pbr_map_material(model: GltfModel) -> i64 {
+    let best: i64 = -1i64
+    let best_score: u64 = 0
+    for i in 0..model.mat_colors.len() {
+        let score: u64 = 0
+        if i < model.mat_slot_mr.len()
+            && model.mat_slot_mr[i] >= 0i64 { score = score + 1u64 }
+        if i < model.mat_slot_normal.len()
+            && model.mat_slot_normal[i] >= 0i64 { score = score + 1u64 }
+        if i < model.mat_slot_ao.len()
+            && model.mat_slot_ao[i] >= 0i64 { score = score + 1u64 }
+        if score > best_score
+            || (score == best_score && score > 0u64
+                && i == model.tex_material) {
+            best = i.to_i64()
+            best_score = score
+        }
+    }
+    best
+}
+
+// ---- CPU mirror of the GPU shading (gpu.blood fs_main) ----
+// GGX (Trowbridge-Reitz D, Schlick-GGX Smith G, Schlick F),
+// F0 = mix(0.04, albedo, metallic), kd = (1-F)(1-metallic).
+// Returns the BRDF (diffuse /pi + specular); outgoing radiance
+// for a directional light is brdf * radiance * max(ndl, 0).
+
+pub fn pbr_f0(albedo: Col, metallic: f64) -> Col {
+    clerp(col(0.04, 0.04, 0.04), albedo, metallic)
+}
+
+pub fn ggx_d(ndh: f64, roughness: f64) -> f64 {
+    let alpha = clampf(roughness, 0.045, 1.0)
+    let a2 = alpha * alpha * alpha * alpha
+    let denom = ndh * ndh * (a2 - 1.0) + 1.0
+    a2 / (3.14159265 * denom * denom)
+}
+
+fn ggx_g1(ndx: f64, roughness: f64) -> f64 {
+    let alpha = clampf(roughness, 0.045, 1.0)
+    let k = alpha * alpha * 0.5
+    ndx / (ndx * (1.0 - k) + k)
+}
+
+pub fn pbr_brdf(albedo: Col, metallic: f64, roughness: f64,
+    n: V3, v: V3, l: V3) -> Col {
+    let ndl = vdot(n, l)
+    let ndv = vdot(n, v)
+    if ndl <= 0.0 || ndv <= 0.0 { return col(0.0, 0.0, 0.0) }
+    let h = vnorm(vadd(v, l))
+    let ndh = clampf(vdot(n, h), 0.0, 1.0)
+    let vdh = clampf(vdot(v, h), 0.0, 1.0)
+    let f0 = pbr_f0(albedo, metallic)
+    let om = 1.0 - vdh
+    let fres = om * om * om * om * om
+    let f = cadd(f0, cscale(cadd(col(1.0, 1.0, 1.0),
+        cscale(f0, -1.0)), fres))
+    let d = ggx_d(ndh, roughness)
+    let g = ggx_g1(ndv, roughness) * ggx_g1(ndl, roughness)
+    let spec = cscale(f, d * g / (4.0 * ndv * ndl))
+    // kd attenuates by Fresnel at the view angle, not the
+    // half-vector: (1-F(vdh)) gains energy at grazing views
+    // (white-furnace test below caught 1.05x).
+    let omv = 1.0 - clampf(ndv, 0.0, 1.0)
+    let f_view = cadd(f0, cscale(cadd(col(1.0, 1.0, 1.0),
+        cscale(f0, -1.0)), omv * omv * omv * omv * omv))
+    let kd = cscale(cadd(col(1.0, 1.0, 1.0),
+        cscale(f_view, -1.0)), 1.0 - metallic)
+    cadd(cscale(cmul(kd, albedo), 1.0 / 3.14159265), spec)
+}
+
+// Procedural sky environment, mirror of env_color in gpu.blood:
+// gradient sky + ground bounce + sun lobe whose width grows with
+// roughness (the roughness-mip approximation: a blurred env is a
+// wider, dimmer sun and a gradient pulled toward its average).
+pub fn pbr_env_color(dir: V3, roughness: f64, sky_top: Col,
+    sky_horizon: Col) -> Col {
+    let t = clampf(dir.y, -1.0, 1.0)
+    let ground = cscale(sky_horizon, 0.55)
+    let c = clerp(ground, sky_horizon, smooth01((t + 0.35) / 0.43))
+    let c2 = clerp(c, sky_top, smooth01((t - 0.08) / 0.67))
+    let key = vnorm(v3(0.45, 0.75, 0.65))
+    let s = clampf(vdot(dir, key), 0.0, 1.0)
+    let power = ((10.0 - 7.5 * roughness) * 0.6931472).exp()
+    let amp = lerpf(6.0, 0.35, roughness)
+    let sun = cscale(col(1.0, 0.97, 0.92),
+        amp * (power * clampf(s, 0.000001, 1.0).ln()).exp())
+    let avg = cscale(cadd(sky_top, sky_horizon), 0.4)
+    clerp(cadd(c2, sun), avg, roughness * 0.35)
+}
+
+fn smooth01(x: f64) -> f64 {
+    let t = clampf(x, 0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+
+// ---- shot-pbr material grid demo model ----
+// Rows: metallic 0..1. Columns: roughness 0.05..1. Constant
+// albedo, so the two axes read cleanly. Bottom row: three spheres
+// sharing one mapped material (procedural ORM + normal checker in
+// the texture bank, factors 1/1 so the maps drive). Unskinned:
+// weights 0, the GPU skinner passes positions through.
+pub fn pbr_grid_model() -> GltfModel {
+    let model = model_empty()
+    let roughs = [0.05f64, 0.15, 0.3, 0.5, 0.75, 1.0]
+    let metals = [0.0f64, 0.25, 0.5, 0.75, 1.0]
+    let albedo = col(0.85, 0.82, 0.78)
+    let spacing = 0.42
+    let radius = 0.17
+    for row in 0..metals.len() {
+        for col_i in 0..roughs.len() {
+            let mat_i = model.mat_colors.len()
+            push_grid_material(mut model, albedo, metals[row],
+                roughs[col_i], -1i64, -1i64, -1i64)
+            let centre = v3((col_i.to_f64() - 2.5) * spacing,
+                (metals.len() - row).to_f64() * spacing, 0.0)
+            push_sphere(mut model, centre, radius, mat_i)
+        }
+    }
+    // Mapped row: ORM + normal checker textures in the bank.
+    let orm = pbr_checker_orm(256u64)
+    let nrm = pbr_checker_normal(256u64)
+    model.textures.push(orm)
+    model.textures.push(nrm)
+    let map_mat = model.mat_colors.len()
+    push_grid_material(mut model, col(0.95, 0.64, 0.54), 1.0, 1.0,
+        0i64, 1i64, 0i64)
+    model.tex_material = map_mat
+    for k in 0..3u64 {
+        let centre = v3((k.to_f64() - 1.0) * spacing * 2.0,
+            0.0, 0.0)
+        push_sphere(mut model, centre, radius, map_mat)
+    }
+    model.base_color = albedo
+    model.prim_count = 33u64
+    model
+}
+
+fn push_grid_material(mut model: GltfModel, albedo: Col,
+    metallic: f64, roughness: f64, slot_mr: i64,
+    slot_normal: i64, slot_ao: i64) {
+    model.mat_colors.push(albedo)
+    model.mat_names.push("")
+    model.mat_metal.push(metallic)
+    model.mat_rough.push(roughness)
+    model.mat_normal_scale.push(1.0)
+    model.mat_ao_strength.push(1.0)
+    model.mat_slot_base.push(-1i64)
+    model.mat_slot_mr.push(slot_mr)
+    model.mat_slot_normal.push(slot_normal)
+    model.mat_slot_ao.push(slot_ao)
+}
+
+fn push_sphere(mut model: GltfModel, centre: V3, radius: f64,
+    mat_i: u64) {
+    let around: u64 = 28
+    let bands: u64 = 18
+    let base = model.positions.len()
+    for band in 0..=bands {
+        let lat = -1.5707963
+            + 3.1415926 * band.to_f64() / bands.to_f64()
+        for i in 0..=around {
+            let lon = 6.2831853 * i.to_f64() / around.to_f64()
+            let dir = v3(lat.cos() * lon.sin(), lat.sin(),
+                lat.cos() * lon.cos())
+            model.positions.push(vadd(centre,
+                vscale(dir, radius)))
+            model.normals.push(dir)
+            model.uvs.push(i.to_f64() / around.to_f64() * 2.0)
+            model.uvs.push(band.to_f64() / bands.to_f64())
+            for _c in 0..4u64 {
+                model.joints.push(0u64)
+                model.weights.push(0.0)
+            }
+        }
+    }
+    for band in 0..bands {
+        for i in 0..around {
+            let a = base + band * (around + 1u64) + i
+            let b = a + 1u64
+            let c = a + around + 1u64
+            let d = c + 1u64
+            for ix in [a, c, b, b, c, d] {
+                model.indices.push(ix)
+            }
+            model.tri_material.push(mat_i)
+            model.tri_material.push(mat_i)
+        }
+    }
+}
+
+// ORM checker: R=AO (checker 0.45/1), G=roughness (stripes
+// 0.15/0.85), B=metallic (checker 0/1, offset from AO).
+fn pbr_checker_orm(size: u64) -> TexImage {
+    let pixels = Vec.with_capacity<u8>(size * size * 4u64)
+    for y in 0..size {
+        for x in 0..size {
+            let cell = (x / 32u64 + y / 32u64) % 2u64
+            let stripe = (x / 16u64) % 2u64
+            pixels.push(if cell == 0u64 { 255u8 } else { 115u8 })
+            pixels.push(if stripe == 0u64 { 38u8 } else { 217u8 })
+            pixels.push(if cell == 0u64 { 0u8 } else { 255u8 })
+            pixels.push(255u8)
+        }
+    }
+    TexImage { w: size, h: size, channels: 4u64, pixels: pixels }
+}
+
+// Tangent-space normal checker: alternating bevel facets, so the
+// perturb reads as relief under the key light.
+fn pbr_checker_normal(size: u64) -> TexImage {
+    let pixels = Vec.with_capacity<u8>(size * size * 4u64)
+    for y in 0..size {
+        for x in 0..size {
+            let fx = (x % 32u64).to_f64() / 32.0 - 0.5
+            let fy = (y % 32u64).to_f64() / 32.0 - 0.5
+            let n = vnorm(v3(-fx * 1.6, fy * 1.6, 1.0))
+            pixels.push(((n.x * 0.5 + 0.5) * 255.0).to_u8())
+            pixels.push(((n.y * 0.5 + 0.5) * 255.0).to_u8())
+            pixels.push(((n.z * 0.5 + 0.5) * 255.0).to_u8())
+            pixels.push(255u8)
+        }
+    }
+    TexImage { w: size, h: size, channels: 4u64, pixels: pixels }
+}
+
+// Bake-size accounting for the texture bank (docs/PBR.md): raw
+// RGBA8 bytes the bank will occupy in the baked file.
+pub fn model_bank_bytes(model: GltfModel) -> u64 {
+    let total: u64 = 0
+    for tex in model.textures {
+        total = total + tex.w * tex.h * 4u64
+    }
+    total
+}
+
+pub fn model_map_counts(model: GltfModel)
+    -> (u64, u64, u64, u64) {
+    let base: u64 = 0
+    let mr: u64 = 0
+    let normal: u64 = 0
+    let ao: u64 = 0
+    for i in 0..model.mat_colors.len() {
+        if i < model.mat_slot_base.len()
+            && model.mat_slot_base[i] >= 0i64 { base = base + 1u64 }
+        if i < model.mat_slot_mr.len()
+            && model.mat_slot_mr[i] >= 0i64 { mr = mr + 1u64 }
+        if i < model.mat_slot_normal.len()
+            && model.mat_slot_normal[i] >= 0i64 {
+            normal = normal + 1u64
+        }
+        if i < model.mat_slot_ao.len()
+            && model.mat_slot_ao[i] >= 0i64 { ao = ao + 1u64 }
+    }
+    (base, mr, normal, ao)
+}
+
+test "material parse defaults are glTF defaults" {
+    let doc = json_parse(move std.bytes.of_str(
+        "{\"materials\":[{},{\"name\":\"steel\",\"pbrMetallicRoughness\":{\"metallicFactor\":0.9,\"roughnessFactor\":0.35,\"baseColorFactor\":[0.5,0.25,0.125,1],\"baseColorTexture\":{\"index\":2},\"metallicRoughnessTexture\":{\"index\":3}},\"normalTexture\":{\"index\":4,\"scale\":0.5},\"occlusionTexture\":{\"index\":3,\"strength\":0.75}}]}"))
+    let mats = json_get(doc, "materials")
+    let (base0, f0, refs0) = material_parse(json_at(mats, 0u64))
+    assert base0.r == 1.0 && base0.g == 1.0 && base0.b == 1.0
+    assert f0.metallic == 1.0 && f0.roughness == 1.0
+    assert f0.normal_scale == 1.0 && f0.ao_strength == 1.0
+    assert refs0.0 == -1i64 && refs0.1 == -1i64
+    assert refs0.2 == -1i64 && refs0.3 == -1i64
+    let (base1, f1, refs1) = material_parse(json_at(mats, 1u64))
+    assert base1.r == 0.5 && base1.g == 0.25
+    assert f1.metallic > 0.899 && f1.metallic < 0.901
+    assert f1.roughness > 0.349 && f1.roughness < 0.351
+    assert f1.normal_scale == 0.5
+    assert f1.ao_strength > 0.749 && f1.ao_strength < 0.751
+    assert refs1.0 == 2i64 && refs1.1 == 3i64
+    assert refs1.2 == 4i64 && refs1.3 == 3i64
+    // Out-of-range factors clamp, never propagate.
+    let doc2 = json_parse(move std.bytes.of_str(
+        "{\"pbrMetallicRoughness\":{\"metallicFactor\":7,\"roughnessFactor\":-2}}"))
+    let (_b, f2, _r) = material_parse(doc2)
+    assert f2.metallic == 1.0 && f2.roughness == 0.0
+}
+
+test "pbr pack roundtrips the mr gate" {
+    let f = PbrFactors { metallic: 0.8, roughness: 0.3,
+        normal_scale: 0.5, ao_strength: 0.75 }
+    let with = pbr_pack(f, true, true, true)
+    let (rough, has_mr) = pbr_unpack_rough(with[1u64])
+    assert has_mr && rough > 0.299 && rough < 0.301
+    assert with[0u64] == 0.8 && with[2u64] == 0.5
+    assert with[3u64] == 0.75
+    let without = pbr_pack(f, false, false, false)
+    let (rough2, has_mr2) = pbr_unpack_rough(without[1u64])
+    assert !has_mr2 && rough2 == 0.3
+    assert without[2u64] == 0.0 && without[3u64] == 0.0
+    // Roughness 0 with a map must not read as "no map".
+    let f0 = PbrFactors { metallic: 1.0, roughness: 0.0,
+        normal_scale: 1.0, ao_strength: 1.0 }
+    let (rough3, has_mr3) = pbr_unpack_rough(
+        pbr_pack(f0, true, false, false)[1u64])
+    assert has_mr3 && rough3 == 0.0
+}
+
+test "ggx brdf conserves energy (white furnace)" {
+    // Hemispherical integral of brdf*cos over outgoing dirs must
+    // not exceed 1 (no energy gain) for white albedo, any
+    // metal/rough/view. Single-scatter GGX loses energy at high
+    // roughness, so the bound is one-sided; the rough dielectric
+    // case must still return most of the light (diffuse /pi).
+    let n = v3(0.0, 0.0, 1.0)
+    for metallic in [0.0f64, 0.5, 1.0] {
+        for roughness in [0.1f64, 0.35, 0.7, 1.0] {
+            for view_tilt in [0.0f64, 0.6, 1.2] {
+                let v = vnorm(v3(view_tilt.sin(), 0.0,
+                    view_tilt.cos()))
+                let total: f64 = 0.0
+                // Fine enough that the rough=0.1 metal peak
+                // integrates honestly (90x72 read 1.087x).
+                let steps_t: u64 = 180
+                let steps_p: u64 = 144
+                for ti in 0..steps_t {
+                    let theta = (ti.to_f64() + 0.5)
+                        / steps_t.to_f64() * 1.5707963
+                    for pi in 0..steps_p {
+                        let phi = (pi.to_f64() + 0.5)
+                            / steps_p.to_f64() * 6.2831853
+                        let l = v3(theta.sin() * phi.cos(),
+                            theta.sin() * phi.sin(), theta.cos())
+                        let brdf = pbr_brdf(col(1.0, 1.0, 1.0),
+                            metallic, roughness, n, v, l)
+                        let lum = (brdf.r + brdf.g + brdf.b)
+                            / 3.0
+                        total = total + lum * theta.cos()
+                            * theta.sin()
+                            * (1.5707963 / steps_t.to_f64())
+                            * (6.2831853 / steps_p.to_f64())
+                    }
+                }
+                assert total <= 1.02
+                assert total >= 0.0
+                if metallic == 0.0 && roughness == 1.0
+                    && view_tilt == 0.0 {
+                    assert total > 0.75
+                }
+            }
+        }
+    }
+    // Metal tint: F0 is the albedo, dielectric F0 is 0.04 grey.
+    let copper = col(0.95, 0.64, 0.54)
+    assert pbr_f0(copper, 1.0).r == 0.95
+    assert pbr_f0(copper, 0.0).r == 0.04
+    // Smoother = taller, narrower peak at mirror alignment.
+    let peak_smooth = pbr_brdf(copper, 1.0, 0.1, n, n, n).r
+    let peak_rough = pbr_brdf(copper, 1.0, 0.7, n, n, n).r
+    assert peak_smooth > peak_rough * 4.0
+    // Back-facing light contributes nothing.
+    assert pbr_brdf(copper, 1.0, 0.3, n, n,
+        v3(0.0, 0.0, -1.0)).r == 0.0
+}
+
+test "env colour blurs with roughness" {
+    let top = col(0.50, 0.57, 0.68)
+    let horizon = col(0.86, 0.88, 0.91)
+    let key = vnorm(v3(0.45, 0.75, 0.65))
+    let sharp = pbr_env_color(key, 0.0, top, horizon)
+    let blurred = pbr_env_color(key, 1.0, top, horizon)
+    // Sun disc is a highlight when sharp, a glow when rough.
+    assert sharp.r > blurred.r * 2.0
+    // Away from the sun, rough env is nearer the sky average.
+    let away = vnorm(v3(-0.6, 0.2, -0.7))
+    let away_sharp = pbr_env_color(away, 0.0, top, horizon)
+    let away_rough = pbr_env_color(away, 1.0, top, horizon)
+    assert away_rough.r > 0.2 && away_rough.r < 1.2
+    assert away_sharp.r > 0.0
+    // Below-horizon dirs get ground bounce, darker than horizon.
+    let down = pbr_env_color(v3(0.0, -1.0, 0.0), 0.5,
+        top, horizon)
+    assert down.r < horizon.r
+}
+
+test "pbr grid model shape and axes" {
+    let model = pbr_grid_model()
+    // 5x6 factor grid + 1 shared mapped material.
+    assert model.mat_colors.len() == 31u64
+    assert model.textures.len() == 2u64
+    assert model.tri_material.len() == 33u64 * 28u64 * 18u64 * 2u64
+    assert model.indices.len() == model.tri_material.len() * 3u64
+    // Roughness increases along a row, metallic down rows.
+    assert model.mat_rough[0u64] < model.mat_rough[5u64]
+    assert model.mat_metal[0u64] == 0.0
+    assert model.mat_metal[24u64] == 1.0
+    // Mapped material carries all three map slots, ORM shared.
+    let map_mat = pbr_map_material(model)
+    assert map_mat == 30i64
+    assert model.mat_slot_mr[30u64] == 0i64
+    assert model.mat_slot_ao[30u64] == 0i64
+    assert model.mat_slot_normal[30u64] == 1i64
+    let (base, mr, normal, ao) = model_map_counts(model)
+    assert base == 0u64 && mr == 1u64
+    assert normal == 1u64 && ao == 1u64
+    assert model_bank_bytes(model) == 2u64 * 256u64 * 256u64 * 4u64
+}

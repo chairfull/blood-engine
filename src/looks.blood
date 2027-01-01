@@ -101,30 +101,122 @@ pub fn eye_texture() -> Vec<u8> {
 // Head ellipsoid derived from the placed (skinned, yawed) verts:
 // top band extents, centre dropped from the crown. Cards are narrow
 // meridian strips from the hairline/crown down to a jagged bob hem,
-// over a darker scalp shell that fills the gaps. Strand sheen is
-// Kajiya-Kay anisotropic specular baked per vertex.
+// over a darker scalp shell that fills the gaps. Shading is
+// anisotropic elliptical-GGX (Huang et al. direction) with a
+// shifted Kajiya-Kay secondary lobe, strand grooves, and a
+// deep-opacity-style analytic attenuation (docs/FACE-HAIR.md);
+// the GPU fragment path mirrors the same maths per pixel.
+//
+// LOD tiers by camera distance: 0 near (460 cards), 1 mid
+// (230 wider cards), 2 far (96), 3 impostor (groove-shaded
+// shell only, no cards). Card width grows as count falls so
+// coverage/silhouette hold.
+
+// Elliptical GGX hair specular (CPU mirror of gpu.blood
+// hair_specular_elliptical): roughness is tight along the
+// strand tangent, broad across it, so the highlight stretches
+// across the strand flow instead of blobbing like isotropic
+// GGX. Returns the BRDF-ish term before light colour.
+pub fn hair_specular_elliptical(normal: V3, tangent: V3,
+    view: V3, light: V3) -> f64 {
+    let n = vnorm(normal)
+    let t = vnorm(vsub(tangent, vscale(n, vdot(tangent, n))))
+    let b = vcross(n, t)
+    let h = vnorm(vadd(view, light))
+    let alpha_t: f64 = 0.16
+    let alpha_b: f64 = 0.42
+    let ht = vdot(h, t) / alpha_t
+    let hb = vdot(h, b) / alpha_b
+    let hn = vdot(h, n)
+    let term = ht * ht + hb * hb + hn * hn
+    let d = 1.0 / (3.14159265 * alpha_t * alpha_b * term * term)
+    let ndl = clampf(vdot(n, light), 0.0, 1.0)
+    let ndv = clampf(vdot(n, view), 0.0, 1.0)
+    // Schlick fresnel at F0 0.04 (hair cuticle), Smith-ish
+    // visibility folded into the ndl/ndv gate.
+    let cos_hv = clampf(vdot(h, view), 0.0, 1.0)
+    let omc = 1.0 - cos_hv
+    let fres = 0.04 + 0.96 * omc * omc * omc * omc * omc
+    d * fres * ndl * (0.35 + 0.65 * ndv)
+}
+
+// Deep-opacity approximation: true deep opacity maps store
+// per-light opacity layers from the light's view; here the
+// layer count is analytic (dense at the root, thinner at the
+// tips and in strand grooves) and transmittance is
+// Beer-Lambert through those layers. Returns the direct-light
+// attenuation factor, 0.22..1. `shadow` is the cascade factor
+// (1 = lit) where the caller has one, else 1.
+pub fn hair_deep_opacity(root_t: f64, groove: f64, ndl: f64,
+    shadow: f64) -> f64 {
+    let layers = (1.0 - clampf(root_t, 0.0, 1.0)) * 3.0
+        + (1.0 - clampf(groove, 0.0, 1.0)) * 1.2
+    let sigma: f64 = 0.42
+    let trans = (-sigma * layers
+        * (0.35 + 0.65 * clampf(ndl, 0.0, 1.0))).exp()
+    clampf(0.22 + 0.78 * trans, 0.0, 1.0)
+        * (0.45 + 0.55 * clampf(shadow, 0.0, 1.0))
+}
 
 fn hair_colour(base: Col, normal: V3, tangent: V3, pos: V3,
-    cam_eye: V3, root_t: f64) -> Col {
+    cam_eye: V3, root_t: f64, groove: f64) -> Col {
     let lit = shade_studio(normal, base)
     let view = vnorm(vsub(cam_eye, pos))
     let key = vnorm(v3(0.45, 0.75, 0.65))
-    let half = vnorm(vadd(view, key))
-    let th = clampf(vdot(vnorm(tangent), half), -1.0, 1.0)
-    let sin_th = (1.0 - th * th).sqrt()
     let ndl = clampf(vdot(normal, key), 0.0, 1.0)
-    // Primary sheen band + soft secondary, warm tint.
-    let band = if sin_th > 0.001 {
-        (40.0 * sin_th.ln()).exp() } else { 0.0 }
-    let soft = if sin_th > 0.001 {
-        (7.0 * sin_th.ln()).exp() } else { 0.0 }
-    let sp = (band * 0.85 + soft * 0.12) * (0.25 + 0.75 * ndl)
+    let deep = hair_deep_opacity(root_t, groove, ndl, 1.0)
+    // Elliptical GGX primary + shifted Kajiya-Kay secondary
+    // (warm, broader, offset along the strand like the
+    // Marschner TRT lobe).
+    let spec = hair_specular_elliptical(normal, tangent, view,
+        key) * 2.4
+    let shifted = vnorm(vadd(tangent, vscale(normal, 0.14)))
+    let half = vnorm(vadd(view, key))
+    let th = clampf(vdot(shifted, half), -1.0, 1.0)
+    let sin_th = (1.0 - th * th).sqrt()
+    let kk = if sin_th > 0.001 {
+        (18.0 * sin_th.ln()).exp() } else { 0.0 }
+    let sp = (spec + kk * 0.10) * deep
+        * (0.45 + 0.55 * clampf(groove, 0.0, 1.0))
+    // Forward scatter: light behind the hair glows through
+    // the tips (deep-opacity transmittance, view-aligned).
+    let fwd = clampf(vdot(view, vscale(key, -1.0)), 0.0, 1.0)
+    let glow = fwd * fwd * fwd * fwd
+        * (1.0 - deep) * smoothstep(0.2, 0.9, root_t) * 0.35
     let ao = 0.62 + 0.38 * smoothstep(0.0, 0.35, root_t)
-    cadd(cscale(lit, ao),
-        col(sp * 0.95, sp * 0.82, sp * 0.66))
+    cadd(cscale(lit, ao * (0.55 + 0.45 * deep)),
+        col(sp * 0.95 + glow * 0.55, sp * 0.82 + glow * 0.30,
+            sp * 0.66 + glow * 0.16))
+}
+
+// (cards, segments, shell azimuth steps, approx tris) per LOD.
+pub fn hair_lod_counts(lod: u64) -> (u64, u64, u64, u64) {
+    let (cards, segs, phi, rows) = match lod {
+        0u64 => (460u64, 11u64, 72u64, 14u64),
+        1u64 => (230u64, 7u64, 48u64, 10u64),
+        2u64 => (96u64, 4u64, 36u64, 8u64),
+        _ => (0u64, 0u64, 28u64, 7u64),
+    }
+    // Shell loses ~15% to the face opening; fringe skips ~8%
+    // of cards. Approx is for budgets/tests, build is truth.
+    let tris = phi * rows * 2u64 * 85u64 / 100u64
+        + cards * segs * 2u64 * 92u64 / 100u64
+    (cards, segs, phi, tris)
+}
+
+pub fn hair_lod_for_distance(dist: f64) -> u64 {
+    if dist < 6.0 { 0u64 }
+    else if dist < 15.0 { 1u64 }
+    else if dist < 35.0 { 2u64 }
+    else { 3u64 }
 }
 
 pub fn build_hair(placed: Vec<V3>, yaw: f64, cam_eye: V3) -> Vec<Tri> {
+    build_hair_lod(placed, yaw, cam_eye, 0u64)
+}
+
+pub fn build_hair_lod(placed: Vec<V3>, yaw: f64, cam_eye: V3,
+    lod: u64) -> Vec<Tri> {
     let tris = Vec.new<Tri>()
     if placed.len() == 0u64 { return tris }
     // Un-yaw into character-local space for head measurement.
@@ -150,48 +242,60 @@ pub fn build_hair(placed: Vec<V3>, yaw: f64, cam_eye: V3) -> Vec<Tri> {
         (min_z + max_z) * 0.5 - 0.012)
     let base = col(0.055, 0.034, 0.022)
 
-    // Scalp shell: hairline at the front, wrapping down the back.
-    let shell_phi: u64 = 72
-    let shell_rows: u64 = 14
+    let (card_count, card_segs, shell_phi, shell_rows) =
+        match lod {
+            0u64 => (460u64, 11u64, 72u64, 14u64),
+            1u64 => (230u64, 7u64, 48u64, 10u64),
+            2u64 => (96u64, 4u64, 36u64, 8u64),
+            _ => (0u64, 0u64, 28u64, 7u64),
+        }
+    let impostor = lod >= 3u64
+    // Scalp shell: hairline at the front, wrapping down the
+    // back. The impostor shell carries the whole silhouette:
+    // fuller hem, brighter groove albedo (no cards over it).
     for i in 0..shell_phi {
         let phi0 = i.to_f64() / shell_phi.to_f64() * 6.2831853
         let phi1 = (i + 1u64).to_f64() / shell_phi.to_f64() * 6.2831853
         for row in 0..shell_rows {
             let (p00, n00) = hair_shell_point(centre, rx, ry, rz,
-                phi0, row, shell_rows, yaw)
+                phi0, row, shell_rows, yaw, impostor)
             let (p10, n10) = hair_shell_point(centre, rx, ry, rz,
-                phi1, row, shell_rows, yaw)
+                phi1, row, shell_rows, yaw, impostor)
             let (p11, n11) = hair_shell_point(centre, rx, ry, rz,
-                phi1, row + 1u64, shell_rows, yaw)
+                phi1, row + 1u64, shell_rows, yaw, impostor)
             let (p01, n01) = hair_shell_point(centre, rx, ry, rz,
-                phi0, row + 1u64, shell_rows, yaw)
+                phi0, row + 1u64, shell_rows, yaw, impostor)
             if p00.y < -100.0 || p11.y < -100.0 { continue }
             let stripe = 0.45 + 0.75 * (0.5 + 0.5
                 * (phi0 * 110.0).sin())
             // Dark underlayer: card gaps read as depth (v3).
-            let alb = cscale(base, stripe * 0.42)
+            let alb = cscale(base, stripe
+                * if impostor { 0.95 } else { 0.42 })
             let root_t = row.to_f64() / shell_rows.to_f64()
             tris.push(Tri { a: p00, b: p10, c: p11,
                 ca: hair_colour(alb, n00, v3(0.0, -1.0, 0.0), p00,
-                    cam_eye, root_t),
+                    cam_eye, root_t, stripe),
                 cb: hair_colour(alb, n10, v3(0.0, -1.0, 0.0), p10,
-                    cam_eye, root_t),
+                    cam_eye, root_t, stripe),
                 cc: hair_colour(alb, n11, v3(0.0, -1.0, 0.0), p11,
-                    cam_eye, root_t) })
+                    cam_eye, root_t, stripe) })
             tris.push(Tri { a: p00, b: p11, c: p01,
                 ca: hair_colour(alb, n00, v3(0.0, -1.0, 0.0), p00,
-                    cam_eye, root_t),
+                    cam_eye, root_t, stripe),
                 cb: hair_colour(alb, n11, v3(0.0, -1.0, 0.0), p11,
-                    cam_eye, root_t),
+                    cam_eye, root_t, stripe),
                 cc: hair_colour(alb, n01, v3(0.0, -1.0, 0.0), p01,
-                    cam_eye, root_t) })
+                    cam_eye, root_t, stripe) })
         }
     }
 
-    // Hanging cards. v3: more, narrower, tapered to the tip so
-    // the silhouette breaks up instead of ending in a slab hem.
-    let cards: u64 = 460
-    let segs: u64 = 11
+    // Hanging cards: tapered to the tip so the silhouette
+    // breaks up instead of ending in a slab hem. Fewer cards
+    // at lower LODs grow wider to hold coverage.
+    let cards = card_count
+    let segs = card_segs
+    let width_scale = if cards > 0u64 {
+        (460.0 / cards.to_f64()).sqrt() } else { 1.0 }
     for ci in 0..cards {
         let phi = ci.to_f64() / cards.to_f64() * 6.2831853
         // phi 0 = front (+z local). frontness 1 front, -1 back.
@@ -215,7 +319,7 @@ pub fn build_hair(placed: Vec<V3>, yaw: f64, cam_eye: V3) -> Vec<Tri> {
                 + (h2 - 0.5) * 0.045
         }
         let lift = 0.002 + 0.020 * h3
-        let width = 0.0016 + 0.0014 * h1
+        let width = (0.0016 + 0.0014 * h1) * width_scale
         let shade_v = 0.45 + 1.05 * h2
         let alb = cscale(base, shade_v)
         let alb_edge = cscale(base, shade_v * 0.42)
@@ -237,8 +341,8 @@ pub fn build_hair(placed: Vec<V3>, yaw: f64, cam_eye: V3) -> Vec<Tri> {
             let w_t = width * (1.0 - 0.68 * smoothstep(0.55, 1.0, t))
             let pl = vadd(p, vscale(tw, -w_t))
             let pr = vadd(p, vscale(tw, w_t))
-            let cl = hair_colour(alb_edge, n, tg, pl, cam_eye, t)
-            let cr = hair_colour(alb, n, tg, pr, cam_eye, t)
+            let cl = hair_colour(alb_edge, n, tg, pl, cam_eye, t, 0.2)
+            let cr = hair_colour(alb, n, tg, pr, cam_eye, t, 0.85)
             if sgi > 0u64 {
                 tris.push(Tri { a: prev_l, b: prev_r, c: pr,
                     ca: prev_cl, cb: prev_cr, cc: cr })
@@ -254,17 +358,20 @@ pub fn build_hair(placed: Vec<V3>, yaw: f64, cam_eye: V3) -> Vec<Tri> {
 // Shell point at azimuth phi, row of rows from hairline to hem.
 // Returns y=-1000 sentinel outside the hair region (face opening).
 fn hair_shell_point(centre: V3, rx: f64, ry: f64, rz: f64,
-    phi: f64, row: u64, rows: u64, yaw: f64) -> (V3, V3) {
+    phi: f64, row: u64, rows: u64, yaw: f64, impostor: bool)
+    -> (V3, V3) {
     let front = phi.cos()
     let hairline = 0.86 + 0.55 * (0.5 - 0.5 * front)
     let hem_theta = if front > 0.45 { 1.10 }
-        else { 1.82 + 0.28 * (0.5 - 0.5 * front) }
+        else { 1.82 + 0.28 * (0.5 - 0.5 * front)
+            + if impostor { 0.22 } else { 0.0 } }
     let t = row.to_f64() / rows.to_f64()
     let theta = lerpf(hairline, hem_theta, t)
+    let grow = if impostor { 0.010 } else { -0.004 }
     let local = v3(
-        centre.x + (rx - 0.004) * theta.sin() * phi.sin(),
+        centre.x + (rx + grow) * theta.sin() * phi.sin(),
         centre.y + (ry + 0.004) * theta.cos(),
-        centre.z + (rz - 0.004) * theta.sin() * phi.cos())
+        centre.z + (rz + grow) * theta.sin() * phi.cos())
     let normal = vnorm(v3(theta.sin() * phi.sin() / rx,
         theta.cos() / ry, theta.sin() * phi.cos() / rz))
     (vadd(centre, rot_y(vsub(local, centre), yaw)), rot_y(normal, yaw))
@@ -340,4 +447,68 @@ test "hair build produces shell plus tapered cards" {
     let tris = build_hair(placed, 0.0, v3(0.0, 1.0, 2.85))
     // 460 cards x 11 segs x 2 tris, minus skipped fringe, + shell.
     assert tris.len() > 8000u64
+}
+
+test "hair lod tiers shrink to impostor shell" {
+    let placed = Vec.new<V3>()
+    for i in 0..64u64 {
+        let a = i.to_f64() / 64.0 * 6.2831853
+        placed.push(v3(a.sin() * 0.08, 1.66, a.cos() * 0.09))
+        placed.push(v3(a.sin() * 0.07, 1.72, a.cos() * 0.08))
+    }
+    placed.push(v3(0.0, 0.0, 0.0))
+    let eye = v3(0.0, 1.0, 2.85)
+    let l0 = build_hair_lod(placed, 0.0, eye, 0u64).len()
+    let l1 = build_hair_lod(placed, 0.0, eye, 1u64).len()
+    let l2 = build_hair_lod(placed, 0.0, eye, 2u64).len()
+    let l3 = build_hair_lod(placed, 0.0, eye, 3u64).len()
+    assert l0 > 8000u64
+    assert l1 < l0 && l2 < l1 && l3 < l2
+    // Impostor is shell-only: hundreds of tris, not thousands.
+    assert l3 > 100u64 && l3 < 600u64
+    // Approx counts track the build within a factor of two.
+    for lod in 0..4u64 {
+        let approx = hair_lod_counts(lod).3
+        let actual = [l0, l1, l2, l3][lod]
+        assert approx * 2u64 > actual
+        assert actual * 2u64 > approx
+    }
+    assert hair_lod_for_distance(3.0) == 0u64
+    assert hair_lod_for_distance(10.0) == 1u64
+    assert hair_lod_for_distance(20.0) == 2u64
+    assert hair_lod_for_distance(60.0) == 3u64
+    assert hair_lod_counts(3u64).0 == 0u64
+}
+
+test "elliptical ggx peaks aligned and deep opacity layers" {
+    let n = v3(0.0, 0.0, 1.0)
+    let t = v3(0.0, -1.0, 0.0)
+    // Half-vector along the normal: strong lobe.
+    let aligned = hair_specular_elliptical(n, t,
+        vnorm(v3(0.3, 0.2, 1.0)), vnorm(v3(-0.3, -0.2, 1.0)))
+    // Light swung away: lobe falls off.
+    let away = hair_specular_elliptical(n, t,
+        vnorm(v3(0.3, 0.2, 1.0)), vnorm(v3(0.9, -0.8, 0.2)))
+    assert aligned > away * 2.0
+    assert aligned > 0.0 && away >= 0.0
+    // Anisotropy: with the half-vector tilted along the strand,
+    // rotating the tangent 90 degrees about the normal changes
+    // the lobe (isotropic GGX would not): tight alpha along the
+    // strand falls off faster than broad alpha across it.
+    let along = hair_specular_elliptical(n, t,
+        vnorm(v3(0.0, 0.5, 1.0)), vnorm(v3(0.0, -0.1, 1.0)))
+    let across = hair_specular_elliptical(n, v3(1.0, 0.0, 0.0),
+        vnorm(v3(0.0, 0.5, 1.0)), vnorm(v3(0.0, -0.1, 1.0)))
+    assert across > along * 1.5
+    // Deep opacity: root darker than tip, groove darker than
+    // strand crest, shadow attenuates further.
+    let root = hair_deep_opacity(0.0, 0.85, 0.8, 1.0)
+    let tip = hair_deep_opacity(1.0, 0.85, 0.8, 1.0)
+    let groove = hair_deep_opacity(0.5, 0.0, 0.8, 1.0)
+    let crest = hair_deep_opacity(0.5, 1.0, 0.8, 1.0)
+    let shadowed = hair_deep_opacity(0.5, 0.85, 0.8, 0.0)
+    assert root < tip && tip <= 1.0
+    assert groove < crest
+    assert shadowed < crest
+    assert root > 0.0
 }

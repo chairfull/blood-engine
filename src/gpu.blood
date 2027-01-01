@@ -3,15 +3,24 @@
 // types. Offscreen render-to-texture + readback is the shot verb;
 // the same pipelines are the future window path minus the surface.
 //
-// Frame: shadow pass (directional, character casts) -> sky gradient
-// -> set/ground/character in one indexed draw each, MSAA 4x when
+// Frame: cascade shadow passes (3x 2048 depth array, static
+// cache + staggered far redraw, lighting.blood) -> sky ->
+// set/ground/character in one indexed draw each, MSAA 4x when
 // the adapter offers it, resolve, copy to buffer, PNG. Skinning is
 // in the vertex shader from a uniform joint-matrix array (160 max:
 // 10 KiB, inside the 16 KiB downlevel uniform binding limit, so no
 // storage buffer is needed in the vertex stage on GL-class parts).
-// Shading mirrors shade_studio (wrap diffuse) + GGX specular;
-// looks v3 adds per-pixel eyes/hair strands/skin pores in the
-// fragment shader (see eye_albedo/hair_shade). Then
+// Shading is metallic-roughness PBR (docs/PBR.md, LIGHTING.md):
+// GGX direct (sun/fill/rim + clustered point/spot/area lights
+// from storage-buffer froxel lists), sky-probe ambient +
+// procedural-sky environment lighting with a
+// roughness-blurred sun lobe (IBL approximation), tangent-space
+// normal-map perturb, AO on the environment term. Wrap diffuse
+// survives only as the skin SSS terminator tint. Looks v3 adds
+// per-pixel eyes/hair strands/skin pores in the fragment shader
+// (see eye_albedo/hair_shade). Face morphs apply sparse in the
+// vertex shader before skinning (morphed, docs/FACE-HAIR.md).
+// Then
 // the same ACES + gamma as the software path, in-shader, into an
 // Rgba8Unorm target. Albedo texture is Rgba8UnormSrgb (linear on
 // sample). No mipmaps yet: minification aliasing is a known slice-1
@@ -19,12 +28,34 @@
 namespace atrium
 
 pub const GPU_MAX_JOINTS: u64 = 160
-// Globals WGSL struct: 3x mat4 (192) + 5x vec4 (80) = 272 B.
-// Binding size must cover the whole struct or validation kills
-// every draw (black screen, params2 outfit slice regression).
-// Stride is the dynamic-offset alignment multiple above size.
-const GLOBALS_SIZE: u64 = 272
+// Globals WGSL struct: 5x mat4 (view-proj, 3 cascade VPs,
+// model = 320) + 12x vec4 (192) = 512 B exactly (lighting
+// slice; was 272 B). Binding size must cover the whole
+// struct or validation kills every draw (black screen,
+// params2 outfit slice regression). Stride = size, still a
+// 256 B dynamic-offset multiple.
+const GLOBALS_SIZE: u64 = 512
 const GLOBALS_STRIDE: u64 = 512
+// Dynamic-tri stream (pawn props: chairs/bed/cart, pawn.blood):
+// same vertex as the static set, rewritten per frame, capped.
+// Sizes are contract constants, regression-asserted below
+// (272 B lesson). Vertex: pos3 nrm3 uv2 col4 joints4 weights4
+// pbr4 = 24 f32/u32 = 96 B. pbr packing: pbr.blood pbr_pack.
+pub const GPU_VERTEX_SIZE: u64 = 96
+pub const DYN_TRI_VERTEX_SIZE: u64 = 96
+// Bind group 0 entries: globals, joints, albedo, sampler, eye,
+// metallic-roughness, normal, occlusion, morph weights
+// (uniform, dynamic offset per instance), morph ranges +
+// entries (read-only storage, vertex stage; downlevel limit
+// is 4 storage buffers in the vertex stage, we use 2).
+pub const GPU_GROUP0_BINDINGS: u64 = 11
+// Bind group 1: cascade shadow depth array + comparison
+// sampler. Group 2: clustered lights + froxel lists, both
+// read-only storage buffers (fragment stage).
+pub const GPU_GROUP1_BINDINGS: u64 = 2
+pub const GPU_GROUP2_BINDINGS: u64 = 2
+pub const DYN_TRI_INDEX_SIZE: u64 = 4
+pub const DYN_TRI_MAX: u64 = 4096
 const SHADOW_SIZE: u32 = 2048
 
 pub struct GpuShot {
@@ -61,13 +92,18 @@ fn push_col4(mut out: std.bytes.Bytes, c: Col, a: f64) {
     gpu_push_f32(mut out, a)
 }
 
-// One vertex: pos3 nrm3 uv2 col4 joints4(u32) weights4 = 80 bytes.
-// col.a is the material mode: 0 lit albedo, 1 lit textured,
-// 2 unlit baked colour (set triangles, already shaded),
-// 3 lit eye (procedural in fragment, looks v3),
-// 4 lit hair cards (strand sheen in fragment, looks v3).
+// One vertex: pos3 nrm3 uv2 col4 joints4(u32) weights4 pbr4
+// = 96 bytes (GPU_VERTEX_SIZE). col.a is the material mode:
+// 0 lit albedo, 1 lit textured, 2 unlit/emissive baked
+// colour, 3 lit eye (procedural in fragment, looks v3),
+// 4 lit hair cards (strand sheen in fragment, looks v3),
+// 5/6/7 outfit slots, 8 lit set (baked-colour terrain/set
+// modulated by sun/sky/shadow + clustered lights). pbr is
+// output (metallic, roughness-with-mr-gate, normal scale,
+// ao strength).
 fn push_vertex(mut out: std.bytes.Bytes, p: V3, n: V3, u: f64, v: f64,
-    c: Col, mode: f64, joints: Vec<u64>, weights: Vec<f64>, at: u64) {
+    c: Col, mode: f64, joints: Vec<u64>, weights: Vec<f64>, at: u64,
+    pbr: Vec<f64>) {
     gpu_push_f32(mut out, p.x)
     gpu_push_f32(mut out, p.y)
     gpu_push_f32(mut out, p.z)
@@ -85,6 +121,26 @@ fn push_vertex(mut out: std.bytes.Bytes, p: V3, n: V3, u: f64, v: f64,
         let w = if at + k < weights.len() { weights[at + k] } else { 0.0 }
         gpu_push_f32(mut out, w)
     }
+    for k in 0..4u64 {
+        gpu_push_f32(mut out,
+            if k < pbr.len() { pbr[k] } else { 0.0 })
+    }
+}
+
+// PBR params for non-character geometry.
+fn pbr_ground() -> Vec<f64> { [0.0, 0.9, 0.0, 0.0] }
+fn pbr_unlit() -> Vec<f64> { [0.0, 1.0, 0.0, 0.0] }
+fn pbr_set() -> Vec<f64> { [0.0, 0.92, 0.0, 0.0] }
+
+// Set triangles are baked-colour (terrain/set shading baked
+// per vertex, docs/LIGHTING.md): mode 8 relights them by
+// modulation. A colour channel above 1.05 is the emissive
+// convention (demo light fixtures, lighting.blood): mode 2,
+// unlit at any hour.
+fn set_tri_mode(t: Tri) -> f64 {
+    let m = std.num.max(t.ca.r,
+        std.num.max(t.ca.g, t.ca.b))
+    if m > 1.05 { 2.0 } else { 8.0 }
 }
 
 struct GpuMesh {
@@ -98,6 +154,13 @@ struct GpuMesh {
     char_count: u64
     hair_first: u64
     hair_count: u64
+    // Transposed morph CSR for the vertex shader: ranges
+    // u32[char_verts+1], entries FACE_MORPH_ENTRY_SIZE each
+    // (dpos xyz + row, dnrm xyz + 0). Empty without morphs.
+    morph_ranges: Vec<u8>
+    morph_entries: Vec<u8>
+    morph_entry_count: u64
+    char_vertex_base: u64
 }
 
 // Build one vertex/index buffer for the whole scene. Ranges are
@@ -114,12 +177,13 @@ fn gpu_build_mesh(scene: SceneDraw) -> GpuMesh {
     if !scene.has_ground {
         for t in scene.set {
             let n = vnorm(vcross(vsub(t.b, t.a), vsub(t.c, t.a)))
-            push_vertex(mut verts, t.a, n, 0.0, 0.0, t.ca, 2.0,
-                no_joints, no_weights, 0u64)
-            push_vertex(mut verts, t.b, n, 0.0, 0.0, t.cb, 2.0,
-                no_joints, no_weights, 0u64)
-            push_vertex(mut verts, t.c, n, 0.0, 0.0, t.cc, 2.0,
-                no_joints, no_weights, 0u64)
+            let mode = set_tri_mode(t)
+            push_vertex(mut verts, t.a, n, 0.0, 0.0, t.ca, mode,
+                no_joints, no_weights, 0u64, pbr_set())
+            push_vertex(mut verts, t.b, n, 0.0, 0.0, t.cb, mode,
+                no_joints, no_weights, 0u64, pbr_set())
+            push_vertex(mut verts, t.c, n, 0.0, 0.0, t.cc, mode,
+                no_joints, no_weights, 0u64, pbr_set())
             for k in 0..3u64 { idx.push_u32_le((vcount + k).to_u32()) }
             vcount = vcount + 3u64
             icount = icount + 3u64
@@ -134,14 +198,15 @@ fn gpu_build_mesh(scene: SceneDraw) -> GpuMesh {
         let gc = scene.ground_centre
         let gr = scene.ground_radius
         push_vertex(mut verts, gc, v3(0.0, 1.0, 0.0),
-            0.0, 0.0, scene.ground_albedo, 0.0, no_joints, no_weights, 0u64)
+            0.0, 0.0, scene.ground_albedo, 0.0, no_joints, no_weights, 0u64,
+            pbr_ground())
         vcount = vcount + 1u64
         for i in 0..=seg {
             let a = i.to_f64() / seg.to_f64() * 6.283185307
             push_vertex(mut verts,
                 v3(gc.x + a.cos() * gr, 0.0, gc.z + a.sin() * gr),
                 v3(0.0, 1.0, 0.0), 0.0, 0.0, scene.ground_albedo, 0.0,
-                no_joints, no_weights, 0u64)
+                no_joints, no_weights, 0u64, pbr_ground())
             vcount = vcount + 1u64
         }
         for i in 0..seg {
@@ -155,6 +220,7 @@ fn gpu_build_mesh(scene: SceneDraw) -> GpuMesh {
     let ground_count = icount - ground_first
 
     let char_first = icount
+    let char_vertex_base = vcount
     if scene.character is .Some(ch) {
         let model = ch.model
         let base = vcount
@@ -162,13 +228,22 @@ fn gpu_build_mesh(scene: SceneDraw) -> GpuMesh {
         // (primitives do not share vertices in practice).
         let vmode = Vec.filled<f64>(model.positions.len(), 0.0)
         let vcol = Vec.new<Col>()
-        for _i in 0..model.positions.len() { vcol.push(model.base_color) }
+        let vpbr = Vec.new<Vec<f64>>()
+        for _i in 0..model.positions.len() {
+            vcol.push(model.base_color)
+            vpbr.push(pbr_unlit())
+        }
+        // One map set is uploaded (pbr_map_material); only that
+        // material's vertices carry map gates, every material
+        // carries its factors. See docs/PBR.md.
+        let map_mat = pbr_map_material(model)
         let tri_count = model.indices.len() / 3u64
         for tri in 0..tri_count {
             let mat_i = if tri < model.tri_material.len() {
                 model.tri_material[tri] } else { 0u64 }
-            let textured = mat_i < model.mat_tex.len()
-                && model.mat_tex[mat_i] == 1u64
+            let textured = mat_i == model.tex_material
+                && mat_i < model.mat_slot_base.len()
+                && model.mat_slot_base[mat_i] >= 0i64
             let is_eye = mat_i < model.mat_names.len()
                 && str_contains_ci(model.mat_names[mat_i], "eye")
             let outfit_mode: f64 = if mat_i < model.mat_names.len()
@@ -184,18 +259,41 @@ fn gpu_build_mesh(scene: SceneDraw) -> GpuMesh {
                 else if mat_i < model.mat_colors.len() {
                     model.mat_colors[mat_i] }
                 else { model.base_color }
+            let factors = PbrFactors {
+                metallic: if mat_i < model.mat_metal.len() {
+                    model.mat_metal[mat_i] } else { 0.0 },
+                roughness: if mat_i < model.mat_rough.len() {
+                    model.mat_rough[mat_i] } else { 1.0 },
+                normal_scale: if mat_i
+                    < model.mat_normal_scale.len() {
+                    model.mat_normal_scale[mat_i] } else { 1.0 },
+                ao_strength: if mat_i
+                    < model.mat_ao_strength.len() {
+                    model.mat_ao_strength[mat_i] } else { 1.0 },
+            }
+            let is_map_mat = map_mat >= 0i64
+                && mat_i == map_mat.to_u64()
+            let packed = pbr_pack(factors,
+                is_map_mat && mat_i < model.mat_slot_mr.len()
+                    && model.mat_slot_mr[mat_i] >= 0i64,
+                is_map_mat && mat_i < model.mat_slot_normal.len()
+                    && model.mat_slot_normal[mat_i] >= 0i64,
+                is_map_mat && mat_i < model.mat_slot_ao.len()
+                    && model.mat_slot_ao[mat_i] >= 0i64)
             for k in 0..3u64 {
                 let vi = model.indices[tri * 3u64 + k]
                 vmode[vi] = if outfit_mode > 0.0 { outfit_mode }
                     else if is_eye { 3.0 }
                     else if textured { 1.0 } else { 0.0 }
                 vcol[vi] = albedo
+                vpbr[vi] = packed.clone()
             }
         }
         for i in 0..model.positions.len() {
             push_vertex(mut verts, model.positions[i], model.normals[i],
                 model.uvs[i * 2u64], model.uvs[i * 2u64 + 1u64],
-                vcol[i], vmode[i], model.joints, model.weights, i * 4u64)
+                vcol[i], vmode[i], model.joints, model.weights, i * 4u64,
+                vpbr[i])
             vcount = vcount + 1u64
         }
         for ix in model.indices {
@@ -213,16 +311,87 @@ fn gpu_build_mesh(scene: SceneDraw) -> GpuMesh {
     for t in scene.hair {
         let n = vnorm(vcross(vsub(t.b, t.a), vsub(t.c, t.a)))
         push_vertex(mut verts, t.a, n, 0.0, 0.0, t.ca, 4.0,
-            no_joints, no_weights, 0u64)
+            no_joints, no_weights, 0u64, pbr_unlit())
         push_vertex(mut verts, t.b, n, 0.0, 0.0, t.cb, 4.0,
-            no_joints, no_weights, 0u64)
+            no_joints, no_weights, 0u64, pbr_unlit())
         push_vertex(mut verts, t.c, n, 0.0, 0.0, t.cc, 4.0,
-            no_joints, no_weights, 0u64)
+            no_joints, no_weights, 0u64, pbr_unlit())
         for k in 0..3u64 { idx.push_u32_le((vcount + k).to_u32()) }
         vcount = vcount + 3u64
         icount = icount + 3u64
     }
     let hair_count = icount - hair_first
+
+    // Transpose bake CSR (morph-major) to vertex-major ranges
+    // + entries for the vertex shader. Rows past the GPU cap
+    // are excluded (CPU apply still drives them).
+    let morph_ranges = std.bytes.Bytes.new()
+    let morph_entries = std.bytes.Bytes.new()
+    let morph_entry_count: u64 = 0
+    if scene.character is .Some(ch) {
+        let model = ch.model
+        let verts_n = model.positions.len()
+        let counts = Vec.filled<u64>(verts_n, 0u64)
+        let rows = std.num.min(model.morph_count,
+            FACE_GPU_MAX_MORPHS)
+        for row in 0..rows {
+            if row + 1u64 >= model.morph_row_ptr.len() {
+                continue
+            }
+            for e in model.morph_row_ptr[row]
+                ..model.morph_row_ptr[row + 1u64] {
+                if e < model.morph_verts.len()
+                    && model.morph_verts[e] < verts_n {
+                    counts[model.morph_verts[e]] =
+                        counts[model.morph_verts[e]] + 1u64
+                }
+            }
+        }
+        let starts = Vec.filled<u64>(verts_n + 1u64, 0u64)
+        for v in 0..verts_n {
+            starts[v + 1u64] = starts[v] + counts[v]
+        }
+        morph_entry_count = starts[verts_n]
+        for v in 0..=verts_n {
+            morph_ranges.push_u32_le(starts[v].to_u32())
+        }
+        // Scatter entries into vertex order (stable by row).
+        let cursor = starts.clone()
+        let entry_bytes = Vec.filled<u8>(
+            morph_entry_count * FACE_MORPH_ENTRY_SIZE, 0u8)
+        for row in 0..rows {
+            if row + 1u64 >= model.morph_row_ptr.len() {
+                continue
+            }
+            for e in model.morph_row_ptr[row]
+                ..model.morph_row_ptr[row + 1u64] {
+                if e >= model.morph_verts.len() { continue }
+                let v = model.morph_verts[e]
+                if v >= verts_n { continue }
+                let at = cursor[v] * FACE_MORPH_ENTRY_SIZE
+                cursor[v] = cursor[v] + 1u64
+                let vals = [
+                    model.morph_dpos[e * 3u64],
+                    model.morph_dpos[e * 3u64 + 1u64],
+                    model.morph_dpos[e * 3u64 + 2u64],
+                    row.to_f64().to_f32(),
+                    model.morph_dnrm[e * 3u64],
+                    model.morph_dnrm[e * 3u64 + 1u64],
+                    model.morph_dnrm[e * 3u64 + 2u64],
+                    0.0f32,
+                ]
+                for k in 0..8u64 {
+                    let bits = vals[k].to_bits()
+                    for b in 0..4u64 {
+                        entry_bytes[at + k * 4u64 + b] =
+                            ((bits >> (b * 8u64).to_u32())
+                                & 255u32).to_u8()
+                    }
+                }
+            }
+        }
+        morph_entries.push_bytes(entry_bytes.view_of())
+    }
 
     GpuMesh {
         vertices: std.bytes.Bytes.into_vec(move verts),
@@ -235,7 +404,60 @@ fn gpu_build_mesh(scene: SceneDraw) -> GpuMesh {
         char_count: char_count,
         hair_first: hair_first,
         hair_count: hair_count,
+        morph_ranges: std.bytes.Bytes.into_vec(
+            move morph_ranges),
+        morph_entries: std.bytes.Bytes.into_vec(
+            move morph_entries),
+        morph_entry_count: morph_entry_count,
+        char_vertex_base: char_vertex_base,
     }
+}
+
+// Morph buffers: weights uniform (one dynamic-offset slot per
+// instance + slot 0 disabled for set/ground/hair), ranges +
+// entries storage. Dummy-sized when the asset has no morphs
+// so the bind group shape never changes.
+fn morph_buffers(device: bgpu.Device, mesh: GpuMesh,
+    slots: u64) -> (bgpu.Buffer, bgpu.Buffer, bgpu.Buffer)
+    needs { bgpu.Gpu, std.Log } {
+    let weights = device.create_buffer(
+        label: "morph weights",
+        size: FACE_WEIGHTS_STRIDE * slots,
+        usage: bgpu_types.BufferUsages.UNIFORM
+            | bgpu_types.BufferUsages.COPY_DST)
+    let ranges = if mesh.morph_ranges.is_empty() {
+        Vec.filled<u8>(4u64, 0u8)
+    } else { mesh.morph_ranges.clone() }
+    let ranges_buf = device.create_buffer_init(
+        label: "morph ranges", contents: ranges,
+        usage: bgpu_types.BufferUsages.STORAGE)
+    let entries = if mesh.morph_entries.is_empty() {
+        Vec.filled<u8>(FACE_MORPH_ENTRY_SIZE, 0u8)
+    } else { mesh.morph_entries.clone() }
+    let entries_buf = device.create_buffer_init(
+        label: "morph entries", contents: entries,
+        usage: bgpu_types.BufferUsages.STORAGE)
+    (weights, ranges_buf, entries_buf)
+}
+
+// Change-only weights upload (ThreeBlood sparse-update
+// discipline): identical bytes write nothing. `last` is the
+// per-slot cache, sized by the caller.
+fn morph_upload(device: bgpu.Device, buffer: bgpu.Buffer,
+    mut last: Vec<Vec<u8>>, slot: u64, weights: Vec<f64>,
+    enabled: bool, char_base: u64) needs { bgpu.Gpu, std.Log } {
+    if slot >= last.len() { return }
+    let bytes = morph_weights_bytes(weights, enabled, char_base)
+    let same = last[slot].len() == bytes.len()
+    if same {
+        for i in 0..bytes.len() {
+            if last[slot][i] != bytes[i] { same = false; break }
+        }
+    }
+    if same { return }
+    device.write_buffer(buffer, FACE_WEIGHTS_STRIDE * slot,
+        bytes.clone())
+    last[slot] = bytes
 }
 
 // Albedo texture as RGBA8, nearest-downsampled to <= 2048 (the
@@ -274,20 +496,137 @@ fn gpu_texture_rgba(scene: SceneDraw) -> (Vec<u8>, u64, u64) {
     ([255u8, 255u8, 255u8, 255u8], 1u64, 1u64)
 }
 
-fn globals_bytes(scene: SceneDraw, w: u64, h: u64, shadow: Mat4,
-    model: Mat4, skin: f64) -> Vec<u8> {
-    globals_bytes_eye(scene, w, h, shadow, model, skin, scene.eye,
-        scene.target)
+// PBR map set for the map material (pbr_map_material): MR,
+// normal, AO views in linear Rgba8Unorm. Missing maps bind 1x1
+// defaults the shader multiplies out (MR/AO white, normal flat
+// (128,128,255)); a shared ORM image uploads once and binds to
+// both slots. Downsampled to <=2048 like the albedo.
+fn gpu_map_views(device: bgpu.Device, scene: SceneDraw)
+    -> (bgpu.TextureView, bgpu.TextureView, bgpu.TextureView)
+    needs { bgpu.Gpu, std.Log } {
+    let mr_view = gpu_upload_map(device, scene, 0u64)
+    let normal_view = gpu_upload_map(device, scene, 1u64)
+    let ao_slot = gpu_map_slot(scene, 2u64)
+    let mr_slot = gpu_map_slot(scene, 0u64)
+    let ao_view = if ao_slot >= 0i64 && ao_slot == mr_slot {
+        mr_view
+    } else { gpu_upload_map(device, scene, 2u64) }
+    (mr_view, normal_view, ao_view)
 }
 
-fn globals_bytes_eye(scene: SceneDraw, w: u64, h: u64, shadow: Mat4,
-    model: Mat4, skin: f64, eye: V3, target: V3) -> Vec<u8> {
+// Bank index for map kind 0=MR 1=normal 2=AO of the map
+// material, -1 when absent.
+fn gpu_map_slot(scene: SceneDraw, kind: u64) -> i64 {
+    if scene.character is .Some(ch) {
+        let model = ch.model
+        let map_mat = pbr_map_material(model)
+        if map_mat >= 0i64 {
+            let mi = map_mat.to_u64()
+            if kind == 0u64 && mi < model.mat_slot_mr.len() {
+                return model.mat_slot_mr[mi]
+            }
+            if kind == 1u64 && mi < model.mat_slot_normal.len() {
+                return model.mat_slot_normal[mi]
+            }
+            if kind == 2u64 && mi < model.mat_slot_ao.len() {
+                return model.mat_slot_ao[mi]
+            }
+        }
+    }
+    -1i64
+}
+
+fn gpu_upload_map(device: bgpu.Device, scene: SceneDraw,
+    kind: u64) -> bgpu.TextureView
+    needs { bgpu.Gpu, std.Log } {
+    let slot = gpu_map_slot(scene, kind)
+    let pixels = Vec.new<u8>()
+    let w: u64 = 1
+    let h: u64 = 1
+    if slot >= 0i64 && scene.character is .Some(ch) {
+        let model = ch.model
+        if slot.to_u64() < model.textures.len() {
+            let tex = model.textures[slot.to_u64()]
+            if tex.w > 0u64 && tex.h > 0u64
+                && tex.channels > 0u64 {
+                let step: u64 = 1
+                while tex.w / step > 2048u64
+                    || tex.h / step > 2048u64 {
+                    step = step * 2u64
+                }
+                w = tex.w / step
+                h = tex.h / step
+                for y in 0..h {
+                    for x in 0..w {
+                        let at = ((y * step) * tex.w + x * step)
+                            * tex.channels
+                        pixels.push(tex.pixels[at])
+                        pixels.push(if tex.channels > 1u64 {
+                            tex.pixels[at + 1u64]
+                        } else { tex.pixels[at] })
+                        pixels.push(if tex.channels > 2u64 {
+                            tex.pixels[at + 2u64]
+                        } else { tex.pixels[at] })
+                        pixels.push(255u8)
+                    }
+                }
+            }
+        }
+    }
+    if pixels.len() == 0u64 {
+        // 1x1 defaults: flat normal, white MR/AO.
+        if kind == 1u64 {
+            pixels.push(128u8); pixels.push(128u8)
+            pixels.push(255u8); pixels.push(255u8)
+        } else {
+            pixels.push(255u8); pixels.push(255u8)
+            pixels.push(255u8); pixels.push(255u8)
+        }
+        w = 1u64
+        h = 1u64
+    }
+    let tex = device.create_texture(
+        label: "pbr map",
+        size: bgpu_types.Extent3d { width: w.to_u32(),
+            height: h.to_u32(), depth_or_array_layers: 1 },
+        format: bgpu_types.TextureFormat.Rgba8Unorm,
+        usage: bgpu_types.TextureUsages.TEXTURE_BINDING
+            | bgpu_types.TextureUsages.COPY_DST)
+    device.write_texture(
+        bgpu_types.TexelCopyTextureInfo { texture: tex },
+        pixels,
+        bgpu_types.TexelCopyBufferLayout {
+            bytes_per_row: .Some((w * 4u64).to_u32()) },
+        bgpu_types.Extent3d { width: w.to_u32(),
+            height: h.to_u32(), depth_or_array_layers: 1 })
+    device.create_view(tex)
+}
+
+fn globals_bytes(scene: SceneDraw, w: u64, h: u64,
+    cascades: Vec<Cascade>, model: Mat4, skin: f64) -> Vec<u8> {
+    globals_bytes_eye(scene, w, h, cascades, model, skin,
+        scene.eye, scene.target)
+}
+
+// Globals layout (512 B contract, WGSL struct in GPU_SHADER):
+// view-proj, cascade VP x3, model, cam_pos, sky_top,
+// sky_horizon, params (skin, shadow texel, day factor,
+// exposure), params2 (outfit, env strength, screen w/h),
+// sun_dir (w=hour), sun_color (w=day factor), ambient,
+// cascade_splits (xyz splits, w shadow far), cascade_radii
+// (xyz radii, w texel0), cam_fwd (xyz, w tan half-fov),
+// cam_right (xyz, w aspect).
+fn globals_bytes_eye(scene: SceneDraw, w: u64, h: u64,
+    cascades: Vec<Cascade>, model: Mat4, skin: f64, eye: V3,
+    target: V3) -> Vec<u8> {
     let out = std.bytes.Bytes.with_capacity(GLOBALS_STRIDE)
     let aspect = w.to_f64() / h.to_f64()
     push_mat(mut out, mat_mul(
         mat_perspective(scene.fov_deg, aspect, 0.05, scene.far),
         mat_look_at(eye, target, v3(0.0, 1.0, 0.0))))
-    push_mat(mut out, shadow)
+    for i in 0..CASCADE_COUNT {
+        push_mat(mut out, cascades[i].vp.clone())
+    }
     push_mat(mut out, model)
     gpu_push_f32(mut out, eye.x)
     gpu_push_f32(mut out, eye.y)
@@ -295,18 +634,217 @@ fn globals_bytes_eye(scene: SceneDraw, w: u64, h: u64, shadow: Mat4,
     gpu_push_f32(mut out, 1.0)
     push_col4(mut out, scene.sky_top, 1.0)
     push_col4(mut out, scene.sky_horizon, 1.0)
-    // params: skin on, shadow texel, roughness, exposure
+    let light = scene.lighting
     gpu_push_f32(mut out, skin)
     gpu_push_f32(mut out, 1.0 / SHADOW_SIZE.to_f64())
-    gpu_push_f32(mut out, 0.35)
+    gpu_push_f32(mut out, light.day_factor)
     gpu_push_f32(mut out, 1.0)
-    // params2: active outfit slot
     gpu_push_f32(mut out, scene.outfit.to_f64())
-    gpu_push_f32(mut out, 0.0)
-    gpu_push_f32(mut out, 0.0)
-    gpu_push_f32(mut out, 0.0)
+    gpu_push_f32(mut out, 1.0)
+    gpu_push_f32(mut out, w.to_f64())
+    gpu_push_f32(mut out, h.to_f64())
+    gpu_push_f32(mut out, light.sun_dir.x)
+    gpu_push_f32(mut out, light.sun_dir.y)
+    gpu_push_f32(mut out, light.sun_dir.z)
+    gpu_push_f32(mut out, light.hour)
+    push_col4(mut out, light.sun_color, light.day_factor)
+    push_col4(mut out, light.ambient, 1.0)
+    for i in 0..CASCADE_COUNT {
+        gpu_push_f32(mut out, cascades[i].split_far)
+    }
+    gpu_push_f32(mut out, light.shadow_far)
+    for i in 0..CASCADE_COUNT {
+        gpu_push_f32(mut out, cascades[i].radius)
+    }
+    gpu_push_f32(mut out, cascades[0u64].texel)
+    let fwd = vnorm(vsub(target, eye))
+    let right = vnorm(vcross(fwd, v3(0.0, 1.0, 0.0)))
+    let half = scene.fov_deg * 3.14159265 / 360.0
+    gpu_push_f32(mut out, fwd.x)
+    gpu_push_f32(mut out, fwd.y)
+    gpu_push_f32(mut out, fwd.z)
+    gpu_push_f32(mut out, half.sin() / half.cos())
+    gpu_push_f32(mut out, right.x)
+    gpu_push_f32(mut out, right.y)
+    gpu_push_f32(mut out, right.z)
+    gpu_push_f32(mut out, aspect)
     while out.len() < GLOBALS_STRIDE { out.push_byte(0u8) }
     std.bytes.Bytes.into_vec(move out)
+}
+
+// ---- clustered lights packing (group 2 storage) --------------
+
+// One light = 4 vec4: pos+radius, colour+intensity,
+// dir+cos_inner, params (kind, cos_outer, area w/h).
+// Padded to LIGHT_MAX with zero-intensity lights.
+fn lights_bytes(lights: Vec<Light>) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(
+        LIGHTS_BUFFER_BYTES)
+    for i in 0..LIGHT_MAX {
+        if i < lights.len() {
+            let l = lights[i]
+            gpu_push_f32(mut out, l.pos.x)
+            gpu_push_f32(mut out, l.pos.y)
+            gpu_push_f32(mut out, l.pos.z)
+            gpu_push_f32(mut out, l.radius)
+            push_col4(mut out, l.color, l.intensity)
+            gpu_push_f32(mut out, l.dir.x)
+            gpu_push_f32(mut out, l.dir.y)
+            gpu_push_f32(mut out, l.dir.z)
+            gpu_push_f32(mut out, l.cos_inner)
+            gpu_push_f32(mut out, l.kind.to_f64())
+            gpu_push_f32(mut out, l.cos_outer)
+            gpu_push_f32(mut out, l.area_w)
+            gpu_push_f32(mut out, l.area_h)
+        } else {
+            for _k in 0..16u64 { gpu_push_f32(mut out, 0.0) }
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// Per cluster: [count, light indices padded to cap] u32s.
+fn cluster_bytes(assign: ClusterAssign) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(
+        CLUSTER_BUFFER_BYTES)
+    for ci in 0..cluster_count() {
+        out.push_u32_le(assign.counts[ci].to_u32())
+        for k in 0..CLUSTER_PER_MAX {
+            out.push_u32_le(
+                assign.indices[ci * CLUSTER_PER_MAX + k]
+                    .to_u32())
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// Froxel assignment cache key: camera + resolution + lights.
+fn cluster_key(eye: V3, target: V3, w: u64, h: u64,
+    lights_sig: u64) -> u64 {
+    let hash: u64 = (lights_sig ^ (w * 1000003u64 + h))
+        % 2147483647u64
+    for q in [(eye.x * 32.0).to_i64(), (eye.y * 32.0).to_i64(),
+        (eye.z * 32.0).to_i64(), (target.x * 32.0).to_i64(),
+        (target.y * 32.0).to_i64(),
+        (target.z * 32.0).to_i64()] {
+        let u = if q < 0i64 { (-q).to_u64() * 2u64 + 1u64 }
+            else { q.to_u64() * 2u64 }
+        hash = (hash ^ (u % 2147483647u64)) * 1000003u64
+            % 2147483647u64
+    }
+    hash
+}
+
+fn lighting_group_layout(device: bgpu.Device)
+    -> bgpu.BindGroupLayout needs { bgpu.Gpu, std.Log } {
+    let fragment_stage = bgpu_types.ShaderStages.FRAGMENT
+    device.create_bind_group_layout(entries: [
+        bgpu_types.BindGroupLayoutEntry { binding: 0,
+            visibility: fragment_stage,
+            ty: .Buffer { ty: .Storage { read_only: true },
+                has_dynamic_offset: false,
+                min_binding_size: .Some(LIGHTS_BUFFER_BYTES) } },
+        bgpu_types.BindGroupLayoutEntry { binding: 1,
+            visibility: fragment_stage,
+            ty: .Buffer { ty: .Storage { read_only: true },
+                has_dynamic_offset: false,
+                min_binding_size:
+                    .Some(CLUSTER_BUFFER_BYTES) } },
+    ])
+}
+
+fn lighting_buffers(device: bgpu.Device)
+    -> (bgpu.Buffer, bgpu.Buffer, bgpu.BindGroupLayout,
+        bgpu.BindGroup)
+    needs { bgpu.Gpu, std.Log } {
+    let lights_buf = device.create_buffer(
+        label: "clustered lights", size: LIGHTS_BUFFER_BYTES,
+        usage: bgpu_types.BufferUsages.STORAGE
+            | bgpu_types.BufferUsages.COPY_DST)
+    let cluster_buf = device.create_buffer(
+        label: "froxel lists", size: CLUSTER_BUFFER_BYTES,
+        usage: bgpu_types.BufferUsages.STORAGE
+            | bgpu_types.BufferUsages.COPY_DST)
+    let layout = lighting_group_layout(device)
+    let group = device.create_bind_group(layout: layout,
+        entries: [
+            bgpu.BindGroupEntry { binding: 0,
+                resource: .Buffer(bgpu.BufferBinding {
+                    buffer: lights_buf,
+                    size: .Some(LIGHTS_BUFFER_BYTES) }) },
+            bgpu.BindGroupEntry { binding: 1,
+                resource: .Buffer(bgpu.BufferBinding {
+                    buffer: cluster_buf,
+                    size: .Some(CLUSTER_BUFFER_BYTES) }) },
+        ])
+    (lights_buf, cluster_buf, layout, group)
+}
+
+// Cascade shadow texture: 3-layer depth array + per-layer
+// render views + whole-array sampling view/group.
+fn shadow_array(device: bgpu.Device)
+    -> (bgpu.TextureView, Vec<bgpu.TextureView>,
+        bgpu.BindGroupLayout, bgpu.BindGroup)
+    needs { bgpu.Gpu, std.Log } {
+    let tex = device.create_texture(
+        label: "cascade shadows",
+        size: bgpu_types.Extent3d { width: SHADOW_SIZE,
+            height: SHADOW_SIZE,
+            depth_or_array_layers: CASCADE_COUNT.to_u32() },
+        format: bgpu_types.TextureFormat.Depth32Float,
+        usage: bgpu_types.TextureUsages.RENDER_ATTACHMENT
+            | bgpu_types.TextureUsages.TEXTURE_BINDING)
+    let array_view = device.create_view(tex)
+    let layer_views = Vec.new<bgpu.TextureView>()
+    for i in 0..CASCADE_COUNT {
+        layer_views.push(device.create_view(tex,
+            bgpu_types.TextureViewDescriptor {
+                dimension: .Some(.D2),
+                base_array_layer: i.to_u32(),
+                array_layer_count: .Some(1u32) }))
+    }
+    let sampler = device.create_sampler(
+        label: "cascade shadow sampler", mag_filter: .Linear,
+        min_filter: .Linear, compare: .Some(.LessEqual))
+    let fragment_stage = bgpu_types.ShaderStages.FRAGMENT
+    let layout = device.create_bind_group_layout(entries: [
+        bgpu_types.BindGroupLayoutEntry { binding: 0,
+            visibility: fragment_stage,
+            ty: .Texture { multisampled: false,
+                sample_type: .Depth, view_dimension: .D2Array } },
+        bgpu_types.BindGroupLayoutEntry { binding: 1,
+            visibility: fragment_stage,
+            ty: .Sampler(.Comparison) },
+    ])
+    let group = device.create_bind_group(layout: layout,
+        entries: [
+            bgpu.BindGroupEntry { binding: 0,
+                resource: .TextureView(array_view) },
+            bgpu.BindGroupEntry { binding: 1,
+                resource: .Sampler(sampler) },
+        ])
+    (array_view, layer_views, layout, group)
+}
+
+// Dynamic-caster mask: bit i when an instance sits in
+// cascade i's depth range (stagger refresh applies there).
+fn dynamic_cascade_mask(eye: V3, target: V3,
+    cascades: Vec<Cascade>,
+    instances: Vec<CrowdInstance>) -> u64 {
+    let fwd = vnorm(vsub(target, eye))
+    let mask: u64 = 0
+    for inst in instances {
+        let pos = v3(inst.place.m[12u64], inst.place.m[13u64],
+            inst.place.m[14u64])
+        let depth = vdot(vsub(pos, eye), fwd)
+        for i in 0..CASCADE_COUNT {
+            if depth <= cascades[i].split_far {
+                mask = mask | (1u64 << i)
+                break
+            }
+        }
+    }
+    mask
 }
 
 // Only the model's own joints; slots are pre-filled with identity
@@ -355,8 +893,8 @@ fn adapter_label(info: bgpu_types.AdapterInfo) -> str {
 // CPU adapter like lavapipe, CPU rasterisation -- labelled by the
 // adapter name, never presented as discrete-GPU numbers).
 pub fn gpu_render(scene: SceneDraw, w: u64, h: u64, frames: u64,
-    joint_frames: Vec<Vec<Mat4>>, crowd: Vec<CrowdInstance>,
-    shadow: Mat4) -> GpuShot
+    joint_frames: Vec<Vec<Mat4>>, crowd: Vec<CrowdInstance>)
+    -> GpuShot
     needs { bgpu.Gpu, std.Log, std.sys.Env } fails { bgpu.Error } {
     let t_setup = std.perf.now_ns()
     let instance = bgpu.Instance.from_env()
@@ -390,6 +928,11 @@ pub fn gpu_render(scene: SceneDraw, w: u64, h: u64, frames: u64,
     // Globals dynamic-offset slots. Single: set, ground, character.
     // Crowd: slot 0 ground/sky, slot 1+i instance i (model matrix
     // per instance, written once; only joints move per frame).
+    // Lighting: cascades fit the scene camera once (static
+    // shot/bench camera); clustered lists assign once.
+    let cascades = cascade_fit(scene.eye, scene.target,
+        scene.fov_deg, w.to_f64() / h.to_f64(),
+        scene.lighting.sun_dir, scene.lighting.shadow_far)
     let crowd_n = crowd.len()
     let globals_slots = if crowd_n > 0u64 { crowd_n + 1u64 } else { 3u64 }
     let globals = device.create_buffer(
@@ -397,20 +940,20 @@ pub fn gpu_render(scene: SceneDraw, w: u64, h: u64, frames: u64,
         usage: bgpu_types.BufferUsages.UNIFORM
             | bgpu_types.BufferUsages.COPY_DST)
     device.write_buffer(globals, 0u64,
-        globals_bytes(scene, w, h, shadow.clone(), mat_identity(), 0.0))
+        globals_bytes(scene, w, h, cascades, mat_identity(), 0.0))
     device.write_buffer(globals, GLOBALS_STRIDE,
-        globals_bytes(scene, w, h, shadow.clone(), mat_identity(), 0.0))
+        globals_bytes(scene, w, h, cascades, mat_identity(), 0.0))
     if crowd_n > 0u64 {
         for i in 0..crowd_n {
             device.write_buffer(globals, GLOBALS_STRIDE * (i + 1u64),
-                globals_bytes(scene, w, h, shadow.clone(),
+                globals_bytes(scene, w, h, cascades,
                     crowd[i].place.clone(), 1.0))
         }
     } else {
         let place = if scene.character is .Some(ch) {
             ch.place.clone() } else { mat_identity() }
         device.write_buffer(globals, GLOBALS_STRIDE * 2u64,
-            globals_bytes(scene, w, h, shadow.clone(), place, 1.0))
+            globals_bytes(scene, w, h, cascades, place, 1.0))
     }
 
     // Joints: one 160-matrix window per instance, selected by
@@ -425,6 +968,29 @@ pub fn gpu_render(scene: SceneDraw, w: u64, h: u64, frames: u64,
         usage: bgpu_types.BufferUsages.UNIFORM
             | bgpu_types.BufferUsages.COPY_DST)
     device.write_buffer(joints, 0u64, identity_joints_bytes(joints_slots))
+
+    // Morph weights slots: 0 disabled (set/ground/hair), then
+    // one per crowd instance / the single character at slot 1.
+    let morph_slots = if crowd_n > 0u64 { crowd_n + 1u64 }
+        else { 2u64 }
+    let (morph_weights, morph_ranges_buf, morph_entries_buf) =
+        morph_buffers(device, mesh, morph_slots)
+    let morph_last = Vec.new<Vec<u8>>()
+    for _i in 0..morph_slots { morph_last.push(Vec.new<u8>()) }
+    morph_upload(device, morph_weights, mut morph_last, 0u64,
+        Vec.new<f64>(), false, mesh.char_vertex_base)
+    if crowd_n > 0u64 {
+        for i in 0..crowd_n {
+            morph_upload(device, morph_weights, mut morph_last,
+                i + 1u64, crowd[i].face.clone(),
+                face_weights_any(crowd[i].face),
+                mesh.char_vertex_base)
+        }
+    } else if scene.character is .Some(ch) {
+        morph_upload(device, morph_weights, mut morph_last, 1u64,
+            ch.face.clone(), face_weights_any(ch.face),
+            mesh.char_vertex_base)
+    }
 
     let (tex_pixels, tex_w, tex_h) = gpu_texture_rgba(scene)
     let albedo = device.create_texture(
@@ -467,17 +1033,17 @@ pub fn gpu_render(scene: SceneDraw, w: u64, h: u64, frames: u64,
         bgpu_types.Extent3d { width: 512u32,
             height: 256u32, depth_or_array_layers: 1 })
 
-    let shadow_tex = device.create_texture(
-        label: "shadow",
-        size: bgpu_types.Extent3d { width: SHADOW_SIZE,
-            height: SHADOW_SIZE, depth_or_array_layers: 1 },
-        format: bgpu_types.TextureFormat.Depth32Float,
-        usage: bgpu_types.TextureUsages.RENDER_ATTACHMENT
-            | bgpu_types.TextureUsages.TEXTURE_BINDING)
-    let shadow_view = device.create_view(shadow_tex)
-    let shadow_sampler = device.create_sampler(
-        label: "shadow", mag_filter: .Linear, min_filter: .Linear,
-        compare: .Some(.LessEqual))
+    let (_shadow_array_view, shadow_layer_views,
+        shadow_group_layout, shadow_group) = shadow_array(device)
+    let (lights_buf, cluster_buf, lighting_layout,
+        lighting_group) = lighting_buffers(device)
+    device.write_buffer(lights_buf, 0u64,
+        lights_bytes(scene.lighting.lights))
+    let assign = cluster_assign(scene.lighting.lights,
+        scene.eye, scene.target, scene.fov_deg,
+        w.to_f64() / h.to_f64())
+    device.write_buffer(cluster_buf, 0u64,
+        cluster_bytes(assign))
 
     let vertex_stage = bgpu_types.ShaderStages.VERTEX
     let fragment_stage = bgpu_types.ShaderStages.FRAGMENT
@@ -502,7 +1068,38 @@ pub fn gpu_render(scene: SceneDraw, w: u64, h: u64, frames: u64,
             ty: .Texture { multisampled: false,
                 sample_type: .Float { filterable: true },
                 view_dimension: .D2 } },
+        bgpu_types.BindGroupLayoutEntry { binding: 5,
+            visibility: fragment_stage,
+            ty: .Texture { multisampled: false,
+                sample_type: .Float { filterable: true },
+                view_dimension: .D2 } },
+        bgpu_types.BindGroupLayoutEntry { binding: 6,
+            visibility: fragment_stage,
+            ty: .Texture { multisampled: false,
+                sample_type: .Float { filterable: true },
+                view_dimension: .D2 } },
+        bgpu_types.BindGroupLayoutEntry { binding: 7,
+            visibility: fragment_stage,
+            ty: .Texture { multisampled: false,
+                sample_type: .Float { filterable: true },
+                view_dimension: .D2 } },
+        bgpu_types.BindGroupLayoutEntry { binding: 8,
+            visibility: vertex_stage,
+            ty: .Buffer { ty: .Uniform, has_dynamic_offset: true,
+                min_binding_size: .Some(FACE_WEIGHTS_SIZE) } },
+        bgpu_types.BindGroupLayoutEntry { binding: 9,
+            visibility: vertex_stage,
+            ty: .Buffer { ty: .Storage { read_only: true },
+                has_dynamic_offset: false,
+                min_binding_size: .Some(4u64) } },
+        bgpu_types.BindGroupLayoutEntry { binding: 10,
+            visibility: vertex_stage,
+            ty: .Buffer { ty: .Storage { read_only: true },
+                has_dynamic_offset: false,
+                min_binding_size:
+                    .Some(FACE_MORPH_ENTRY_SIZE) } },
     ])
+    let (mr_view, normal_view, ao_view) = gpu_map_views(device, scene)
     let group = device.create_bind_group(layout: group_layout, entries: [
         bgpu.BindGroupEntry { binding: 0,
             resource: .Buffer(bgpu.BufferBinding {
@@ -522,28 +1119,31 @@ pub fn gpu_render(scene: SceneDraw, w: u64, h: u64, frames: u64,
             resource: .Sampler(sampler) },
         bgpu.BindGroupEntry { binding: 4,
             resource: .TextureView(device.create_view(eye_tex)) },
+        bgpu.BindGroupEntry { binding: 5,
+            resource: .TextureView(mr_view) },
+        bgpu.BindGroupEntry { binding: 6,
+            resource: .TextureView(normal_view) },
+        bgpu.BindGroupEntry { binding: 7,
+            resource: .TextureView(ao_view) },
+        bgpu.BindGroupEntry { binding: 8,
+            resource: .Buffer(bgpu.BufferBinding {
+                buffer: morph_weights,
+                size: .Some(FACE_WEIGHTS_SIZE) }) },
+        bgpu.BindGroupEntry { binding: 9,
+            resource: .Buffer(bgpu.BufferBinding {
+                buffer: morph_ranges_buf, size: .None }) },
+        bgpu.BindGroupEntry { binding: 10,
+            resource: .Buffer(bgpu.BufferBinding {
+                buffer: morph_entries_buf, size: .None }) },
     ])
-    // Shadow map in its own group: binding it while it is the
-    // depth attachment is a usage conflict, so the shadow pipeline
-    // layout omits this group entirely.
-    let shadow_group_layout = device.create_bind_group_layout(entries: [
-        bgpu_types.BindGroupLayoutEntry { binding: 0,
-            visibility: fragment_stage,
-            ty: .Texture { multisampled: false, sample_type: .Depth,
-                view_dimension: .D2 } },
-        bgpu_types.BindGroupLayoutEntry { binding: 1,
-            visibility: fragment_stage, ty: .Sampler(.Comparison) },
-    ])
-    let shadow_group = device.create_bind_group(
-        layout: shadow_group_layout, entries: [
-            bgpu.BindGroupEntry { binding: 0,
-                resource: .TextureView(shadow_view) },
-            bgpu.BindGroupEntry { binding: 1,
-                resource: .Sampler(shadow_sampler) },
-        ])
+    // Shadow array + clustered lights in their own groups:
+    // binding the shadow array while a layer is the depth
+    // attachment is a usage conflict, so shadow pipelines
+    // omit groups 1/2 entirely.
     let layout = device.create_pipeline_layout(
         bind_group_layouts: [.Some(group_layout),
-            .Some(shadow_group_layout)])
+            .Some(shadow_group_layout),
+            .Some(lighting_layout)])
     let shadow_layout = device.create_pipeline_layout(
         bind_group_layouts: [.Some(group_layout)])
     let module = device.create_shader_module(source: .Wgsl(GPU_SHADER))
@@ -556,7 +1156,8 @@ pub fn gpu_render(scene: SceneDraw, w: u64, h: u64, frames: u64,
     }
     let attributes = bgpu.vertex_attributes([
         (0, .Float32x3), (1, .Float32x3), (2, .Float32x2),
-        (3, .Float32x4), (4, .Uint32x4), (5, .Float32x4)])
+        (3, .Float32x4), (4, .Uint32x4), (5, .Float32x4),
+        (6, .Float32x4)])
 
     let depth_state = bgpu_types.DepthStencilState {
         format: bgpu_types.TextureFormat.Depth32Float,
@@ -565,7 +1166,7 @@ pub fn gpu_render(scene: SceneDraw, w: u64, h: u64, frames: u64,
     let main_pipeline = device.create_render_pipeline(
         label: "atrium main", layout: .Some(layout),
         vertex: bgpu.VertexState { module: module,
-            entry_point: "vs_main", buffers: [.Some(.{ array_stride: 80, attributes: attributes })] },
+            entry_point: "vs_main", buffers: [.Some(.{ array_stride: GPU_VERTEX_SIZE, attributes: attributes })] },
         fragment: .Some(bgpu.FragmentState { module: module,
             entry_point: "fs_main",
             targets: [.Some(bgpu_types.ColorTargetState {
@@ -594,12 +1195,16 @@ pub fn gpu_render(scene: SceneDraw, w: u64, h: u64, frames: u64,
         depth_compare: .Some(.LessEqual),
         bias: bgpu_types.DepthBiasState {
             constant: 2, slope_scale: 2.0 } }
-    let shadow_pipeline = device.create_render_pipeline(
-        label: "atrium shadow", layout: .Some(shadow_layout),
-        vertex: bgpu.VertexState { module: module,
-            entry_point: "vs_shadow", buffers: [.Some(.{ array_stride: 80, attributes: attributes })] },
-        primitive: bgpu_types.PrimitiveState { cull_mode: .None },
-        depth_stencil: .Some(shadow_depth))
+    let shadow_pipelines = Vec.new<bgpu.RenderPipeline>()
+    for entry in ["vs_shadow0", "vs_shadow1", "vs_shadow2"] {
+        shadow_pipelines.push(device.create_render_pipeline(
+            label: "atrium shadow", layout: .Some(shadow_layout),
+            vertex: bgpu.VertexState { module: module,
+                entry_point: entry.clone(), buffers: [.Some(.{ array_stride: GPU_VERTEX_SIZE, attributes: attributes.clone() })] },
+            primitive: bgpu_types.PrimitiveState {
+                cull_mode: .None },
+            depth_stencil: .Some(shadow_depth.clone())))
+    }
 
     let size = bgpu_types.Extent3d { width: w.to_u32(),
         height: h.to_u32(), depth_or_array_layers: 1 }
@@ -643,6 +1248,9 @@ pub fn gpu_render(scene: SceneDraw, w: u64, h: u64, frames: u64,
     let encode_total: f64 = 0.0
     let wait_total: f64 = 0.0
     let draws: u64 = 0
+    let shadow_cache = shadow_cache_new()
+    let shadow_redraws_last: u64 = 0
+    let static_sig = lighting_static_sig(scene.set)
     for frame_i in 0..(warmup + timed_frames) {
         let t_frame = std.perf.now_ns()
         if crowd_n > 0u64 {
@@ -650,11 +1258,19 @@ pub fn gpu_render(scene: SceneDraw, w: u64, h: u64, frames: u64,
                 let t_anim = 0.5
                     + frame_i.to_f64() / 60.0
                 for i in 0..crowd_n {
-                    let (off, len) = joint_pose_bytes(
-                        mut crowd_prep, t_anim + crowd[i].phase)
-                    device.write_buffer(joints,
-                        i * GPU_MAX_JOINTS * 64u64,
-                        crowd_prep.cache_bytes[off..off + len])
+                    if !crowd[i].joints.is_empty() {
+                        // Anim-evaluated bytes (anim.blood).
+                        device.write_buffer(joints,
+                            i * GPU_MAX_JOINTS * 64u64,
+                            crowd[i].joints.view_of())
+                    } else {
+                        let (off, len) = joint_pose_bytes(
+                            mut crowd_prep,
+                            t_anim + crowd[i].phase)
+                        device.write_buffer(joints,
+                            i * GPU_MAX_JOINTS * 64u64,
+                            crowd_prep.cache_bytes[off..off + len])
+                    }
                 }
             }
         } else if frame_i < joint_frames.len() {
@@ -664,32 +1280,56 @@ pub fn gpu_render(scene: SceneDraw, w: u64, h: u64, frames: u64,
         let t_encode = std.perf.now_ns()
         let encoder = device.create_command_encoder()
         let frame_draws: u64 = 0
-        // Shadow pass: characters only (set casting is next slice).
-        if mesh.char_count > 0u64 {
+        // Cascade shadow passes per the cache plan: static
+        // set + dynamic characters redraw only where the
+        // plan says (stagger 1/2/4, sun/sig invalidation).
+        let dyn_mask = if crowd_n > 0u64 {
+            dynamic_cascade_mask(scene.eye, scene.target,
+                cascades, crowd)
+        } else if mesh.char_count > 0u64 { 1u64 } else { 0u64 }
+        let plan = shadow_cache_plan(mut shadow_cache,
+            frame_i, scene.lighting.sun_dir, cascades,
+            static_sig, dyn_mask)
+        shadow_redraws_last = 0u64
+        for cascade_i in 0..CASCADE_COUNT {
+            if !plan[cascade_i] { continue }
+            shadow_redraws_last = shadow_redraws_last + 1u64
             let pass = encoder.begin_render_pass(
                 color_attachments: [],
                 depth_stencil_attachment: .Some(
                     bgpu.RenderPassDepthStencilAttachment {
-                        view: shadow_view,
-                        depth_ops: .Some(bgpu_types.Operations {
-                            load: .Clear(1.0) }) }))
-            pass.set_pipeline(shadow_pipeline)
+                        view: shadow_layer_views[cascade_i],
+                        depth_ops: .Some(
+                            bgpu_types.Operations {
+                                load: .Clear(1.0) }) }))
+            pass.set_pipeline(shadow_pipelines[cascade_i])
             pass.set_vertex_buffer(0u32, vertex_buffer)
             pass.set_index_buffer(index_buffer, .Uint32)
-            if crowd_n > 0u64 {
-                for i in 0..crowd_n {
+            if mesh.set_count > 0u64 {
+                pass.set_bind_group(0u32, group, [0u32, 0u32, 0u32])
+                pass.draw_indexed(mesh.set_first..mesh.set_first + mesh.set_count)
+                frame_draws = frame_draws + 1u64
+            }
+            if mesh.char_count > 0u64 {
+                if crowd_n > 0u64 {
+                    for i in 0..crowd_n {
+                        pass.set_bind_group(0u32, group,
+                            [(GLOBALS_STRIDE
+                                * (i + 1u64)).to_u32(),
+                             (i * GPU_MAX_JOINTS
+                                * 64u64).to_u32(),
+                             (FACE_WEIGHTS_STRIDE
+                                * (i + 1u64)).to_u32()])
+                        pass.draw_indexed(mesh.char_first..mesh.char_first + mesh.char_count)
+                        frame_draws = frame_draws + 1u64
+                    }
+                } else {
                     pass.set_bind_group(0u32, group,
-                        [(GLOBALS_STRIDE * (i + 1u64)).to_u32(),
-                         (i * GPU_MAX_JOINTS * 64u64).to_u32()])
+                        [(GLOBALS_STRIDE * 2u64).to_u32(), 0u32,
+                         FACE_WEIGHTS_STRIDE.to_u32()])
                     pass.draw_indexed(mesh.char_first..mesh.char_first + mesh.char_count)
                     frame_draws = frame_draws + 1u64
                 }
-            } else {
-                pass.set_bind_group(0u32, group,
-                    [(GLOBALS_STRIDE * 2u64).to_u32(), 0u32])
-                pass.draw_indexed(
-                    mesh.char_first..mesh.char_first + mesh.char_count)
-                frame_draws = frame_draws + 1u64
             }
             pass.end(mut encoder)
         }
@@ -713,8 +1353,9 @@ pub fn gpu_render(scene: SceneDraw, w: u64, h: u64, frames: u64,
                     view: depth_view,
                     depth_ops: .Some(bgpu_types.Operations {
                         load: .Clear(1.0), store: .Discard }) }))
-        pass.set_bind_group(0u32, group, [0u32, 0u32])
+        pass.set_bind_group(0u32, group, [0u32, 0u32, 0u32])
         pass.set_bind_group(1u32, shadow_group)
+        pass.set_bind_group(2u32, lighting_group)
         pass.set_pipeline(sky_pipeline)
         pass.draw(0..3)
         frame_draws = frame_draws + 1u64
@@ -722,7 +1363,7 @@ pub fn gpu_render(scene: SceneDraw, w: u64, h: u64, frames: u64,
         pass.set_vertex_buffer(0u32, vertex_buffer)
         pass.set_index_buffer(index_buffer, .Uint32)
         if mesh.set_count > 0u64 {
-            pass.set_bind_group(0u32, group, [0u32, 0u32])
+            pass.set_bind_group(0u32, group, [0u32, 0u32, 0u32])
             pass.draw_indexed(mesh.set_first..mesh.set_first + mesh.set_count)
             frame_draws = frame_draws + 1u64
         }
@@ -731,7 +1372,7 @@ pub fn gpu_render(scene: SceneDraw, w: u64, h: u64, frames: u64,
             let ground_slot = if crowd_n > 0u64 { 0u64 }
                 else { GLOBALS_STRIDE }
             pass.set_bind_group(0u32, group,
-                [ground_slot.to_u32(), 0u32])
+                [ground_slot.to_u32(), 0u32, 0u32])
             pass.draw_indexed(
                 mesh.ground_first..mesh.ground_first + mesh.ground_count)
             frame_draws = frame_draws + 1u64
@@ -741,20 +1382,23 @@ pub fn gpu_render(scene: SceneDraw, w: u64, h: u64, frames: u64,
                 for i in 0..crowd_n {
                     pass.set_bind_group(0u32, group,
                         [(GLOBALS_STRIDE * (i + 1u64)).to_u32(),
-                         (i * GPU_MAX_JOINTS * 64u64).to_u32()])
+                         (i * GPU_MAX_JOINTS * 64u64).to_u32(),
+                         (FACE_WEIGHTS_STRIDE
+                            * (i + 1u64)).to_u32()])
                     pass.draw_indexed(mesh.char_first..mesh.char_first + mesh.char_count)
                     frame_draws = frame_draws + 1u64
                 }
             } else {
                 pass.set_bind_group(0u32, group,
-                    [(GLOBALS_STRIDE * 2u64).to_u32(), 0u32])
+                    [(GLOBALS_STRIDE * 2u64).to_u32(), 0u32,
+                     FACE_WEIGHTS_STRIDE.to_u32()])
                 pass.draw_indexed(
                     mesh.char_first..mesh.char_first + mesh.char_count)
                 frame_draws = frame_draws + 1u64
             }
         }
         if mesh.hair_count > 0u64 {
-            pass.set_bind_group(0u32, group, [0u32, 0u32])
+            pass.set_bind_group(0u32, group, [0u32, 0u32, 0u32])
             pass.draw_indexed(
                 mesh.hair_first..mesh.hair_first + mesh.hair_count)
             frame_draws = frame_draws + 1u64
@@ -817,10 +1461,13 @@ pub fn gpu_render(scene: SceneDraw, w: u64, h: u64, frames: u64,
         frame_ms: frame_total / timed_frames.to_f64(),
         readback_ms: readback_ms,
         joints: joint_count,
-        // Character triangles draw once in shadow + once per
-        // instance in main; set/ground/hair once.
-        tris: (mesh.set_count + mesh.ground_count + mesh.hair_count
-            + mesh.char_count * (inst_count + 1u64)) / 3u64,
+        // Last frame: main tris once + shadow tris per
+        // cascade redrawn that frame (cache/stagger aware).
+        tris: (mesh.set_count + mesh.ground_count
+            + mesh.hair_count
+            + mesh.char_count * inst_count
+            + (mesh.set_count + mesh.char_count * inst_count)
+                * shadow_redraws_last) / 3u64,
         draws: draws,
         joints_ms: joints_total / timed_frames.to_f64(),
         encode_ms: encode_total / timed_frames.to_f64(),
@@ -831,21 +1478,56 @@ pub fn gpu_render(scene: SceneDraw, w: u64, h: u64, frames: u64,
 const GPU_SHADER: str = "
 struct Globals {
     view_proj: mat4x4<f32>,
-    light_view_proj: mat4x4<f32>,
+    cascade0_vp: mat4x4<f32>,
+    cascade1_vp: mat4x4<f32>,
+    cascade2_vp: mat4x4<f32>,
     model: mat4x4<f32>,
     cam_pos: vec4<f32>,
     sky_top: vec4<f32>,
     sky_horizon: vec4<f32>,
     params: vec4<f32>,
     params2: vec4<f32>,
+    sun_dir: vec4<f32>,
+    sun_color: vec4<f32>,
+    ambient: vec4<f32>,
+    cascade_splits: vec4<f32>,
+    cascade_radii: vec4<f32>,
+    cam_fwd: vec4<f32>,
+    cam_right: vec4<f32>,
 };
 @group(0) @binding(0) var<uniform> g: Globals;
 @group(0) @binding(1) var<uniform> joints: array<mat4x4<f32>, 160>;
 @group(0) @binding(2) var albedo_tex: texture_2d<f32>;
 @group(0) @binding(3) var albedo_sampler: sampler;
 @group(0) @binding(4) var eye_tex: texture_2d<f32>;
-@group(1) @binding(0) var shadow_tex: texture_depth_2d;
+@group(0) @binding(5) var mr_tex: texture_2d<f32>;
+@group(0) @binding(6) var normal_tex: texture_2d<f32>;
+@group(0) @binding(7) var ao_tex: texture_2d<f32>;
+// Face morphs (docs/FACE-HAIR.md): weights uniform per
+// instance (params: enabled, count, char vertex base, 0),
+// transposed CSR ranges/entries in storage. Unmorphed draws
+// bind the disabled slot 0 and pay one branch.
+struct MorphWeights {
+    params: vec4<f32>,
+    w: array<vec4<f32>, 32>,
+};
+struct MorphEntry {
+    dpos: vec4<f32>,
+    dnrm: vec4<f32>,
+};
+@group(0) @binding(8) var<uniform> morph_weights: MorphWeights;
+@group(0) @binding(9) var<storage, read> morph_ranges: array<u32>;
+@group(0) @binding(10) var<storage, read> morph_entries: array<MorphEntry>;
+@group(1) @binding(0) var shadow_tex: texture_depth_2d_array;
 @group(1) @binding(1) var shadow_sampler: sampler_comparison;
+struct Light {
+    pos_radius: vec4<f32>,
+    color_intensity: vec4<f32>,
+    dir_cos_inner: vec4<f32>,
+    params: vec4<f32>,
+};
+@group(2) @binding(0) var<storage, read> lights: array<Light, 256>;
+@group(2) @binding(1) var<storage, read> cluster_data: array<u32, 112896>;
 
 struct VertexIn {
     @location(0) pos: vec3<f32>,
@@ -854,6 +1536,7 @@ struct VertexIn {
     @location(3) col: vec4<f32>,
     @location(4) joint_idx: vec4<u32>,
     @location(5) weights: vec4<f32>,
+    @location(6) pbr: vec4<f32>,
 };
 struct VertexOut {
     @builtin(position) clip: vec4<f32>,
@@ -861,14 +1544,54 @@ struct VertexOut {
     @location(1) nrm: vec3<f32>,
     @location(2) uv: vec2<f32>,
     @location(3) col: vec4<f32>,
-    @location(4) shadow_pos: vec4<f32>,
+    @location(4) pbr: vec4<f32>,
+    @location(5) view_z: f32,
 };
 
-fn skinned(v: VertexIn) -> vec4<f32> {
-    if (g.params.x < 0.5) {
-        return vec4<f32>(v.pos, 1.0);
+struct MorphOut {
+    pos: vec3<f32>,
+    nrm: vec3<f32>,
+};
+
+// Sparse morph apply in bind space (before skinning, glTF
+// order): only this vertex's CSR entries are visited, zero
+// weights skip their entry. vertex_index is the index-buffer
+// value; params.z is the character's base in the combined
+// mesh buffer.
+fn morphed(v: VertexIn, vid: u32) -> MorphOut {
+    var out: MorphOut;
+    out.pos = v.pos;
+    out.nrm = v.nrm;
+    if (morph_weights.params.x < 0.5) {
+        return out;
     }
-    let p = vec4<f32>(v.pos, 1.0);
+    let base = u32(morph_weights.params.z);
+    if (vid < base) {
+        return out;
+    }
+    let local = vid - base;
+    if (local + 1u >= arrayLength(&morph_ranges)) {
+        return out;
+    }
+    let begin = morph_ranges[local];
+    let end = morph_ranges[local + 1u];
+    for (var e = begin; e < end; e++) {
+        let entry = morph_entries[e];
+        let row = u32(entry.dpos.w);
+        let w = morph_weights.w[row / 4u][row % 4u];
+        if (w != 0.0) {
+            out.pos += w * entry.dpos.xyz;
+            out.nrm += w * entry.dnrm.xyz;
+        }
+    }
+    return out;
+}
+
+fn skinned(v: VertexIn, bind_pos: vec3<f32>) -> vec4<f32> {
+    if (g.params.x < 0.5) {
+        return vec4<f32>(bind_pos, 1.0);
+    }
+    let p = vec4<f32>(bind_pos, 1.0);
     var acc = vec4<f32>(0.0);
     var wsum = 0.0;
     for (var k = 0u; k < 4u; k++) {
@@ -884,39 +1607,53 @@ fn skinned(v: VertexIn) -> vec4<f32> {
     return p;
 }
 
-fn skinned_normal(v: VertexIn) -> vec3<f32> {
+fn skinned_normal(v: VertexIn, bind_nrm: vec3<f32>) -> vec3<f32> {
     if (g.params.x < 0.5) {
-        return v.nrm;
+        return bind_nrm;
     }
     var acc = vec3<f32>(0.0);
     for (var k = 0u; k < 4u; k++) {
         let w = v.weights[k];
         if (w > 0.0) {
             let m = joints[v.joint_idx[k]];
-            acc += w * (mat3x3<f32>(m[0].xyz, m[1].xyz, m[2].xyz) * v.nrm);
+            acc += w * (mat3x3<f32>(m[0].xyz, m[1].xyz, m[2].xyz) * bind_nrm);
         }
     }
     return acc;
 }
 
 @vertex
-fn vs_main(v: VertexIn) -> VertexOut {
-    let local = skinned(v);
+fn vs_main(v: VertexIn,
+    @builtin(vertex_index) vid: u32) -> VertexOut {
+    let m = morphed(v, vid);
+    let local = skinned(v, m.pos);
     let world = g.model * local;
     var out: VertexOut;
     out.clip = g.view_proj * world;
     out.world = world.xyz;
     let nm = mat3x3<f32>(g.model[0].xyz, g.model[1].xyz, g.model[2].xyz);
-    out.nrm = nm * skinned_normal(v);
+    out.nrm = nm * skinned_normal(v, m.nrm);
     out.uv = v.uv;
     out.col = v.col;
-    out.shadow_pos = g.light_view_proj * world;
+    out.pbr = v.pbr;
+    out.view_z = dot(world.xyz - g.cam_pos.xyz, g.cam_fwd.xyz);
     return out;
 }
 
 @vertex
-fn vs_shadow(v: VertexIn) -> @builtin(position) vec4<f32> {
-    return g.light_view_proj * g.model * skinned(v);
+fn vs_shadow0(v: VertexIn,
+    @builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
+    return g.cascade0_vp * g.model * skinned(v, morphed(v, vid).pos);
+}
+@vertex
+fn vs_shadow1(v: VertexIn,
+    @builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
+    return g.cascade1_vp * g.model * skinned(v, morphed(v, vid).pos);
+}
+@vertex
+fn vs_shadow2(v: VertexIn,
+    @builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
+    return g.cascade2_vp * g.model * skinned(v, morphed(v, vid).pos);
 }
 
 struct SkyOut {
@@ -940,15 +1677,56 @@ fn tonemap(c: vec3<f32>) -> vec3<f32> {
     return pow(aces, vec3<f32>(1.0 / 2.2));
 }
 
+fn sky_hash(p: vec3<f32>) -> f32 {
+    var q = fract(p * vec3<f32>(123.34, 456.21, 789.12));
+    q += dot(q, q + 45.32);
+    return fract(q.x * q.y * q.z);
+}
+
 @fragment
 fn fs_sky(v: SkyOut) -> @location(0) vec4<f32> {
     let t = 1.0 - v.uv.y;
     let s = t * t * (3.0 - 2.0 * t);
-    let c = mix(g.sky_top.rgb, g.sky_horizon.rgb, s);
+    var c = mix(g.sky_top.rgb, g.sky_horizon.rgb, s);
+    // View direction from camera basis (sun disc, stars).
+    let ndc = vec2<f32>(v.uv.x * 2.0 - 1.0, v.uv.y * 2.0 - 1.0);
+    let up = cross(g.cam_right.xyz, g.cam_fwd.xyz);
+    let dir = normalize(g.cam_fwd.xyz
+        + g.cam_right.xyz * ndc.x * g.cam_fwd.w * g.cam_right.w
+        + up * ndc.y * g.cam_fwd.w);
+    let sun_dot = dot(dir, g.sun_dir.xyz);
+    let day = g.params.z;
+    // Sun/moon disc + halo, tinted by the direct radiance.
+    let disc = smoothstep(0.9993, 0.9997, sun_dot);
+    let halo = pow(clamp(sun_dot, 0.0, 1.0), 220.0) * 0.35
+        + pow(clamp(sun_dot, 0.0, 1.0), 8.0) * 0.08;
+    c += g.sun_color.rgb * (disc * 1.6 + halo * (0.25 + day));
+    // Stars at night, cell-hash on direction.
+    let cell = floor(dir * 220.0);
+    let star = step(0.9985, sky_hash(cell))
+        * (1.0 - day) * smoothstep(0.02, 0.25, dir.y);
+    c += vec3<f32>(0.8, 0.85, 1.0) * star * 0.7;
     return vec4<f32>(tonemap(c), 1.0);
 }
 
-fn shadow_factor(shadow_pos: vec4<f32>) -> f32 {
+fn cascade_vp(layer: i32) -> mat4x4<f32> {
+    if (layer == 0) { return g.cascade0_vp; }
+    if (layer == 1) { return g.cascade1_vp; }
+    return g.cascade2_vp;
+}
+
+fn cascade_radius(layer: i32) -> f32 {
+    if (layer == 0) { return g.cascade_radii.x; }
+    if (layer == 1) { return g.cascade_radii.y; }
+    return g.cascade_radii.z;
+}
+
+fn shadow_cascade(layer: i32, world: vec3<f32>,
+    n: vec3<f32>) -> f32 {
+    // Normal offset ~1.5 texels kills acne on lit set tris.
+    let offset = n * cascade_radius(layer) * 0.0015;
+    let shadow_pos = cascade_vp(layer)
+        * vec4<f32>(world + offset, 1.0);
     if (shadow_pos.w <= 0.0) {
         return 1.0;
     }
@@ -961,29 +1739,217 @@ fn shadow_factor(shadow_pos: vec4<f32>) -> f32 {
     var sum = 0.0;
     for (var dy = -1; dy <= 1; dy++) {
         for (var dx = -1; dx <= 1; dx++) {
-            sum += textureSampleCompareLevel(shadow_tex, shadow_sampler,
-                uv + vec2<f32>(f32(dx), f32(dy)) * g.params.y, ndc.z);
+            sum += textureSampleCompareLevel(shadow_tex,
+                shadow_sampler,
+                uv + vec2<f32>(f32(dx), f32(dy)) * g.params.y,
+                layer, ndc.z);
         }
     }
     return sum / 9.0;
 }
 
-fn ggx_spec(n: vec3<f32>, v: vec3<f32>, l: vec3<f32>,
-    roughness: f32) -> f32 {
+// Cascade select by view depth, blended across the last
+// 10% before each split, faded out beyond the far split.
+fn shadow_factor(world: vec3<f32>, n: vec3<f32>,
+    view_z: f32) -> f32 {
+    let splits = g.cascade_splits.xyz;
+    var layer = 2;
+    if (view_z < splits.x) { layer = 0; }
+    else if (view_z < splits.y) { layer = 1; }
+    var factor = shadow_cascade(layer, world, n);
+    if (layer < 2) {
+        let split = select(splits.y, splits.x, layer == 0);
+        let blend = smoothstep(split * 0.9, split, view_z);
+        if (blend > 0.0) {
+            factor = mix(factor,
+                shadow_cascade(layer + 1, world, n), blend);
+        }
+    } else {
+        let fade = smoothstep(splits.z * 0.9, splits.z, view_z);
+        factor = mix(factor, 1.0, fade);
+    }
+    return factor;
+}
+
+// Metallic-roughness PBR (docs/PBR.md; CPU mirror in
+// pbr.blood pbr_brdf / pbr_env_color, energy-tested there).
+fn fresnel_schlick(cos_theta: f32, f0: vec3<f32>) -> vec3<f32> {
+    return f0 + (vec3<f32>(1.0) - f0)
+        * pow(1.0 - cos_theta, 5.0);
+}
+
+// GGX specular BRDF term D*G*F/(4*ndv*ndl), Smith Schlick-GGX
+// geometry, F0 tinted by metalness. Zero when back-facing.
+fn ggx_specular(n: vec3<f32>, v: vec3<f32>, l: vec3<f32>,
+    roughness: f32, f0: vec3<f32>) -> vec3<f32> {
+    let ndv = dot(n, v);
+    let ndl = dot(n, l);
+    if (ndv <= 0.0 || ndl <= 0.0) {
+        return vec3<f32>(0.0);
+    }
     let h = normalize(v + l);
-    let ndv = max(dot(n, v), 0.0);
-    let ndl = max(dot(n, l), 0.0);
-    let ndh = max(dot(n, h), 0.0);
-    let vdh = max(dot(v, h), 0.0);
-    let a = roughness * roughness;
-    let a2 = a * a;
+    let ndh = clamp(dot(n, h), 0.0, 1.0);
+    let vdh = clamp(dot(v, h), 0.0, 1.0);
+    let alpha = clamp(roughness, 0.045, 1.0);
+    let a2 = alpha * alpha * alpha * alpha;
     let denom = ndh * ndh * (a2 - 1.0) + 1.0;
     let d = a2 / (3.14159265 * denom * denom);
-    let k = a * 0.5;
+    let k = alpha * alpha * 0.5;
     let gv = ndv / (ndv * (1.0 - k) + k);
     let gl = ndl / (ndl * (1.0 - k) + k);
-    let f = 0.04 + 0.96 * pow(1.0 - vdh, 5.0);
-    return d * gv * gl * f / max(4.0 * ndv * ndl, 0.0001) * ndl;
+    let f = fresnel_schlick(vdh, f0);
+    return d * gv * gl * f / (4.0 * ndv * ndl);
+}
+
+// One directional light: (kd*albedo/pi + GGX) * radiance * ndl,
+// kd = (1-F)(1-metallic) so metals have no diffuse and
+// dielectrics keep theirs. Radiance is in the same units the
+// old wrap lighting summed to (key ~2.7 with the /pi diffuse).
+fn pbr_direct(albedo: vec3<f32>, metallic: f32,
+    roughness: f32, n: vec3<f32>, v: vec3<f32>, l: vec3<f32>,
+    radiance: vec3<f32>) -> vec3<f32> {
+    let ndl = dot(n, l);
+    if (ndl <= 0.0) {
+        return vec3<f32>(0.0);
+    }
+    let f0 = mix(vec3<f32>(0.04), albedo, metallic);
+    // kd attenuates by Fresnel at the view angle (see pbr.blood:
+    // half-vector Fresnel gains energy at grazing views).
+    let f_view = fresnel_schlick(clamp(dot(n, v), 0.0, 1.0), f0);
+    let kd = (vec3<f32>(1.0) - f_view) * (1.0 - metallic);
+    let brdf = kd * albedo / 3.14159265
+        + ggx_specular(n, v, l, roughness, f0);
+    return brdf * radiance * ndl;
+}
+
+// Procedural sky environment (IBL approximation): gradient sky
+// + ground bounce + sun lobe. Roughness blurs it the way a mip
+// chain would: the sun lobe widens/dims (power 1024 -> 5.7)
+// and the gradient pulls toward its average. No env texture,
+// no prefilter pass; a baked env probe replaces this later.
+fn env_color(dir: vec3<f32>, roughness: f32) -> vec3<f32> {
+    let t = clamp(dir.y, -1.0, 1.0);
+    var c = mix(g.sky_horizon.rgb * 0.55, g.sky_horizon.rgb,
+        smoothstep(-0.35, 0.08, t));
+    c = mix(c, g.sky_top.rgb, smoothstep(0.08, 0.75, t));
+    let s = clamp(dot(dir, g.sun_dir.xyz), 0.0, 1.0);
+    let power = exp2(10.0 - 7.5 * roughness);
+    let sun_peak = max(g.sun_color.r,
+        max(g.sun_color.g, g.sun_color.b));
+    let amp = mix(6.0, 0.35, roughness)
+        * clamp(sun_peak / 2.75, 0.03, 1.0);
+    c += (g.sun_color.rgb / max(sun_peak, 0.001))
+        * amp * pow(s, power);
+    let avg = (g.sky_top.rgb + g.sky_horizon.rgb) * 0.4;
+    return mix(c, avg, roughness * 0.35);
+}
+
+// Clustered point/spot/area lights (docs/LIGHTING.md):
+// froxel grid 16x9 tiles x 16 log depth slices (0.5..256 m),
+// CPU-assigned lists in storage buffers; the fragment reads
+// only its own cluster (cap 48). Mirrors lighting.blood
+// cluster_assign / light_attenuation / spot_factor /
+// area_light_factor. lit_set: baked-colour set diffuse only.
+fn clustered_lighting(world: vec3<f32>, n: vec3<f32>,
+    view: vec3<f32>, albedo: vec3<f32>, metallic: f32,
+    roughness: f32, view_z: f32, frag_xy: vec2<f32>,
+    lit_set: bool) -> vec3<f32> {
+    let tile = vec2<i32>(
+        clamp(i32(frag_xy.x / g.params2.z * 16.0), 0, 15),
+        clamp(i32(frag_xy.y / g.params2.w * 9.0), 0, 8));
+    let slice = clamp(i32(log2(max(view_z, 0.5) / 0.5)
+        / log2(256.0 / 0.5) * 16.0), 0, 15);
+    let cluster = (slice * 9 + tile.y) * 16 + tile.x;
+    let base = u32(cluster * 25);
+    let count = min(cluster_data[base], 48u);
+    var c = vec3<f32>(0.0);
+    for (var i = 0u; i < count; i++) {
+        let light = lights[cluster_data[base + 1u + i]];
+        let intensity = light.color_intensity.w;
+        if (intensity <= 0.0) { continue; }
+        let pos = light.pos_radius.xyz;
+        let radius = light.pos_radius.w;
+        var closest = pos;
+        var factor = 1.0;
+        let kind = light.params.x;
+        if (kind > 1.5) {
+            // LTC approx: closest rect point + form factor,
+            // roughness widens the rect (lighting.blood).
+            let ln = light.dir_cos_inner.xyz;
+            var tangent = cross(vec3<f32>(0.0, 1.0, 0.0), ln);
+            if (dot(tangent, tangent) < 0.001) {
+                tangent = cross(vec3<f32>(1.0, 0.0, 0.0), ln);
+            }
+            tangent = normalize(tangent);
+            let bitangent = cross(ln, tangent);
+            let grow = 1.0 + roughness * 1.5;
+            let hw = light.params.z * 0.5 * grow;
+            let hh = light.params.w * 0.5 * grow;
+            let rel = world - pos;
+            closest = pos
+                + tangent * clamp(dot(rel, tangent), -hw, hw)
+                + bitangent * clamp(dot(rel, bitangent),
+                    -hh, hh);
+            let to_p = world - closest;
+            let d = length(to_p);
+            if (d < 0.000001) {
+                factor = 1.0;
+            } else {
+                let facing = clamp(dot(to_p / d, ln),
+                    0.0, 1.0);
+                let area = light.params.z * light.params.w
+                    * grow * grow;
+                factor = facing * area
+                    / (area + 3.14159265 * d * d) * 3.14159265;
+            }
+        }
+        let to_light = closest - world;
+        let dist = length(to_light);
+        if (dist >= radius || dist < 0.000001) { continue; }
+        let l = to_light / dist;
+        if (kind > 0.5 && kind < 1.5) {
+            let cosang = dot(normalize(world - pos),
+                light.dir_cos_inner.xyz);
+            factor *= smoothstep(light.params.y,
+                light.dir_cos_inner.w, cosang);
+        }
+        let q = dist / radius;
+        let window = clamp(1.0 - q * q * q * q, 0.0, 1.0);
+        let att = window * window / (dist * dist + 1.0);
+        let radiance = light.color_intensity.rgb
+            * intensity * att * factor;
+        if (lit_set) {
+            c += albedo / 3.14159265 * radiance
+                * max(dot(n, l), 0.0);
+        } else {
+            c += pbr_direct(albedo, metallic, roughness,
+                n, view, l, radiance);
+        }
+    }
+    return c;
+}
+
+// Tangent-space normal perturb with a derivative cotangent
+// frame (no TANGENT attribute needed; glTF +Y green). Falls
+// back to the geometric normal where UV derivatives vanish.
+fn perturb_normal(n: vec3<f32>, world: vec3<f32>,
+    uv: vec2<f32>, map_rgb: vec3<f32>, scale: f32) -> vec3<f32> {
+    var tangent_n = map_rgb * 2.0 - 1.0;
+    tangent_n = vec3<f32>(tangent_n.xy * scale, tangent_n.z);
+    let dp1 = dpdx(world);
+    let dp2 = dpdy(world);
+    let duv1 = dpdx(uv);
+    let duv2 = dpdy(uv);
+    let dp2perp = cross(dp2, n);
+    let dp1perp = cross(n, dp1);
+    let t = dp2perp * duv1.x + dp1perp * duv2.x;
+    let b = dp2perp * duv1.y + dp1perp * duv2.y;
+    let invmax = inverseSqrt(max(dot(t, t), dot(b, b)));
+    if (!(invmax > 0.0) || invmax > 1.0e30) {
+        return n;
+    }
+    let frame = mat3x3<f32>(t * invmax, b * invmax, n);
+    return normalize(frame * tangent_n);
 }
 
 fn hash21(p: vec2<f32>) -> f32 {
@@ -1042,21 +2008,55 @@ fn eye_albedo(uv: vec2<f32>, tex: vec3<f32>) -> vec3<f32> {
     return mix(c, tex * 1.7, 0.10);
 }
 
-// Looks v3 hair: per-pixel strands instead of baked per-vertex
-// colour. The v2 slab was the baked Kajiya-Kay wash: the whole
-// fringe sat in the sheen band and rendered as one pale curtain.
-// Here the sheen is a narrow band, strands are angular stripes
-// with dark grooves (contrast faded by derivative at distance so
-// they do not shimmer), and groove pixels near the hem discard
-// so the bob edge breaks into strand tips. Strand direction is
-// down the head (cards hang); angle is about the placed centre.
-fn hair_shade(v: VertexOut, view: vec3<f32>) -> vec3<f32> {
+// Hair: per-pixel strands, groove stripes (contrast faded by
+// derivative at distance so they do not shimmer), hem teeth
+// discard so the bob edge breaks into strand tips. Shading:
+// anisotropic elliptical GGX primary (tight along the strand,
+// broad across it) + shifted Kajiya-Kay secondary + analytic
+// deep-opacity attenuation + forward scatter. CPU mirror in
+// looks.blood hair_specular_elliptical / hair_deep_opacity;
+// docs/FACE-HAIR.md. Strand direction is down the head (cards
+// hang); angle is about the placed centre.
+fn hair_specular_elliptical(n: vec3<f32>, tangent: vec3<f32>,
+    view: vec3<f32>, light: vec3<f32>) -> f32 {
+    let t = normalize(tangent - n * dot(tangent, n));
+    let b = cross(n, t);
+    let h = normalize(view + light);
+    let alpha_t = 0.16;
+    let alpha_b = 0.42;
+    let ht = dot(h, t) / alpha_t;
+    let hb = dot(h, b) / alpha_b;
+    let hn = dot(h, n);
+    let term = ht * ht + hb * hb + hn * hn;
+    let d = 1.0 / (3.14159265 * alpha_t * alpha_b * term * term);
+    let ndl = clamp(dot(n, light), 0.0, 1.0);
+    let ndv = clamp(dot(n, view), 0.0, 1.0);
+    let omc = 1.0 - clamp(dot(h, view), 0.0, 1.0);
+    let fres = 0.04 + 0.96 * omc * omc * omc * omc * omc;
+    return d * fres * ndl * (0.35 + 0.65 * ndv);
+}
+
+// Deep-opacity approximation: analytic layer count (root
+// dense, groove dense) + Beer-Lambert transmittance, folded
+// with the cascade shadow factor. Not a per-light opacity
+// map; see docs/FACE-HAIR.md for what it omits.
+fn hair_deep_opacity(root_t: f32, groove: f32, ndl: f32,
+    shadow: f32) -> f32 {
+    let layers = (1.0 - clamp(root_t, 0.0, 1.0)) * 3.0
+        + (1.0 - clamp(groove, 0.0, 1.0)) * 1.2;
+    let trans = exp(-0.42 * layers
+        * (0.35 + 0.65 * clamp(ndl, 0.0, 1.0)));
+    return clamp(0.22 + 0.78 * trans, 0.0, 1.0)
+        * (0.45 + 0.55 * clamp(shadow, 0.0, 1.0));
+}
+fn hair_shade(v: VertexOut, view: vec3<f32>,
+    frag_xy: vec2<f32>) -> vec3<f32> {
     // Card winding faces inward on parts of the bob (the fringe),
     // so the face normal must be flipped to the viewer or the
     // fresnel rim blows out blue and the key light vanishes.
     var n = normalize(v.nrm);
     if (dot(n, view) < 0.0) { n = -n; }
-    let key_dir = normalize(vec3<f32>(0.45, 0.75, 0.65));
+    let key_dir = g.sun_dir.xyz;
     let fill_dir = normalize(vec3<f32>(-0.65, 0.30, 0.60));
     let angle = atan2(v.world.x, v.world.z);
     let s = angle * 90.0 + sin(v.world.y * 36.0 + angle * 4.0) * 0.35;
@@ -1081,29 +2081,47 @@ fn hair_shade(v: VertexOut, view: vec3<f32>) -> vec3<f32> {
     let albedo = base * strand * baked;
     let k = clamp(dot(n, key_dir), 0.0, 1.0);
     let wrap = clamp((dot(n, key_dir) + 0.35) / 1.35, 0.0, 1.0);
-    let shadow = 0.45 + 0.55 * shadow_factor(v.shadow_pos);
-    var light = vec3<f32>(0.20, 0.21, 0.24);
-    light += vec3<f32>(0.98, 1.00, 1.02)
-        * (wrap * 0.38 + k * 0.32) * shadow;
-    light += vec3<f32>(0.20, 0.23, 0.29)
+    let shadow = 0.45 + 0.55
+        * shadow_factor(v.world, n, v.view_z);
+    // Root at the crown, tips at the hem (placed-space y).
+    let root_t = clamp((1.70 - v.world.y) / 0.38, 0.0, 1.0);
+    let deep = hair_deep_opacity(root_t, groove, k, shadow);
+    var light = g.ambient.rgb * 0.85
+        * (0.55 + 0.45 * deep);
+    light += g.sun_color.rgb * 0.36
+        * (wrap * 0.38 + k * 0.32) * shadow * deep;
+    light += g.sky_horizon.rgb * 0.24 * g.params.z
         * clamp(dot(n, fill_dir), 0.0, 1.0);
     var c = albedo * light;
-    // Kajiya-Kay sheen along the strand tangent (hanging down).
+    c += clustered_lighting(v.world, n, view, albedo, 0.0,
+        0.55, v.view_z, frag_xy, true);
+    // Elliptical GGX primary along the strand tangent
+    // (hanging down) + shifted Kajiya-Kay secondary. Narrow +
+    // weak: a broad band re-creates the pale fringe wash,
+    // since half is near-perpendicular to hanging strands
+    // across the whole fringe.
     var tangent = vec3<f32>(0.0, -1.0, 0.0)
         - n * dot(n, vec3<f32>(0.0, -1.0, 0.0));
     if (dot(tangent, tangent) < 0.001) {
         tangent = vec3<f32>(1.0, 0.0, 0.0);
     }
     tangent = normalize(tangent);
+    let spec = hair_specular_elliptical(n, tangent, view,
+        key_dir) * 2.4;
+    let shifted = normalize(tangent + n * 0.14);
     let half_v = normalize(view + key_dir);
-    let th = clamp(dot(tangent, half_v), -1.0, 1.0);
+    let th = clamp(dot(shifted, half_v), -1.0, 1.0);
     let sin_th = sqrt(max(1.0 - th * th, 0.0));
-    // Narrow + weak: a broad KK band re-creates the v2 pale
-    // fringe wash, since half is near-perpendicular to hanging
-    // strands across the whole fringe.
-    let band = pow(sin_th, 250.0) * 0.35 + pow(sin_th, 24.0) * 0.05;
-    c += vec3<f32>(1.0, 0.80, 0.58) * band * (0.25 + 0.75 * k)
-        * shadow * (0.55 + 0.45 * groove);
+    let kk = pow(sin_th, 18.0) * 0.10;
+    c += g.sun_color.rgb * 0.36 * (spec + kk)
+        * shadow * deep * (0.55 + 0.45 * groove);
+    // Forward scatter through the tips when the sun is behind
+    // the hair (deep-opacity transmittance, view-aligned).
+    let fwd = clamp(dot(view, -key_dir), 0.0, 1.0);
+    let glow = pow(fwd, 4.0) * (1.0 - deep)
+        * smoothstep(0.2, 0.9, root_t) * 0.35;
+    c += vec3<f32>(0.55, 0.30, 0.16) * glow
+        * g.sun_color.rgb * 0.36;
     // Cool fresnel rim: separates the silhouette from the backdrop.
     let fres = pow(1.0 - max(dot(n, view), 0.0), 5.0);
     c += vec3<f32>(0.035, 0.040, 0.055) * fres;
@@ -1111,8 +2129,9 @@ fn hair_shade(v: VertexOut, view: vec3<f32>) -> vec3<f32> {
 }
 
 @fragment
-fn fs_main(v: VertexOut) -> @location(0) vec4<f32> {
-    if (v.col.a > 4.5) {
+fn fs_main(v: VertexOut,
+    @builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
+    if (v.col.a > 4.5 && v.col.a < 7.5) {
         if (abs(v.col.a - 5.0 - g.params2.x) > 0.5) { discard; }
     }
     if (v.col.a > 1.5 && v.col.a < 2.5) {
@@ -1120,7 +2139,22 @@ fn fs_main(v: VertexOut) -> @location(0) vec4<f32> {
     }
     let view = normalize(g.cam_pos.xyz - v.world);
     if (v.col.a > 3.5 && v.col.a < 4.5) {
-        return vec4<f32>(tonemap(hair_shade(v, view)), 1.0);
+        return vec4<f32>(
+            tonemap(hair_shade(v, view, frag.xy)), 1.0);
+    }
+    if (v.col.a > 7.5) {
+        // Lit set: baked colour modulated by day/night +
+        // cascade shadow, plus clustered light pools.
+        var sn = normalize(v.nrm);
+        if (dot(sn, view) < 0.0) { sn = -sn; }
+        let day = g.params.z;
+        let sshadow = shadow_factor(v.world, sn, v.view_z);
+        var sc = v.col.rgb * mix(0.10, 1.0, day)
+            * (1.0 - (1.0 - sshadow) * 0.55 * day);
+        sc += v.col.rgb * g.ambient.rgb * 0.6 * (1.0 - day);
+        sc += clustered_lighting(v.world, sn, view,
+            v.col.rgb, 0.0, 0.92, v.view_z, frag.xy, true);
+        return vec4<f32>(tonemap(sc), 1.0);
     }
     let is_eye = v.col.a > 2.5 && v.col.a < 3.5;
     var albedo = v.col.rgb;
@@ -1130,20 +2164,45 @@ fn fs_main(v: VertexOut) -> @location(0) vec4<f32> {
     } else if (v.col.a > 0.5) {
         albedo = textureSample(albedo_tex, albedo_sampler, v.uv).rgb;
     }
+    // PBR params (pbr_pack): metallic, roughness with the MR-map
+    // gate in its sign, normal scale (0 = no map), AO strength
+    // (0 = no map). Factors multiply maps, glTF-style.
+    var metallic = clamp(v.pbr.x, 0.0, 1.0);
+    var roughness = v.pbr.y;
+    if (roughness < 0.0) {
+        roughness = -1.0 - roughness;
+        let mr = textureSample(mr_tex, albedo_sampler, v.uv);
+        roughness *= mr.g;
+        metallic *= mr.b;
+    }
+    roughness = clamp(roughness, 0.045, 1.0);
+    metallic = clamp(metallic, 0.0, 1.0);
+    var ao = 1.0;
+    if (v.pbr.w > 0.0) {
+        ao = mix(1.0,
+            textureSample(ao_tex, albedo_sampler, v.uv).r,
+            clamp(v.pbr.w, 0.0, 1.0));
+    }
     var n = normalize(v.nrm);
+    if (v.pbr.z > 0.0) {
+        n = perturb_normal(n, v.world, v.uv,
+            textureSample(normal_tex, albedo_sampler, v.uv).rgb,
+            v.pbr.z);
+    }
     // Skin detail (looks v3): procedural pore normal + grain on
     // skin-hued textured pixels only, faded out by UV derivative
     // when a pore cell drops below a pixel (full-body distance),
     // so it sharpens the close shot without shimmering far away.
+    // Skipped where an authored normal map already perturbs.
     var skinness = 0.0;
-    var roughness = g.params.z;
     if (!is_eye && v.col.a > 0.5) {
         skinness = smoothstep(0.03, 0.15, albedo.r - albedo.b)
-            * smoothstep(0.0, 0.04, albedo.r - albedo.g);
+            * smoothstep(0.0, 0.04, albedo.r - albedo.g)
+            * (1.0 - metallic);
         let p = v.uv * 1400.0;
         let fade = clamp(1.1 - fwidth(v.uv.x) * 1400.0, 0.0, 1.0)
             * skinness;
-        if (fade > 0.002) {
+        if (fade > 0.002 && v.pbr.z <= 0.0) {
             let gx = vnoise(p + vec2<f32>(1.3, 0.0))
                 - vnoise(p - vec2<f32>(1.3, 0.0));
             let gy = vnoise(p + vec2<f32>(0.0, 1.3))
@@ -1159,124 +2218,69 @@ fn fs_main(v: VertexOut) -> @location(0) vec4<f32> {
             albedo *= 1.0 - 0.025 * fade
                 * smoothstep(0.62, 0.92, vnoise(p * 3.1));
         }
-        roughness = mix(roughness, 0.40, skinness);
+        // Skin sheen: pull authored roughness toward the studio
+        // skin value, half strength (authored value still reads).
+        roughness = mix(roughness, 0.42, skinness * 0.5);
     }
-    // Key/fill/rim mirror shade_studio in scene.blood.
-    let key_dir = normalize(vec3<f32>(0.45, 0.75, 0.65));
+    if (is_eye) {
+        roughness = 0.07;
+        metallic = 0.0;
+    }
+    // Direct: sun (day/night state) + sky-tinted fill/rim +
+    // clustered point/spot/area. Env: probe ambient diffuse
+    // + procedural sky specular. AO on env only (glTF).
+    let key_dir = g.sun_dir.xyz;
     let fill_dir = normalize(vec3<f32>(-0.65, 0.30, 0.60));
     let rim_dir = normalize(vec3<f32>(-0.25, 0.55, -0.80));
+    let shadow = shadow_factor(v.world, n, v.view_z);
+    var c = pbr_direct(albedo, metallic, roughness, n, view,
+        key_dir, g.sun_color.rgb) * shadow;
+    c += pbr_direct(albedo, metallic, roughness, n, view,
+        fill_dir, g.sky_horizon.rgb
+            * (0.08 + 0.40 * g.params.z));
+    c += pbr_direct(albedo, metallic, roughness, n, view,
+        rim_dir, g.sky_horizon.rgb
+            * (0.06 + 0.34 * g.params.z));
+    c += clustered_lighting(v.world, n, view, albedo,
+        metallic, roughness, v.view_z, frag.xy, false);
+    // SSS wrap terminator tint, stronger on skin (retained v2;
+    // the only wrap left -- diffuse proper is Lambert in
+    // pbr_direct).
     let k = clamp(dot(n, key_dir), 0.0, 1.0);
     let wrap = clamp((dot(n, key_dir) + 0.35) / 1.35, 0.0, 1.0);
-    let f = clamp(dot(n, fill_dir), 0.0, 1.0);
-    let r = clamp(dot(n, rim_dir), 0.0, 1.0);
-    let shadow = shadow_factor(v.shadow_pos);
-    var light = vec3<f32>(0.22, 0.24, 0.28);
-    light += vec3<f32>(0.98, 1.00, 1.02) * (wrap * 0.50 + k * 0.42) * shadow;
-    // SSS wrap terminator tint, stronger on skin (retained v2).
-    light += vec3<f32>(0.30, 0.10, 0.05) * max(wrap - k, 0.0)
-        * shadow * (1.0 + 0.8 * skinness);
-    light += vec3<f32>(0.20, 0.23, 0.29) * f;
-    light += vec3<f32>(0.22, 0.24, 0.30) * r;
+    c += vec3<f32>(0.30, 0.10, 0.05) * albedo
+        * max(wrap - k, 0.0) * shadow * g.params.z
+        * (1.0 + 0.8 * skinness) * (1.0 - metallic);
+    // Environment: diffuse irradiance approx + specular env
+    // reflection, roughness-blurred (mip approximation).
+    let env_strength = g.params2.y;
+    let ndv = clamp(dot(n, view), 0.0, 1.0);
+    let f0 = mix(vec3<f32>(0.04), albedo, metallic);
+    let f_env = fresnel_schlick(ndv, f0);
+    let kd_env = (vec3<f32>(1.0) - f_env) * (1.0 - metallic);
+    c += kd_env * albedo * g.ambient.rgb * ao
+        * env_strength;
+    let refl = reflect(-view, n);
+    c += env_color(refl, roughness) * f_env
+        * (1.0 - roughness * 0.35) * ao * env_strength;
     if (is_eye) {
         // Sclera/iris readability floor: eyes must not fall into
         // the socket shadow at full-body distance. Pupil albedo
         // is ~0, so it stays black under the same lift.
-        light = max(light, vec3<f32>(0.62, 0.60, 0.58));
-    }
-    var c = albedo * light;
-    if (is_eye) {
+        c = max(c, albedo * 0.62);
         c += albedo * 0.14;
         // Catchlights: tight key glint + softer fill glint.
         c += vec3<f32>(0.95, 0.97, 1.00)
-            * ggx_spec(n, view, key_dir, 0.07) * 2.6 * shadow;
+            * ggx_specular(n, view, key_dir, 0.07,
+                vec3<f32>(0.04)) * k * 2.6 * shadow;
         c += vec3<f32>(0.85, 0.90, 1.00)
-            * ggx_spec(n, view, fill_dir, 0.14) * 0.7;
-    } else {
-        c += vec3<f32>(0.95, 0.97, 1.00)
-            * ggx_spec(n, view, key_dir, roughness) * shadow
-            * mix(1.0, 0.75, skinness);
+            * ggx_specular(n, view, fill_dir, 0.14,
+                vec3<f32>(0.04))
+            * clamp(dot(n, fill_dir), 0.0, 1.0) * 0.7;
     }
     return vec4<f32>(tonemap(c), 1.0);
 }
 
-// ---- Frame-time HUD (play only) --------------------------------
-// Separate bind group/pipeline; panel top-left, frame ms large,
-// fps small, rolling 64-frame graph. 3x5 bitmap digits in-shader.
-struct Hud {
-    a: vec4<f32>, // frame_ms, fps, width, height
-    times: array<vec4<f32>, 16>,
-};
-@group(0) @binding(0) var<uniform> hud: Hud;
-fn hud_digit(d: u32) -> u32 {
-    // 3x5 rows packed, bit (row*3+col), row 0 top.
-    if (d == 0u) { return 31599u; }
-    if (d == 1u) { return 29850u; }
-    if (d == 2u) { return 29671u; }
-    if (d == 3u) { return 31207u; }
-    if (d == 4u) { return 18925u; }
-    if (d == 5u) { return 31183u; }
-    if (d == 6u) { return 31695u; }
-    if (d == 7u) { return 9383u; }
-    if (d == 8u) { return 31727u; }
-    return 31215u;
-}
-fn hud_num(p: vec2<f32>, origin: vec2<f32>, scale: f32,
-    value: u32, digits: u32, dot_at: i32) -> bool {
-    let cell = vec2<f32>(4.0, 6.0) * scale;
-    let rel = p - origin;
-    if (rel.x < 0.0 || rel.y < 0.0) { return false; }
-    let idx = u32(rel.x / cell.x);
-    if (idx >= digits) { return false; }
-    let local = rel - vec2<f32>(f32(idx) * cell.x, 0.0);
-    let col = u32(local.x / scale);
-    let row = u32(local.y / scale);
-    if (col >= 3u || row >= 5u) { return false; }
-    var div = 1u;
-    for (var i = idx + 1u; i < digits; i++) { div *= 10u; }
-    if (i32(idx) == dot_at) {
-        return row == 4u && col == 1u;
-    }
-    var d = (value / div) % 10u;
-    if (dot_at >= 0 && i32(idx) > dot_at) {
-        d = (value / (div * 10u)) % 10u;
-    }
-    let bits = hud_digit(d);
-    return ((bits >> (row * 3u + col)) & 1u) == 1u;
-}
-@fragment
-fn fs_hud(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
-    let p = pos.xy;
-    let panel = vec2<f32>(380.0, 150.0);
-    if (p.x > panel.x || p.y > panel.y) {
-        return vec4<f32>(0.0);
-    }
-    var c = vec4<f32>(0.02, 0.03, 0.04, 0.72);
-    let ms10 = u32(clamp(hud.a.x, 0.0, 999.9) * 10.0);
-    // ms large: 4 cells incl dot, scale 8
-    if (hud_num(p, vec2<f32>(16.0, 14.0), 8.0, ms10, 5u, 3)) {
-        c = vec4<f32>(0.55, 1.0, 0.65, 1.0);
-    }
-    let fps = u32(clamp(hud.a.y, 0.0, 9999.0));
-    if (hud_num(p, vec2<f32>(16.0, 66.0), 4.0, fps, 4u, -1)) {
-        c = vec4<f32>(0.75, 0.85, 0.95, 1.0);
-    }
-    // Graph: 64 bars, baseline y=140, 33ms = full 44px height,
-    // 16.6ms guide line.
-    if (p.x >= 16.0 && p.x < 16.0 + 64.0 * 5.0
-        && p.y >= 92.0 && p.y <= 140.0) {
-        let i = u32((p.x - 16.0) / 5.0);
-        let t = hud.times[i / 4u][i % 4u];
-        let hgt = clamp(t / 33.0, 0.0, 1.0) * 44.0;
-        if (p.y >= 140.0 - hgt) {
-            c = vec4<f32>(0.35, 0.85, 0.55, 0.95);
-            if (t > 16.6) { c = vec4<f32>(0.95, 0.55, 0.30, 0.95); }
-        }
-        if (abs(p.y - (140.0 - 16.6 / 33.0 * 44.0)) < 1.0) {
-            c = vec4<f32>(0.9, 0.9, 0.9, 0.55);
-        }
-    }
-    return c;
-}
 "
 
 test "gpu mesh builder ranges add up" {
@@ -1295,13 +2299,239 @@ test "gpu mesh builder ranges add up" {
         character: .None,
         hair: Vec.new<Tri>(),
         outfit: 0u64,
+        lighting: lighting_default(),
     }
     let mesh = gpu_build_mesh(scene)
     assert mesh.set_count > 6000u64
     assert mesh.char_count == 0u64
     assert mesh.hair_count == 0u64
-    assert mesh.vertices.len() % 80u64 == 0u64
+    assert mesh.vertices.len() % GPU_VERTEX_SIZE == 0u64
+    // Globals uniform bytes fill exactly one stride slot.
+    let cascades = cascade_fit(scene.eye, scene.target,
+        scene.fov_deg, 16.0 / 9.0, scene.lighting.sun_dir,
+        scene.lighting.shadow_far)
+    let globals = globals_bytes(scene, 1920u64, 1080u64,
+        cascades, mat_identity(), 0.0)
+    assert globals.len() == GLOBALS_STRIDE
+    assert globals.len() == GLOBALS_SIZE
     assert mesh.indices.len() == mesh.set_count * 4u64
+    // No character: no morph ranges/entries, base past set.
+    assert mesh.morph_ranges.is_empty()
+    assert mesh.morph_entries.is_empty()
+    assert mesh.morph_entry_count == 0u64
+    assert mesh.char_vertex_base > 0u64
+}
+
+test "gpu morph transpose is vertex-major and complete" {
+    let model = face_demo_model()
+    // Give the demo model one tri so it draws as a character.
+    model.indices = [0u64, 1u64, 2u64]
+    model.tri_material = [0u64]
+    model.mat_colors.push(col(0.8, 0.6, 0.5))
+    let scene = studio_scene(move model, 0.0, 1u64, 0.0, false)
+    let mesh = gpu_build_mesh(scene)
+    // Ranges: (verts+1) u32, last = entry count, monotonic.
+    assert mesh.morph_ranges.len() == 13u64 * 4u64
+    let total = read_u32le(mesh.morph_ranges.view_of(),
+        12u64 * 4u64).to_u64()
+    assert total == mesh.morph_entry_count
+    assert total > 0u64
+    assert mesh.morph_entries.len()
+        == total * FACE_MORPH_ENTRY_SIZE
+    let prev: u64 = 0
+    for v in 0..13u64 {
+        let at = read_u32le(mesh.morph_ranges.view_of(),
+            v * 4u64).to_u64()
+        assert at >= prev
+        prev = at
+    }
+    // Every entry's row is a real morph row (< cap).
+    for e in 0..total {
+        let row = read_f32le(mesh.morph_entries.view_of(),
+            e * FACE_MORPH_ENTRY_SIZE + 12u64)
+        assert row >= 0.0 && row < 9.0
+    }
+}
+
+
+// Dynamic tris -> (vertex bytes, index bytes, tri count).
+// Mode 8 lit set (mode 2 when emissive-coloured), same as
+// static set triangles. Overflow truncates at DYN_TRI_MAX,
+// never overruns the buffer.
+pub fn dyn_tri_bytes(tris: Vec<Tri>) -> (Vec<u8>, Vec<u8>, u64) {
+    let verts = std.bytes.Bytes.new()
+    let idx = std.bytes.Bytes.new()
+    let no_joints = Vec.new<u64>()
+    let no_weights = Vec.new<f64>()
+    let n = std.num.min(tris.len(), DYN_TRI_MAX)
+    for i in 0..n {
+        let t = tris[i]
+        let nrm = vnorm(vcross(vsub(t.b, t.a), vsub(t.c, t.a)))
+        let mode = set_tri_mode(t)
+        push_vertex(mut verts, t.a, nrm, 0.0, 0.0, t.ca, mode,
+            no_joints, no_weights, 0u64, pbr_set())
+        push_vertex(mut verts, t.b, nrm, 0.0, 0.0, t.cb, mode,
+            no_joints, no_weights, 0u64, pbr_set())
+        push_vertex(mut verts, t.c, nrm, 0.0, 0.0, t.cc, mode,
+            no_joints, no_weights, 0u64, pbr_set())
+        for k in 0..3u64 {
+            idx.push_u32_le((i * 3u64 + k).to_u32())
+        }
+    }
+    (std.bytes.Bytes.into_vec(move verts),
+        std.bytes.Bytes.into_vec(move idx), n)
+}
+
+// ---- 3D-native UI quads (ui.blood, docs/UI.md) -----------------
+//
+// One SDF quad stream for screen overlay + world panels. The
+// vertex/uniform sizes are the contract constants from ui.blood
+// (UI_VERTEX_SIZE / UI_UNIFORM_SIZE), regression-asserted below:
+// the 272 B Globals drift must not repeat here.
+const UI_MAX_QUADS: u64 = 8192
+const UI_UNIFORM_STRIDE: u64 = 256
+const UI_BATCHES: u64 = 3 // world-tested, world-top, screen-top
+
+const UI_SHADER: str = "
+struct UiGlobals {
+    view_proj: mat4x4<f32>,
+    params: vec4<f32>,
+};
+@group(0) @binding(0) var<uniform> u: UiGlobals;
+struct UiIn {
+    @location(0) pos: vec3<f32>,
+    @location(1) a: vec2<f32>,
+    @location(2) b: vec2<f32>,
+    @location(3) col: vec4<f32>,
+    @location(4) border_col: vec4<f32>,
+    @location(5) misc: vec4<f32>,
+};
+struct UiOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) a: vec2<f32>,
+    @location(1) b: vec2<f32>,
+    @location(2) col: vec4<f32>,
+    @location(3) border_col: vec4<f32>,
+    @location(4) misc: vec4<f32>,
+};
+@vertex
+fn vs_ui(v: UiIn) -> UiOut {
+    var out: UiOut;
+    out.clip = u.view_proj * vec4<f32>(v.pos, 1.0);
+    out.a = v.a;
+    out.b = v.b;
+    out.col = v.col;
+    out.border_col = v.border_col;
+    out.misc = v.misc;
+    return out;
+}
+@fragment
+fn fs_ui(v: UiOut) -> @location(0) vec4<f32> {
+    var dist = 0.0;
+    if (v.misc.x < 0.5) {
+        // Rounded-rect SDF: a = pos in rect, b = rect size,
+        // misc.y = corner radius.
+        let half = v.b * 0.5;
+        let radius = min(v.misc.y, min(half.x, half.y));
+        let q = abs(v.a - half) - (half - vec2<f32>(radius));
+        dist = length(max(q, vec2<f32>(0.0)))
+            + min(max(q.x, q.y), 0.0) - radius;
+    } else {
+        // Text segment SDF: a = pos rel. segment start,
+        // b = segment vector, misc.w = stroke half-width.
+        // Exact distance = resolution-independent text at any
+        // world scale (the MSDF property, no atlas bake).
+        let ba = v.b;
+        let h = clamp(dot(v.a, ba) / max(dot(ba, ba), 0.000001),
+            0.0, 1.0);
+        dist = length(v.a - ba * h) - v.misc.w;
+    }
+    let aa = max(fwidth(dist), 0.0001);
+    let cover = 1.0 - smoothstep(-aa, aa, dist);
+    var rgb = clamp(v.col.rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+    var alpha = v.col.a * cover;
+    if (v.misc.x < 0.5 && v.misc.z > 0.0) {
+        // Border ring: inside edge within misc.z of the SDF edge.
+        let ring = smoothstep(-v.misc.z - aa, -v.misc.z + aa,
+            dist);
+        rgb = mix(rgb,
+            clamp(v.border_col.rgb, vec3<f32>(0.0),
+                vec3<f32>(1.0)), ring);
+        alpha = max(alpha, v.border_col.a * cover * ring);
+    }
+    if (alpha < 0.003) { discard; }
+    return vec4<f32>(rgb, alpha);
+}
+"
+
+// Batch order: 0 world depth-tested, 1 world always-on-top,
+// 2 screen overlay. Returns (vertex bytes, batch vertex counts).
+fn ui_vertex_bytes(placed: Vec<UiPlaced>)
+    -> (Vec<u8>, Vec<u64>) {
+    let out = std.bytes.Bytes.with_capacity(
+        UI_MAX_QUADS * 6u64 * UI_VERTEX_SIZE)
+    let counts = Vec.filled<u64>(UI_BATCHES, 0u64)
+    let quad_total: u64 = 0
+    for batch in 0..UI_BATCHES {
+        for pi in 0..placed.len() {
+            let surf = placed[pi].surface
+            let want = if surf.screen { 2u64 }
+                else if surf.depth == UI_DEPTH_TOP { 1u64 }
+                else { 0u64 }
+            if want != batch { continue }
+            let quads = placed[pi].draw.quads
+            for qi in 0..quads.len() {
+                if quad_total >= UI_MAX_QUADS { break }
+                let q = quads[qi]
+                // Two triangles, cull none: winding is free.
+                let corners = [0.0f64, 0.0, q.w, 0.0, q.w, q.h,
+                    0.0, 0.0, q.w, q.h, 0.0, q.h]
+                for ci in 0..6u64 {
+                    let cx = corners[ci * 2u64]
+                    let cy = corners[ci * 2u64 + 1u64]
+                    let wp = ui_surface_point(surf,
+                        q.x + cx, q.y + cy)
+                    gpu_push_f32(mut out, wp.x)
+                    gpu_push_f32(mut out, wp.y)
+                    gpu_push_f32(mut out, wp.z)
+                    if q.kind < 0.5 {
+                        gpu_push_f32(mut out, cx)
+                        gpu_push_f32(mut out, cy)
+                        gpu_push_f32(mut out, q.w)
+                        gpu_push_f32(mut out, q.h)
+                    } else {
+                        gpu_push_f32(mut out, cx - q.ax)
+                        gpu_push_f32(mut out, cy - q.ay)
+                        gpu_push_f32(mut out, q.bx)
+                        gpu_push_f32(mut out, q.by)
+                    }
+                    gpu_push_f32(mut out, q.r)
+                    gpu_push_f32(mut out, q.g)
+                    gpu_push_f32(mut out, q.b)
+                    gpu_push_f32(mut out, q.a)
+                    gpu_push_f32(mut out, q.bd_r)
+                    gpu_push_f32(mut out, q.bd_g)
+                    gpu_push_f32(mut out, q.bd_b)
+                    gpu_push_f32(mut out, q.bd_a)
+                    gpu_push_f32(mut out, q.kind)
+                    gpu_push_f32(mut out, q.radius)
+                    gpu_push_f32(mut out, q.border)
+                    gpu_push_f32(mut out, q.halfwidth)
+                }
+                quad_total = quad_total + 1u64
+                counts[batch] = counts[batch] + 6u64
+            }
+        }
+    }
+    (std.bytes.Bytes.into_vec(move out), counts)
+}
+
+fn ui_uniform_bytes(view_proj: Mat4) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(UI_UNIFORM_STRIDE)
+    push_mat(mut out, view_proj)
+    for _i in 0..4u64 { gpu_push_f32(mut out, 0.0) }
+    while out.len() < UI_UNIFORM_STRIDE { out.push_byte(0u8) }
+    std.bytes.Bytes.into_vec(move out)
 }
 
 // ---- Window present session (play verb) --------------------------
@@ -1312,8 +2542,9 @@ test "gpu mesh builder ranges add up" {
 // unlit mode) plus NPC characters: same crowd dynamic-offset
 // windows as bench-gpu-crowd (one globals slot + one 160-joint
 // window per NPC, selected per draw), joints evaluated per
-// frame from each NPC's phase. No shadow pass in play yet
-// (1x1 stand-in shadow texture; NPCs cast nothing). The
+// frame from each NPC's phase. Cascade shadows (static set
+// + NPCs, cache/stagger plan) and clustered lights run
+// every frame; assignment/upload are cache-keyed. The
 // surface is made from raw Xlib handles (window.blood owns the
 // window; bgpu has no window package vendored). Non-sRGB surface format preferred:
 // the shader already tonemaps+gammas like the software path.
@@ -1332,16 +2563,38 @@ pub linear struct GpuPlay {
     globals: bgpu.Buffer
     group: bgpu.BindGroup
     shadow_group: bgpu.BindGroup
+    shadow_layer_views: Vec<bgpu.TextureView>
+    shadow_pipelines: Vec<bgpu.RenderPipeline>
+    lighting_group: bgpu.BindGroup
+    lights_buf: bgpu.Buffer
+    cluster_buf: bgpu.Buffer
+    shadow_cache: ShadowCache
+    frame_no: u64
+    lights_sig: u64
+    cluster_key: u64
+    pub shadow_redraws: u64
+    pub shadow_skips: u64
+    pub light_assign_ms: f64
     main_pipeline: bgpu.RenderPipeline
     sky_pipeline: bgpu.RenderPipeline
-    hud_buffer: bgpu.Buffer
-    hud_group: bgpu.BindGroup
-    hud_pipeline: bgpu.RenderPipeline
+    ui_uniform: bgpu.Buffer
+    ui_group: bgpu.BindGroup
+    ui_pipeline_tested: bgpu.RenderPipeline
+    ui_pipeline_top: bgpu.RenderPipeline
+    ui_vertices: bgpu.Buffer
+    dyn_vertices: bgpu.Buffer
+    dyn_indices: bgpu.Buffer
     pub present_label: str
     msaa_view: Option<bgpu.TextureView>
     depth_view: bgpu.TextureView
     joints: bgpu.Buffer
     joint_prep: JointPrep
+    // Morph weights uniform + change-only upload cache +
+    // character vertex base (rebuild_set moves it; the next
+    // frame's bytes differ and re-upload automatically).
+    morph_weights: bgpu.Buffer
+    morph_last: Vec<Vec<u8>>
+    char_vertex_base: u64
     set_first: u64
     set_count: u64
     char_first: u64
@@ -1476,6 +2729,14 @@ pub fn gpu_play_open(move scene: SceneDraw, display: u64, window: u64,
             | bgpu_types.BufferUsages.COPY_DST)
     device.write_buffer(joints, 0u64,
         identity_joints_bytes(joints_slots))
+    // Morph buffers: slot 0 disabled + one weights slot per
+    // instance (npc_count already includes the player body).
+    let (morph_weights, morph_ranges_buf, morph_entries_buf) =
+        morph_buffers(device, mesh, npc_count + 1u64)
+    let morph_last = Vec.new<Vec<u8>>()
+    for _i in 0..(npc_count + 1u64) {
+        morph_last.push(Vec.new<u8>())
+    }
     // Albedo: the character texture when NPCs are in scene
     // (gpu_texture_rgba falls back to 1x1 white without one;
     // set triangles never sample it either way).
@@ -1544,7 +2805,38 @@ pub fn gpu_play_open(move scene: SceneDraw, display: u64, window: u64,
             ty: .Texture { multisampled: false,
                 sample_type: .Float { filterable: true },
                 view_dimension: .D2 } },
+        bgpu_types.BindGroupLayoutEntry { binding: 5,
+            visibility: fragment_stage,
+            ty: .Texture { multisampled: false,
+                sample_type: .Float { filterable: true },
+                view_dimension: .D2 } },
+        bgpu_types.BindGroupLayoutEntry { binding: 6,
+            visibility: fragment_stage,
+            ty: .Texture { multisampled: false,
+                sample_type: .Float { filterable: true },
+                view_dimension: .D2 } },
+        bgpu_types.BindGroupLayoutEntry { binding: 7,
+            visibility: fragment_stage,
+            ty: .Texture { multisampled: false,
+                sample_type: .Float { filterable: true },
+                view_dimension: .D2 } },
+        bgpu_types.BindGroupLayoutEntry { binding: 8,
+            visibility: vertex_stage,
+            ty: .Buffer { ty: .Uniform, has_dynamic_offset: true,
+                min_binding_size: .Some(FACE_WEIGHTS_SIZE) } },
+        bgpu_types.BindGroupLayoutEntry { binding: 9,
+            visibility: vertex_stage,
+            ty: .Buffer { ty: .Storage { read_only: true },
+                has_dynamic_offset: false,
+                min_binding_size: .Some(4u64) } },
+        bgpu_types.BindGroupLayoutEntry { binding: 10,
+            visibility: vertex_stage,
+            ty: .Buffer { ty: .Storage { read_only: true },
+                has_dynamic_offset: false,
+                min_binding_size:
+                    .Some(FACE_MORPH_ENTRY_SIZE) } },
     ])
+    let (mr_view, normal_view, ao_view) = gpu_map_views(device, scene)
     let group = device.create_bind_group(layout: group_layout,
         entries: [
             bgpu.BindGroupEntry { binding: 0,
@@ -1560,37 +2852,33 @@ pub fn gpu_play_open(move scene: SceneDraw, display: u64, window: u64,
                 resource: .Sampler(sampler) },
             bgpu.BindGroupEntry { binding: 4,
                 resource: .TextureView(device.create_view(eye_tex)) },
+            bgpu.BindGroupEntry { binding: 5,
+                resource: .TextureView(mr_view) },
+            bgpu.BindGroupEntry { binding: 6,
+                resource: .TextureView(normal_view) },
+            bgpu.BindGroupEntry { binding: 7,
+                resource: .TextureView(ao_view) },
+            bgpu.BindGroupEntry { binding: 8,
+                resource: .Buffer(bgpu.BufferBinding {
+                    buffer: morph_weights,
+                    size: .Some(FACE_WEIGHTS_SIZE) }) },
+            bgpu.BindGroupEntry { binding: 9,
+                resource: .Buffer(bgpu.BufferBinding {
+                    buffer: morph_ranges_buf, size: .None }) },
+            bgpu.BindGroupEntry { binding: 10,
+                resource: .Buffer(bgpu.BufferBinding {
+                    buffer: morph_entries_buf, size: .None }) },
         ])
-    let shadow_tex = device.create_texture(label: "play shadow",
-        size: bgpu_types.Extent3d { width: 1, height: 1,
-            depth_or_array_layers: 1 },
-        format: bgpu_types.TextureFormat.Depth32Float,
-        usage: bgpu_types.TextureUsages.RENDER_ATTACHMENT
-            | bgpu_types.TextureUsages.TEXTURE_BINDING)
-    let shadow_sampler = device.create_sampler(
-        label: "play shadow sampler", mag_filter: .Linear,
-        min_filter: .Linear, compare: .Some(.LessEqual))
-    let shadow_group_layout = device.create_bind_group_layout(
-        entries: [
-            bgpu_types.BindGroupLayoutEntry { binding: 0,
-                visibility: fragment_stage,
-                ty: .Texture { multisampled: false,
-                    sample_type: .Depth, view_dimension: .D2 } },
-            bgpu_types.BindGroupLayoutEntry { binding: 1,
-                visibility: fragment_stage,
-                ty: .Sampler(.Comparison) },
-        ])
-    let shadow_group = device.create_bind_group(
-        layout: shadow_group_layout, entries: [
-            bgpu.BindGroupEntry { binding: 0,
-                resource: .TextureView(
-                    device.create_view(shadow_tex)) },
-            bgpu.BindGroupEntry { binding: 1,
-                resource: .Sampler(shadow_sampler) },
-        ])
+    let (_shadow_array_view, shadow_layer_views,
+        shadow_group_layout, shadow_group) = shadow_array(device)
+    let (lights_buf, cluster_buf, lighting_layout,
+        lighting_group) = lighting_buffers(device)
     let layout = device.create_pipeline_layout(
         bind_group_layouts: [.Some(group_layout),
-            .Some(shadow_group_layout)])
+            .Some(shadow_group_layout),
+            .Some(lighting_layout)])
+    let shadow_layout = device.create_pipeline_layout(
+        bind_group_layouts: [.Some(group_layout)])
     let module = device.create_shader_module(
         source: .Wgsl(GPU_SHADER))
     let compilation = device.get_compilation_info(module)
@@ -1602,7 +2890,8 @@ pub fn gpu_play_open(move scene: SceneDraw, display: u64, window: u64,
     }
     let attributes = bgpu.vertex_attributes([
         (0, .Float32x3), (1, .Float32x3), (2, .Float32x2),
-        (3, .Float32x4), (4, .Uint32x4), (5, .Float32x4)])
+        (3, .Float32x4), (4, .Uint32x4), (5, .Float32x4),
+        (6, .Float32x4)])
     let depth_state = bgpu_types.DepthStencilState {
         format: bgpu_types.TextureFormat.Depth32Float,
         depth_write_enabled: .Some(true),
@@ -1611,7 +2900,7 @@ pub fn gpu_play_open(move scene: SceneDraw, display: u64, window: u64,
         label: "play main", layout: .Some(layout),
         vertex: bgpu.VertexState { module: module,
             entry_point: "vs_main",
-            buffers: [.Some(.{ array_stride: 80,
+            buffers: [.Some(.{ array_stride: GPU_VERTEX_SIZE,
                 attributes: attributes })] },
         fragment: .Some(bgpu.FragmentState { module: module,
             entry_point: "fs_main",
@@ -1634,46 +2923,118 @@ pub fn gpu_play_open(move scene: SceneDraw, display: u64, window: u64,
                 format: format })] }),
         depth_stencil: .Some(sky_depth),
         multisample: bgpu_types.MultisampleState { count: msaa })
-    // HUD: own uniform (272 B) + pipeline, alpha-blended,
-    // depth Always/no-write, drawn last in the same pass.
-    let hud_buffer = device.create_buffer(size: 272u64,
+    let shadow_depth = bgpu_types.DepthStencilState {
+        format: bgpu_types.TextureFormat.Depth32Float,
+        depth_write_enabled: .Some(true),
+        depth_compare: .Some(.LessEqual),
+        bias: bgpu_types.DepthBiasState {
+            constant: 2, slope_scale: 2.0 } }
+    let shadow_pipelines = Vec.new<bgpu.RenderPipeline>()
+    for entry in ["vs_shadow0", "vs_shadow1", "vs_shadow2"] {
+        shadow_pipelines.push(device.create_render_pipeline(
+            label: "play shadow", layout: .Some(shadow_layout),
+            vertex: bgpu.VertexState { module: module,
+                entry_point: entry.clone(), buffers: [.Some(.{ array_stride: GPU_VERTEX_SIZE, attributes: attributes.clone() })] },
+            primitive: bgpu_types.PrimitiveState {
+                cull_mode: .None },
+            depth_stencil: .Some(shadow_depth.clone())))
+    }
+    // UI: one SDF quad stream (ui.blood). Uniform has 3
+    // dynamic-offset slots (world-tested / world-top / screen),
+    // each UI_UNIFORM_SIZE inside a 256 B stride; vertex buffer
+    // is a fixed-capacity dynamic stream rewritten per frame.
+    let ui_uniform = device.create_buffer(
+        size: UI_UNIFORM_STRIDE * UI_BATCHES,
         usage: bgpu_types.BufferUsages.UNIFORM
             | bgpu_types.BufferUsages.COPY_DST)
-    let hud_layout = device.create_bind_group_layout(entries: [
+    let ui_layout = device.create_bind_group_layout(entries: [
         bgpu_types.BindGroupLayoutEntry { binding: 0,
-            visibility: fragment_stage,
+            visibility: vertex_stage | fragment_stage,
             ty: .Buffer { ty: .Uniform,
-                has_dynamic_offset: false,
-                min_binding_size: .Some(272u64) } }])
-    let hud_group = device.create_bind_group(layout: hud_layout,
+                has_dynamic_offset: true,
+                min_binding_size: .Some(UI_UNIFORM_SIZE) } }])
+    let ui_group = device.create_bind_group(layout: ui_layout,
         entries: [bgpu.BindGroupEntry { binding: 0,
             resource: .Buffer(bgpu.BufferBinding {
-                buffer: hud_buffer, size: .Some(272u64) }) }])
-    let hud_pipe_layout = device.create_pipeline_layout(
-        bind_group_layouts: [.Some(hud_layout)])
-    let hud_depth = bgpu_types.DepthStencilState {
+                buffer: ui_uniform,
+                size: .Some(UI_UNIFORM_SIZE) }) }])
+    let ui_pipe_layout = device.create_pipeline_layout(
+        bind_group_layouts: [.Some(ui_layout)])
+    let ui_module = device.create_shader_module(
+        source: .Wgsl(UI_SHADER))
+    let ui_compilation = device.get_compilation_info(ui_module)
+    for message in ui_compilation.messages {
+        if message.message_type is .Error {
+            fail bgpu.Error { kind: .Validation,
+                message: "ui shader: ${message.message}" }
+        }
+    }
+    let ui_attributes = bgpu.vertex_attributes([
+        (0, .Float32x3), (1, .Float32x2), (2, .Float32x2),
+        (3, .Float32x4), (4, .Float32x4), (5, .Float32x4)])
+    let ui_blend = bgpu_types.ColorTargetState {
+        format: format,
+        blend: .Some(bgpu_types.BlendState {
+            color: bgpu_types.BlendComponent {
+                src_factor: .SrcAlpha,
+                dst_factor: .OneMinusSrcAlpha,
+                operation: .Add },
+            alpha: bgpu_types.BlendComponent {
+                src_factor: .One,
+                dst_factor: .OneMinusSrcAlpha,
+                operation: .Add } }) }
+    let ui_depth_tested = bgpu_types.DepthStencilState {
+        format: bgpu_types.TextureFormat.Depth32Float,
+        depth_write_enabled: .Some(false),
+        depth_compare: .Some(.LessEqual) }
+    let ui_pipeline_tested = device.create_render_pipeline(
+        label: "ui world tested",
+        layout: .Some(ui_pipe_layout),
+        vertex: bgpu.VertexState { module: ui_module,
+            entry_point: "vs_ui",
+            buffers: [.Some(.{ array_stride: UI_VERTEX_SIZE,
+                attributes: ui_attributes })] },
+        fragment: .Some(bgpu.FragmentState { module: ui_module,
+            entry_point: "fs_ui",
+            targets: [.Some(ui_blend.clone())] }),
+        primitive: bgpu_types.PrimitiveState {
+            cull_mode: .None },
+        depth_stencil: .Some(ui_depth_tested),
+        multisample: bgpu_types.MultisampleState { count: msaa })
+    let ui_depth_top = bgpu_types.DepthStencilState {
         format: bgpu_types.TextureFormat.Depth32Float,
         depth_write_enabled: .Some(false),
         depth_compare: .Some(.Always) }
-    let hud_pipeline = device.create_render_pipeline(
-        label: "play hud", layout: .Some(hud_pipe_layout),
-        vertex: bgpu.VertexState { module: module,
-            entry_point: "vs_sky", buffers: [] },
-        fragment: .Some(bgpu.FragmentState { module: module,
-            entry_point: "fs_hud",
-            targets: [.Some(bgpu_types.ColorTargetState {
-                format: format,
-                blend: .Some(bgpu_types.BlendState {
-                    color: bgpu_types.BlendComponent {
-                        src_factor: .SrcAlpha,
-                        dst_factor: .OneMinusSrcAlpha,
-                        operation: .Add },
-                    alpha: bgpu_types.BlendComponent {
-                        src_factor: .One,
-                        dst_factor: .OneMinusSrcAlpha,
-                        operation: .Add } }) })] }),
-        depth_stencil: .Some(hud_depth),
+    let ui_pipeline_top = device.create_render_pipeline(
+        label: "ui always top",
+        layout: .Some(ui_pipe_layout),
+        vertex: bgpu.VertexState { module: ui_module,
+            entry_point: "vs_ui",
+            buffers: [.Some(.{ array_stride: UI_VERTEX_SIZE,
+                attributes: ui_attributes.clone() })] },
+        fragment: .Some(bgpu.FragmentState { module: ui_module,
+            entry_point: "fs_ui",
+            targets: [.Some(ui_blend)] }),
+        primitive: bgpu_types.PrimitiveState {
+            cull_mode: .None },
+        depth_stencil: .Some(ui_depth_top),
         multisample: bgpu_types.MultisampleState { count: msaa })
+    let ui_vertices = device.create_buffer(
+        label: "ui quad stream",
+        size: UI_MAX_QUADS * 6u64 * UI_VERTEX_SIZE,
+        usage: bgpu_types.BufferUsages.VERTEX
+            | bgpu_types.BufferUsages.COPY_DST)
+    // Dynamic pawn-prop tris (chairs/bed/cart), per-frame stream.
+    let dyn_vertices = device.create_buffer(
+        label: "dyn tri stream",
+        size: DYN_TRI_MAX * 3u64 * DYN_TRI_VERTEX_SIZE,
+        usage: bgpu_types.BufferUsages.VERTEX
+            | bgpu_types.BufferUsages.COPY_DST)
+    let dyn_indices = device.create_buffer(
+        label: "dyn tri indices",
+        size: DYN_TRI_MAX * 3u64 * DYN_TRI_INDEX_SIZE,
+        usage: bgpu_types.BufferUsages.INDEX
+            | bgpu_types.BufferUsages.COPY_DST)
     let (msaa_view, depth_view) = gpu_play_targets(device, format,
         msaa, w, h)
     // Shared quantised pose cache for the NPC clip (joints.blood),
@@ -1681,18 +3042,35 @@ pub fn gpu_play_open(move scene: SceneDraw, display: u64, window: u64,
     let joint_prep = if scene.character is .Some(ch) {
         joint_prep(ch.model)
     } else { joint_prep_empty() }
+    scene.lighting.static_sig = lighting_static_sig(scene.set)
     GpuPlay {
         instance: move instance, adapter: move adapter,
         device: move device, surface: move surface,
         scene: scene, format: format, msaa: msaa, w: w, h: h,
         vertex_buffer: vertex_buffer, index_buffer: index_buffer,
         globals: globals, group: group,
-        shadow_group: shadow_group, main_pipeline: main_pipeline,
-        sky_pipeline: sky_pipeline, hud_buffer: hud_buffer,
-        hud_group: hud_group, hud_pipeline: hud_pipeline,
+        shadow_group: shadow_group,
+        shadow_layer_views: shadow_layer_views,
+        shadow_pipelines: shadow_pipelines,
+        lighting_group: lighting_group,
+        lights_buf: lights_buf, cluster_buf: cluster_buf,
+        shadow_cache: shadow_cache_new(), frame_no: 0u64,
+        lights_sig: 0u64, cluster_key: 0u64,
+        shadow_redraws: 0u64, shadow_skips: 0u64,
+        light_assign_ms: 0.0,
+        main_pipeline: main_pipeline,
+        sky_pipeline: sky_pipeline, ui_uniform: ui_uniform,
+        ui_group: ui_group,
+        ui_pipeline_tested: ui_pipeline_tested,
+        ui_pipeline_top: ui_pipeline_top,
+        ui_vertices: ui_vertices,
+        dyn_vertices: dyn_vertices,
+        dyn_indices: dyn_indices,
         present_label: present_label, msaa_view: msaa_view,
         depth_view: depth_view, joints: joints,
         joint_prep: joint_prep,
+        morph_weights: morph_weights, morph_last: morph_last,
+        char_vertex_base: mesh.char_vertex_base,
         set_first: mesh.set_first,
         char_first: mesh.char_first,
         char_count: mesh.char_count, npc_count: npc_count,
@@ -1725,8 +3103,8 @@ pub fn gpu_play_resize(mut g: GpuPlay, w: u64, h: u64)
 // One presented frame. Surface hiccups (timeout/occluded/
 // outdated) skip or reconfigure; they never kill the loop.
 pub fn gpu_play_frame(mut g: GpuPlay, eye: V3, target: V3,
-    frame_ms: f64, times: Vec<f64>,
-    instances: Vec<CrowdInstance>)
+    placed: Vec<UiPlaced>,
+    instances: Vec<CrowdInstance>, dyn_tris: Vec<Tri>)
     needs { bgpu.Gpu, std.Log } {
     let acquired = try {
         g.surface.get_current_texture(g.device)?
@@ -1740,10 +3118,37 @@ pub fn gpu_play_frame(mut g: GpuPlay, eye: V3, target: V3,
         }
     }
     let frame = acquired
+    // Lighting per frame: cascades fit the camera; clustered
+    // assignment + uploads only when their cache keys move.
+    let cascades = cascade_fit(eye, target, g.scene.fov_deg,
+        g.w.to_f64() / g.h.to_f64(), g.scene.lighting.sun_dir,
+        g.scene.lighting.shadow_far)
+    let lights_sig = lighting_lights_sig(
+        g.scene.lighting.lights)
+    if lights_sig != g.lights_sig {
+        g.device.write_buffer(g.lights_buf, 0u64,
+            lights_bytes(g.scene.lighting.lights))
+        g.lights_sig = lights_sig
+        g.cluster_key = 0u64
+    }
+    let ckey = cluster_key(eye, target, g.w, g.h, lights_sig)
+    if ckey != g.cluster_key {
+        let t_assign = std.perf.now_ns()
+        let assign = cluster_assign(g.scene.lighting.lights,
+            eye, target, g.scene.fov_deg,
+            g.w.to_f64() / g.h.to_f64())
+        g.device.write_buffer(g.cluster_buf, 0u64,
+            cluster_bytes(assign))
+        g.light_assign_ms = (std.perf.now_ns() - t_assign)
+            .to_f64() / 1000000.0
+        g.cluster_key = ckey
+    }
     g.device.write_buffer(g.globals, 0u64,
-        globals_bytes_eye(g.scene, g.w, g.h, shadow_view_proj(),
+        globals_bytes_eye(g.scene, g.w, g.h, cascades,
             mat_identity(), 0.0,
             eye, target))
+    morph_upload(g.device, g.morph_weights, mut g.morph_last,
+        0u64, Vec.new<f64>(), false, g.char_vertex_base)
     // NPC slots: placement globals + joint window per instance.
     let npc_n = std.num.min(instances.len(), g.npc_count)
     if npc_n > 0u64 {
@@ -1752,14 +3157,30 @@ pub fn gpu_play_frame(mut g: GpuPlay, eye: V3, target: V3,
                 g.device.write_buffer(g.globals,
                     GLOBALS_STRIDE * (i + 1u64),
                     globals_bytes_eye(g.scene, g.w, g.h,
-                        shadow_view_proj(),
+                        cascades,
                         instances[i].place.clone(), 1.0,
                         eye, target))
-                let (off, len) = joint_pose_bytes(
-                    mut g.joint_prep, instances[i].phase)
-                g.device.write_buffer(g.joints,
-                    i * GPU_MAX_JOINTS * 64u64,
-                    g.joint_prep.cache_bytes[off..off + len])
+                if !instances[i].joints.is_empty() {
+                    // Anim-evaluated bytes: blend tree +
+                    // additive look + foot IK, or the
+                    // quantised pose cache (anim.blood).
+                    g.device.write_buffer(g.joints,
+                        i * GPU_MAX_JOINTS * 64u64,
+                        instances[i].joints.view_of())
+                } else {
+                    let (off, len) = joint_pose_bytes(
+                        mut g.joint_prep, instances[i].phase)
+                    g.device.write_buffer(g.joints,
+                        i * GPU_MAX_JOINTS * 64u64,
+                        g.joint_prep.cache_bytes[off..off + len])
+                }
+                // Face weights, change-only (blink/expression
+                // movement writes 768 B; still faces write 0).
+                morph_upload(g.device, g.morph_weights,
+                    mut g.morph_last, i + 1u64,
+                    instances[i].face.clone(),
+                    face_weights_any(instances[i].face),
+                    g.char_vertex_base)
             }
         }
     }
@@ -1777,7 +3198,62 @@ pub fn gpu_play_frame(mut g: GpuPlay, eye: V3, target: V3,
                 load: .Clear(bgpu_types.Color {
                     r: 0.0, g: 0.0, b: 0.0, a: 1.0 }) } }
     }
+    // Dynamic tris stream first: shadow passes cast them too.
+    let (dyn_vb, dyn_ib, dyn_n) = dyn_tri_bytes(dyn_tris)
+    if dyn_n > 0u64 {
+        g.device.write_buffer(g.dyn_vertices, 0u64, dyn_vb)
+        g.device.write_buffer(g.dyn_indices, 0u64, dyn_ib)
+    }
     let encoder = g.device.create_command_encoder()
+    // Cascade shadow passes per the cache plan (static set
+    // cached, dynamic casters on the 1/2/4 stagger).
+    let dyn_mask = dynamic_cascade_mask(eye, target,
+        cascades, instances)
+        | if dyn_n > 0u64 { 1u64 } else { 0u64 }
+    let plan = shadow_cache_plan(mut g.shadow_cache,
+        g.frame_no, g.scene.lighting.sun_dir, cascades,
+        g.scene.lighting.static_sig, dyn_mask)
+    g.shadow_redraws = g.shadow_cache.redraws[0u64]
+        + g.shadow_cache.redraws[1u64]
+        + g.shadow_cache.redraws[2u64]
+    g.shadow_skips = g.shadow_cache.skips
+    for cascade_i in 0..CASCADE_COUNT {
+        if !plan[cascade_i] { continue }
+        let spass = encoder.begin_render_pass(
+            color_attachments: [],
+            depth_stencil_attachment: .Some(
+                bgpu.RenderPassDepthStencilAttachment {
+                    view: g.shadow_layer_views[cascade_i],
+                    depth_ops: .Some(bgpu_types.Operations {
+                        load: .Clear(1.0) }) }))
+        spass.set_pipeline(g.shadow_pipelines[cascade_i])
+        spass.set_vertex_buffer(0u32, g.vertex_buffer)
+        spass.set_index_buffer(g.index_buffer, .Uint32)
+        if g.set_count > 0u64 {
+            spass.set_bind_group(0u32, g.group, [0u32, 0u32, 0u32])
+            spass.draw_indexed(
+                g.set_first..g.set_first + g.set_count)
+        }
+        if dyn_n > 0u64 {
+            spass.set_bind_group(0u32, g.group, [0u32, 0u32, 0u32])
+            spass.set_vertex_buffer(0u32, g.dyn_vertices)
+            spass.set_index_buffer(g.dyn_indices, .Uint32)
+            spass.draw_indexed(0u64..dyn_n * 3u64)
+            spass.set_vertex_buffer(0u32, g.vertex_buffer)
+            spass.set_index_buffer(g.index_buffer, .Uint32)
+        }
+        if g.char_count > 0u64 {
+            for i in 0..npc_n {
+                spass.set_bind_group(0u32, g.group,
+                    [(GLOBALS_STRIDE * (i + 1u64)).to_u32(),
+                     (i * GPU_MAX_JOINTS * 64u64).to_u32(),
+                     (FACE_WEIGHTS_STRIDE * (i + 1u64)).to_u32()])
+                spass.draw_indexed(
+                    g.char_first..g.char_first + g.char_count)
+            }
+        }
+        spass.end(mut encoder)
+    }
     let pass = encoder.begin_render_pass(
         color_attachments: [.Some(colour)],
         depth_stencil_attachment: .Some(
@@ -1785,8 +3261,9 @@ pub fn gpu_play_frame(mut g: GpuPlay, eye: V3, target: V3,
                 view: g.depth_view,
                 depth_ops: .Some(bgpu_types.Operations {
                     load: .Clear(1.0), store: .Discard }) }))
-    pass.set_bind_group(0u32, g.group, [0u32, 0u32])
+    pass.set_bind_group(0u32, g.group, [0u32, 0u32, 0u32])
     pass.set_bind_group(1u32, g.shadow_group)
+    pass.set_bind_group(2u32, g.lighting_group)
     pass.set_pipeline(g.sky_pipeline)
     pass.draw(0..3)
     pass.set_pipeline(g.main_pipeline)
@@ -1795,35 +3272,93 @@ pub fn gpu_play_frame(mut g: GpuPlay, eye: V3, target: V3,
     if g.set_count > 0u64 {
         pass.draw_indexed(g.set_first..g.set_first + g.set_count)
     }
+    // Dynamic pawn props: slot-0 globals (identity model,
+    // world tris), stream already written above.
+    if dyn_n > 0u64 {
+        pass.set_bind_group(0u32, g.group, [0u32, 0u32, 0u32])
+        pass.set_vertex_buffer(0u32, g.dyn_vertices)
+        pass.set_index_buffer(g.dyn_indices, .Uint32)
+        pass.draw_indexed(0u64..dyn_n * 3u64)
+        pass.set_vertex_buffer(0u32, g.vertex_buffer)
+        pass.set_index_buffer(g.index_buffer, .Uint32)
+    }
     if g.char_count > 0u64 {
         for i in 0..npc_n {
             pass.set_bind_group(0u32, g.group,
                 [(GLOBALS_STRIDE * (i + 1u64)).to_u32(),
-                 (i * GPU_MAX_JOINTS * 64u64).to_u32()])
+                 (i * GPU_MAX_JOINTS * 64u64).to_u32(),
+                 (FACE_WEIGHTS_STRIDE * (i + 1u64)).to_u32()])
             pass.draw_indexed(
                 g.char_first..g.char_first + g.char_count)
         }
     }
-    // HUD uniform: ms, fps, w, h + last 64 frame times.
-    let hud_bytes = std.bytes.Bytes.with_capacity(272u64)
-    gpu_push_f32(mut hud_bytes, frame_ms)
-    gpu_push_f32(mut hud_bytes,
-        if frame_ms > 0.0 { 1000.0 / frame_ms } else { 0.0 })
-    gpu_push_f32(mut hud_bytes, g.w.to_f64())
-    gpu_push_f32(mut hud_bytes, g.h.to_f64())
-    for i in 0..64u64 {
-        let t = if i < times.len() { times[i] } else { 0.0 }
-        gpu_push_f32(mut hud_bytes, t)
+    // UI quads last: world depth-tested, world always-on-top,
+    // screen overlay. World batches share the camera VP; the
+    // screen batch is pixel-space ortho (y down).
+    let (ui_bytes, ui_counts) = ui_vertex_bytes(placed)
+    if !ui_bytes.is_empty() {
+        let aspect = g.w.to_f64() / g.h.to_f64()
+        let world_vp = mat_mul(
+            mat_perspective(g.scene.fov_deg, aspect, 0.05,
+                g.scene.far),
+            mat_look_at(eye, target, v3(0.0, 1.0, 0.0)))
+        let screen_vp = mat_ortho(0.0, g.w.to_f64(),
+            g.h.to_f64(), 0.0, -1.0, 1.0)
+        g.device.write_buffer(g.ui_uniform, 0u64,
+            ui_uniform_bytes(world_vp.clone()))
+        g.device.write_buffer(g.ui_uniform, UI_UNIFORM_STRIDE,
+            ui_uniform_bytes(world_vp))
+        g.device.write_buffer(g.ui_uniform,
+            UI_UNIFORM_STRIDE * 2u64,
+            ui_uniform_bytes(screen_vp))
+        g.device.write_buffer(g.ui_vertices, 0u64, ui_bytes)
+        pass.set_vertex_buffer(0u32, g.ui_vertices)
+        let vert_cursor: u64 = 0
+        for batch in 0..UI_BATCHES {
+            let count = ui_counts[batch]
+            if count == 0u64 { continue }
+            pass.set_pipeline(if batch == 0u64 {
+                g.ui_pipeline_tested
+            } else { g.ui_pipeline_top })
+            pass.set_bind_group(0u32, g.ui_group,
+                [(UI_UNIFORM_STRIDE * batch).to_u32()])
+            pass.draw(vert_cursor..vert_cursor + count)
+            vert_cursor = vert_cursor + count
+        }
     }
-    g.device.write_buffer(g.hud_buffer, 0u64,
-        std.bytes.Bytes.into_vec(move hud_bytes))
-    pass.set_bind_group(0u32, g.hud_group)
-    pass.set_pipeline(g.hud_pipeline)
-    pass.draw(0..3)
     pass.end(mut encoder)
     let _submitted = g.device.submit([encoder.finish()])
+    g.frame_no = g.frame_no + 1u64
     frame.present(g.surface, g.device)
     try { let _status = g.device.poll()? } catch { _e => () }
+}
+
+// Replace the static set triangles (streaming residency
+// change): rebuild the whole mesh buffer (set + character
+// ranges) and swap buffers. Called on residency change only,
+// never per frame; character range moves with the set.
+pub fn gpu_play_rebuild_set(mut g: GpuPlay, move tris: Vec<Tri>)
+    needs { bgpu.Gpu, std.Log } {
+    // New static casters: signature change invalidates the
+    // shadow cache on the next frame's plan.
+    g.scene.lighting.static_sig = lighting_static_sig(tris)
+    g.scene.set = tris
+    let mesh = gpu_build_mesh(g.scene)
+    let vertex_buffer = g.device.create_buffer_init(
+        label: "play vertices", contents: mesh.vertices,
+        usage: bgpu_types.BufferUsages.VERTEX)
+    let index_buffer = g.device.create_buffer_init(
+        label: "play indices", contents: mesh.indices,
+        usage: bgpu_types.BufferUsages.INDEX)
+    g.device.drop(g.vertex_buffer)
+    g.device.drop(g.index_buffer)
+    g.vertex_buffer = vertex_buffer
+    g.index_buffer = index_buffer
+    g.set_first = mesh.set_first
+    g.set_count = mesh.set_count
+    g.char_first = mesh.char_first
+    g.char_count = mesh.char_count
+    g.char_vertex_base = mesh.char_vertex_base
 }
 
 pub fn gpu_play_close(move g: GpuPlay)
@@ -1844,12 +3379,74 @@ test "uniform binding windows fit 16KiB downlevel limit" {
     assert GLOBALS_SIZE <= 16384u64
     // Regression: params2 grew Globals to 272 B while binding
     // stayed 256 B; validation killed every draw (black screen).
-    // Struct = 3 mat4 + 5 vec4; binding and stride must cover it.
-    assert GLOBALS_SIZE >= 3u64 * 64u64 + 5u64 * 16u64
-    assert GLOBALS_STRIDE >= GLOBALS_SIZE
+    // Lighting Globals = 5 mat4 + 12 vec4 = 512 B; binding
+    // and stride must cover it exactly.
+    assert GLOBALS_SIZE == 5u64 * 64u64 + 12u64 * 16u64
+    assert GLOBALS_SIZE == 512u64
+    assert GLOBALS_STRIDE == GLOBALS_SIZE
+    // PBR vertex + bind group contract: 24 f32/u32 vertex,
+    // 11 group-0 bindings (globals/joints/albedo/sampler/eye/
+    // mr/normal/ao/morph-weights/morph-ranges/morph-entries),
+    // joints window unchanged.
+    assert GPU_VERTEX_SIZE == 24u64 * 4u64
+    assert GPU_GROUP0_BINDINGS == 11u64
+    // Face morph contract: weights uniform window fits the
+    // 16 KiB limit, stride is a 256 B dynamic-offset multiple,
+    // entry is two vec4s, storage bindings are vertex-stage
+    // (downlevel allows 4, we use 2).
+    assert FACE_WEIGHTS_SIZE == 528u64
+    assert FACE_WEIGHTS_SIZE <= 16384u64
+    assert FACE_WEIGHTS_STRIDE % 256u64 == 0u64
+    assert FACE_WEIGHTS_STRIDE >= FACE_WEIGHTS_SIZE
+    assert FACE_MORPH_ENTRY_SIZE == 32u64
+    assert FACE_GPU_MAX_MORPHS == 128u64
+    // Lighting contract: shadow array group + clustered
+    // storage group; WGSL array sizes mirror lighting.blood
+    // (256 lights, 112896 cluster u32s, 3 cascades x 2048).
+    assert GPU_GROUP1_BINDINGS == 2u64
+    assert GPU_GROUP2_BINDINGS == 2u64
+    assert LIGHT_MAX == 256u64
+    assert CLUSTER_DATA_U32 == 112896u64
+    assert CASCADE_COUNT == 3u64
+    assert SHADOW_MAP_SIZE == 2048u64
+    assert SHADOW_SIZE.to_u64() == SHADOW_MAP_SIZE
+    assert lights_bytes(Vec.new<Light>()).len()
+        == LIGHTS_BUFFER_BYTES
+    let empty_assign = cluster_assign(Vec.new<Light>(),
+        v3(0.0, 1.7, 0.0), v3(0.0, 1.7, -10.0), 62.0,
+        16.0 / 9.0)
+    assert cluster_bytes(empty_assign).len()
+        == CLUSTER_BUFFER_BYTES
+    // Storage bindings stay inside downlevel limits
+    // (128 MiB storage binding, 4 B alignment).
+    assert LIGHTS_BUFFER_BYTES % 4u64 == 0u64
+    assert CLUSTER_BUFFER_BYTES % 4u64 == 0u64
+    assert CLUSTER_BUFFER_BYTES < 134217728u64
+    assert GPU_MAX_JOINTS * 64u64 == 10240u64
     // Dynamic offsets must stay 256 B aligned for every slot.
     assert (GPU_MAX_JOINTS * 64u64) % 256u64 == 0u64
     assert GLOBALS_STRIDE % 256u64 == 0u64
     // n=500 buffer exists, but no single binding covers it.
     assert 500u64 * GPU_MAX_JOINTS * 64u64 > 16384u64
+    // UI contract: mat4 + vec4 uniform, 19-f32 vertex, dynamic
+    // offsets 256 B aligned, stream capacity bounded.
+    assert UI_UNIFORM_SIZE == 64u64 + 16u64
+    assert UI_UNIFORM_STRIDE % 256u64 == 0u64
+    assert UI_UNIFORM_STRIDE >= UI_UNIFORM_SIZE
+    assert UI_VERTEX_SIZE == 19u64 * 4u64
+    assert UI_MAX_QUADS * 6u64 * UI_VERTEX_SIZE <= 4194304u64
+    // Dynamic-tri contract: vertex = pipeline array_stride,
+    // buffers sized exactly cap*3*size.
+    assert DYN_TRI_VERTEX_SIZE == GPU_VERTEX_SIZE
+    assert DYN_TRI_INDEX_SIZE == 4u64
+    assert DYN_TRI_MAX * 3u64 * DYN_TRI_VERTEX_SIZE == 1179648u64
+    assert DYN_TRI_MAX * 3u64 * DYN_TRI_INDEX_SIZE == 49152u64
+    let one = Vec.new<Tri>()
+    one.push(Tri { a: v3(0.0, 0.0, 0.0), b: v3(1.0, 0.0, 0.0),
+        c: v3(0.0, 1.0, 0.0), ca: col(1.0, 0.0, 0.0),
+        cb: col(0.0, 1.0, 0.0), cc: col(0.0, 0.0, 1.0) })
+    let (vb, ib, n) = dyn_tri_bytes(one)
+    assert n == 1u64
+    assert vb.len() == 3u64 * DYN_TRI_VERTEX_SIZE
+    assert ib.len() == 3u64 * DYN_TRI_INDEX_SIZE
 }

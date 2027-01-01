@@ -1,0 +1,316 @@
+// Profiling v1: CPU zones + frame/pass timing ring.
+//
+// Zones are named, fixed-slot (no hash map in the hot path):
+// callers open/close by slot id, nesting is a small stack, and
+// each slot accumulates calls/total/max plus last-frame total.
+// The pass ring keeps the last N frames of per-pass ms
+// (sim/npc/ui/gpu-submit/present-wait shaped, but generic:
+// pass names are data) so HUD/report can show mean/p95 per
+// pass and check passes sum against frame ms. GPU timestamp
+// queries are NOT here: bgpu pass timing is the next slice;
+// `gpu` pass today is CPU submit+wait wall time, labelled so.
+namespace atrium
+
+pub const PROF_MAX_ZONES: u64 = 24
+pub const PROF_RING: u64 = 240
+pub const PROF_MAX_PASSES: u64 = 8
+
+// Well-known zone slots (play + verbs share these).
+pub const ZONE_FRAME: u64 = 0
+pub const ZONE_SIM: u64 = 1
+pub const ZONE_NPC: u64 = 2
+pub const ZONE_PHYS: u64 = 3
+pub const ZONE_QUEST: u64 = 4
+pub const ZONE_ANIM: u64 = 5
+pub const ZONE_UI: u64 = 6
+pub const ZONE_GPU_SUBMIT: u64 = 7
+pub const ZONE_AUDIO: u64 = 8
+pub const ZONE_PARTICLES: u64 = 9
+pub const ZONE_STREAM: u64 = 10
+pub const ZONE_SAVE: u64 = 11
+
+pub fn prof_zone_name(id: u64) -> str {
+    match id {
+        0u64 => "frame", 1u64 => "sim", 2u64 => "npc",
+        3u64 => "phys", 4u64 => "quest", 5u64 => "anim",
+        6u64 => "ui", 7u64 => "gpu-submit", 8u64 => "audio",
+        9u64 => "particles", 10u64 => "stream",
+        11u64 => "save", _ => "zone",
+    }
+}
+
+pub struct Profiler {
+    enabled: bool
+    // Per-zone accumulators (slot = zone id).
+    calls: Vec<u64>
+    total_ns: Vec<u64>
+    max_ns: Vec<u64>
+    frame_ns: Vec<u64>   // current frame, reset by prof_frame_end
+    last_frame_ns: Vec<u64>
+    // Open-zone stack: (zone id, start ns) interleaved pairs
+    // in two vecs; depth is tiny (< 8 in practice).
+    stack_id: Vec<u64>
+    stack_t0: Vec<u64>
+    dropped: u64         // unbalanced closes / overflow
+    frames: u64
+    // Pass ring: ring[frame % PROF_RING][pass] = ms.
+    pass_names: Vec<str>
+    ring: Vec<Vec<f64>>
+    ring_frame_ms: Vec<f64>
+    ring_head: u64       // next slot to write
+    ring_count: u64      // valid entries, <= PROF_RING
+}
+
+pub fn prof_new() -> Profiler {
+    let ring = Vec.new<Vec<f64>>()
+    for _i in 0..PROF_RING {
+        ring.push(Vec.filled<f64>(PROF_MAX_PASSES, 0.0))
+    }
+    Profiler {
+        enabled: true,
+        calls: Vec.filled<u64>(PROF_MAX_ZONES, 0u64),
+        total_ns: Vec.filled<u64>(PROF_MAX_ZONES, 0u64),
+        max_ns: Vec.filled<u64>(PROF_MAX_ZONES, 0u64),
+        frame_ns: Vec.filled<u64>(PROF_MAX_ZONES, 0u64),
+        last_frame_ns: Vec.filled<u64>(PROF_MAX_ZONES, 0u64),
+        stack_id: Vec.new<u64>(),
+        stack_t0: Vec.new<u64>(),
+        dropped: 0u64,
+        frames: 0u64,
+        pass_names: Vec.new<str>(),
+        ring: ring,
+        ring_frame_ms: Vec.filled<f64>(PROF_RING, 0.0),
+        ring_head: 0u64,
+        ring_count: 0u64,
+    }
+}
+
+// Register a pass name, returns its slot (existing if repeat).
+pub fn prof_pass_slot(mut p: Profiler, name: str) -> u64 {
+    for i in 0..p.pass_names.len() {
+        if p.pass_names[i] == name { return i }
+    }
+    if p.pass_names.len() >= PROF_MAX_PASSES {
+        p.dropped = p.dropped + 1u64
+        return PROF_MAX_PASSES - 1u64
+    }
+    p.pass_names.push(name.clone())
+    p.pass_names.len() - 1u64
+}
+
+pub fn prof_begin(mut p: Profiler, zone: u64) {
+    if !p.enabled || zone >= PROF_MAX_ZONES { return }
+    if p.stack_id.len() >= 32u64 {
+        p.dropped = p.dropped + 1u64
+        return
+    }
+    p.stack_id.push(zone)
+    p.stack_t0.push(std.perf.now_ns())
+}
+
+// Close the innermost zone; id must match (mismatch = dropped,
+// stack unwound to the match so one bug cannot poison a frame).
+pub fn prof_end(mut p: Profiler, zone: u64) {
+    if !p.enabled { return }
+    let now = std.perf.now_ns()
+    while !p.stack_id.is_empty() {
+        let top = p.stack_id[p.stack_id.len() - 1u64]
+        let t0 = p.stack_t0[p.stack_t0.len() - 1u64]
+        let _a = try p.stack_id.pop()
+        let _b = try p.stack_t0.pop()
+        let dt = if now > t0 { now - t0 } else { 0u64 }
+        if top < PROF_MAX_ZONES {
+            p.calls[top] = p.calls[top] + 1u64
+            p.total_ns[top] = p.total_ns[top] + dt
+            p.frame_ns[top] = p.frame_ns[top] + dt
+            if dt > p.max_ns[top] { p.max_ns[top] = dt }
+        }
+        if top == zone { return }
+        p.dropped = p.dropped + 1u64
+    }
+    p.dropped = p.dropped + 1u64
+}
+
+// Record a directly-measured duration (pass timings measured
+// by the caller, synthetic tests, GPU wait split).
+pub fn prof_record(mut p: Profiler, zone: u64, ns: u64) {
+    if zone >= PROF_MAX_ZONES { return }
+    p.calls[zone] = p.calls[zone] + 1u64
+    p.total_ns[zone] = p.total_ns[zone] + ns
+    p.frame_ns[zone] = p.frame_ns[zone] + ns
+    if ns > p.max_ns[zone] { p.max_ns[zone] = ns }
+}
+
+// End of frame: snapshot zone frame totals, push pass ms into
+// the ring. pass_ms is indexed by prof_pass_slot order.
+pub fn prof_frame_end(mut p: Profiler, frame_ms: f64,
+    pass_ms: Vec<f64>) {
+    for i in 0..PROF_MAX_ZONES {
+        p.last_frame_ns[i] = p.frame_ns[i]
+        p.frame_ns[i] = 0u64
+    }
+    // Unclosed zones at frame end are a bug; count + clear.
+    if !p.stack_id.is_empty() {
+        p.dropped = p.dropped + p.stack_id.len()
+        p.stack_id.clear()
+        p.stack_t0.clear()
+    }
+    let slot = p.ring_head
+    for i in 0..PROF_MAX_PASSES {
+        p.ring[slot][i] = if i < pass_ms.len() {
+            pass_ms[i] } else { 0.0 }
+    }
+    p.ring_frame_ms[slot] = frame_ms
+    p.ring_head = (slot + 1u64) % PROF_RING
+    if p.ring_count < PROF_RING {
+        p.ring_count = p.ring_count + 1u64
+    }
+    p.frames = p.frames + 1u64
+}
+
+pub fn prof_zone_mean_ms(p: Profiler, zone: u64) -> f64 {
+    if zone >= PROF_MAX_ZONES || p.calls[zone] == 0u64 {
+        return 0.0
+    }
+    p.total_ns[zone].to_f64() / p.calls[zone].to_f64()
+        / 1000000.0
+}
+
+pub fn prof_zone_last_ms(p: Profiler, zone: u64) -> f64 {
+    if zone >= PROF_MAX_ZONES { return 0.0 }
+    p.last_frame_ns[zone].to_f64() / 1000000.0
+}
+
+// (mean, p95, max) of one pass over the ring; frame pass is
+// slot PROF_MAX_PASSES (the frame total itself).
+pub fn prof_pass_stats(p: Profiler, pass: u64)
+    -> (f64, f64, f64) {
+    if p.ring_count == 0u64 { return (0.0, 0.0, 0.0) }
+    let vals = Vec.new<f64>()
+    for i in 0..p.ring_count {
+        vals.push(if pass >= PROF_MAX_PASSES {
+            p.ring_frame_ms[i] } else { p.ring[i][pass] })
+    }
+    let total: f64 = 0.0
+    let mx: f64 = 0.0
+    for v in vals {
+        total = total + v
+        if v > mx { mx = v }
+    }
+    (total / vals.len().to_f64(),
+     frame_percentile(vals, 0.95), mx)
+}
+
+// Sum of pass means vs frame mean: 1.0 = fully accounted.
+pub fn prof_pass_coverage(p: Profiler) -> f64 {
+    let (frame_mean, _a, _b) = prof_pass_stats(p,
+        PROF_MAX_PASSES)
+    if frame_mean <= 0.0 { return 0.0 }
+    let sum: f64 = 0.0
+    for i in 0..p.pass_names.len() {
+        sum = sum + prof_pass_stats(p, i).0
+    }
+    sum / frame_mean
+}
+
+pub fn prof_report(p: Profiler) -> str {
+    let log = "profile frames=${p.frames} ring=${p.ring_count}/${PROF_RING} dropped=${p.dropped} coverage=${prof_pass_coverage(p)}\n"
+    for z in 0..PROF_MAX_ZONES {
+        if p.calls[z] == 0u64 { continue }
+        log = "${log}  zone ${prof_zone_name(z)} calls=${p.calls[z]} mean ${prof_zone_mean_ms(p, z)} ms max ${p.max_ns[z].to_f64() / 1000000.0} ms last-frame ${prof_zone_last_ms(p, z)} ms\n"
+    }
+    let (fm, fp95, fmax) = prof_pass_stats(p, PROF_MAX_PASSES)
+    log = "${log}  pass frame mean ${fm} ms p95 ${fp95} ms max ${fmax} ms\n"
+    for i in 0..p.pass_names.len() {
+        let (m, p95, mx) = prof_pass_stats(p, i)
+        log = "${log}  pass ${p.pass_names[i]} mean ${m} ms p95 ${p95} ms max ${mx} ms\n"
+    }
+    log
+}
+
+// Short HUD lines (P toggles in play): top zones by last frame.
+pub fn prof_hud_lines(p: Profiler) -> Vec<str> {
+    let lines = Vec.new<str>()
+    let (fm, fp95, _mx) = prof_pass_stats(p, PROF_MAX_PASSES)
+    lines.push("PROF frame ${ui_fmt_fixed(fm, 2u64)} p95 ${ui_fmt_fixed(fp95, 2u64)} cov ${ui_fmt_fixed(prof_pass_coverage(p) * 100.0, 0u64)}%")
+    for i in 0..p.pass_names.len() {
+        let (m, _a, _b) = prof_pass_stats(p, i)
+        if m > 0.001 {
+            lines.push("${p.pass_names[i]} ${ui_fmt_fixed(m, 2u64)} ms")
+        }
+    }
+    for z in 1..12u64 {
+        let last = prof_zone_last_ms(p, z)
+        if last > 0.001 {
+            lines.push("z:${prof_zone_name(z)} ${ui_fmt_fixed(last, 2u64)}")
+        }
+    }
+    lines
+}
+
+pub fn prof_self_test() -> (u64, u64, str) {
+    let passed: u64 = 0
+    let failed: u64 = 0
+    let log = ""
+    let p = prof_new()
+    let sim = prof_pass_slot(mut p, "sim")
+    let gpu = prof_pass_slot(mut p, "gpu-submit")
+    let sim2 = prof_pass_slot(mut p, "sim")
+    if sim == 0u64 && gpu == 1u64 && sim2 == sim {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+    // Synthetic frames: passes sum to frame exactly.
+    for f in 0..300u64 {
+        let pass_ms = Vec.filled<f64>(PROF_MAX_PASSES, 0.0)
+        pass_ms[sim] = 2.0 + (f % 5u64).to_f64() * 0.1
+        pass_ms[gpu] = 6.0
+        prof_record(mut p, ZONE_SIM, 2000000u64)
+        prof_frame_end(mut p, pass_ms[sim] + pass_ms[gpu],
+            pass_ms)
+    }
+    // Ring wrapped at 240, coverage ~1, p95 >= mean.
+    let (fm, fp95, _mx) = prof_pass_stats(p, PROF_MAX_PASSES)
+    let cov = prof_pass_coverage(p)
+    if p.ring_count == PROF_RING && p.frames == 300u64
+        && cov > 0.99 && cov < 1.01 && fp95 >= fm
+        && fm > 8.0 && fm < 8.6 {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+    log = "${log}ring=${p.ring_count} frame-mean=${fm} p95=${fp95} coverage=${cov} "
+    // Nested zones + mismatch unwind + unclosed at frame end.
+    prof_begin(mut p, ZONE_FRAME)
+    prof_begin(mut p, ZONE_NPC)
+    prof_end(mut p, ZONE_NPC)
+    prof_end(mut p, ZONE_FRAME)
+    prof_begin(mut p, ZONE_UI)
+    let dropped0 = p.dropped
+    prof_frame_end(mut p, 16.6,
+        Vec.filled<f64>(PROF_MAX_PASSES, 0.0))
+    if p.calls[ZONE_NPC] >= 1u64
+        && p.calls[ZONE_FRAME] >= 1u64
+        && p.dropped > dropped0
+        && p.stack_id.is_empty() {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+    // Disabled profiler records nothing via begin/end.
+    p.enabled = false
+    let calls0 = p.calls[ZONE_SIM]
+    prof_begin(mut p, ZONE_SIM)
+    prof_end(mut p, ZONE_SIM)
+    if p.calls[ZONE_SIM] == calls0 {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+    let report = prof_report(p)
+    if report.contains("zone sim")
+        && prof_hud_lines(p).len() >= 2u64 {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+    log = "${log}zones=${p.calls[ZONE_SIM]} dropped=${p.dropped} "
+    (passed, failed, log)
+}
+
+test "profile ring coverage and zones" {
+    let (passed, failed, _log) = prof_self_test()
+    assert failed == 0u64
+    assert passed >= 5u64
+}

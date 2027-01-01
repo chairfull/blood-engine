@@ -1,0 +1,948 @@
+// Lighting (docs/LIGHTING.md): day/night sun + sky, 3-cascade
+// shadow maps with texel snapping, a static-shadow cache with
+// staggered far redraw, and clustered point/spot/area lights
+// (CPU froxel assignment, GPU storage-buffer lists).
+//
+// Technique credit: ThreeBlood organs census (docs/
+// CANNIBALISE.md) -- clustered lighting, CSM practical splits,
+// static shadow cache with caster signature, LTC area lights.
+// No code copied; the maths here is the standard published
+// form (practical split scheme, froxel clustering, LTC
+// closest-point approximation without the fitted tables).
+//
+// This file is pure CPU: sun/sky state, cascade fitting,
+// cluster assignment and the cache plan are all testable
+// headless and measurable without a renderer. gpu.blood owns
+// the buffers/textures/shader that consume them; the WGSL
+// constants (tiles/slices/cap/depth range) mirror the consts
+// below and are contract-asserted in gpu.blood's tests.
+namespace atrium
+
+pub const LIGHT_MAX: u64 = 256
+pub const LIGHT_POINT: u64 = 0
+pub const LIGHT_SPOT: u64 = 1
+pub const LIGHT_AREA: u64 = 2
+// Froxel grid: screen tiles x log depth slices. Tiles are
+// resolution-independent (160x154 px at 1920x1080); slices
+// cover CLUSTER_NEAR..CLUSTER_FAR metres of view depth.
+pub const CLUSTER_TILES_X: u64 = 16
+pub const CLUSTER_TILES_Y: u64 = 9
+pub const CLUSTER_SLICES: u64 = 16
+pub const CLUSTER_PER_MAX: u64 = 48
+pub const CLUSTER_NEAR: f64 = 0.5
+pub const CLUSTER_FAR: f64 = 256.0
+pub const CASCADE_COUNT: u64 = 3
+pub const SHADOW_MAP_SIZE: u64 = 2048
+// GPU packing contract (gpu.blood): one light = 4 vec4,
+// cluster data = per cluster [count, indices...cap] u32s.
+pub const LIGHT_PACK_BYTES: u64 = 64
+pub const LIGHTS_BUFFER_BYTES: u64 = 16384 // 256 * 64
+pub const CLUSTER_DATA_U32: u64 = 112896 // 16*9*16 * (1+48)
+pub const CLUSTER_BUFFER_BYTES: u64 = 451584
+
+pub fn cluster_count() -> u64 {
+    CLUSTER_TILES_X * CLUSTER_TILES_Y * CLUSTER_SLICES
+}
+
+pub struct Light {
+    kind: u64 // LIGHT_POINT / LIGHT_SPOT / LIGHT_AREA
+    pos: V3
+    // Spot cone axis / area rect normal (unit, facing out).
+    dir: V3
+    color: Col
+    intensity: f64
+    radius: f64 // influence radius, metres (hard cutoff)
+    cos_inner: f64 // spot
+    cos_outer: f64 // spot
+    area_w: f64 // area rect width, metres
+    area_h: f64 // area rect height, metres
+}
+
+pub fn light_point(pos: V3, color: Col, intensity: f64,
+    radius: f64) -> Light {
+    Light { kind: LIGHT_POINT, pos: pos,
+        dir: v3(0.0, -1.0, 0.0), color: color,
+        intensity: intensity, radius: radius,
+        cos_inner: 1.0, cos_outer: 1.0,
+        area_w: 0.0, area_h: 0.0 }
+}
+
+pub fn light_spot(pos: V3, dir: V3, color: Col,
+    intensity: f64, radius: f64, inner_deg: f64,
+    outer_deg: f64) -> Light {
+    Light { kind: LIGHT_SPOT, pos: pos, dir: vnorm(dir),
+        color: color, intensity: intensity, radius: radius,
+        cos_inner: (inner_deg * 3.14159265 / 180.0).cos(),
+        cos_outer: (outer_deg * 3.14159265 / 180.0).cos(),
+        area_w: 0.0, area_h: 0.0 }
+}
+
+pub fn light_area(pos: V3, dir: V3, color: Col,
+    intensity: f64, radius: f64, w: f64, h: f64) -> Light {
+    Light { kind: LIGHT_AREA, pos: pos, dir: vnorm(dir),
+        color: color, intensity: intensity, radius: radius,
+        cos_inner: 1.0, cos_outer: 1.0,
+        area_w: w, area_h: h }
+}
+
+// Whole-frame lighting state. SceneDraw carries one; the GPU
+// path uploads sun/sky/ambient into Globals and the clustered
+// lists into storage buffers. shadow_far is the cascade far
+// split (metres of view depth); shadow_centre is advisory
+// (bench/crowd framing), cascades fit the camera frustum.
+pub struct Lighting {
+    hour: f64 // 0..24, 6 sunrise, 18 sunset
+    // Direction TO the sun (or moon at night: always above
+    // the horizon so shadow cascades stay well-formed).
+    sun_dir: V3
+    sun_color: Col // direct radiance (moonlight at night)
+    sky_top: Col
+    sky_horizon: Col
+    // Light-probe-ish ambient: sky average, pre-scaled for
+    // the diffuse env term (see docs/LIGHTING.md).
+    ambient: Col
+    day_factor: f64 // 0 night .. 1 full day
+    lights: Vec<Light>
+    shadow_far: f64
+    static_sig: u64 // static caster signature (set tris)
+}
+
+pub fn lighting_default() -> Lighting {
+    lighting_at_hour(10.2, Vec.new<Light>(), 12.0)
+}
+
+pub fn lighting_at_hour(hour: f64, move lights: Vec<Light>,
+    shadow_far: f64) -> Lighting {
+    let l = Lighting {
+        hour: hour, sun_dir: v3(0.0, 1.0, 0.0),
+        sun_color: col(0.0, 0.0, 0.0),
+        sky_top: col(0.0, 0.0, 0.0),
+        sky_horizon: col(0.0, 0.0, 0.0),
+        ambient: col(0.0, 0.0, 0.0), day_factor: 0.0,
+        lights: lights, shadow_far: shadow_far,
+        static_sig: 0u64,
+    }
+    lighting_set_hour(mut l, hour)
+    l
+}
+
+// Sun/sky from the hour. Sun path: elevation peaks ~53deg at
+// 12:00, azimuth sweeps east(+x/+z quadrant) to west; the
+// default hour 10.2 lands near the old studio key direction
+// (0.45,0.75,0.65) so studio shots keep their modelling.
+// Below the horizon the shadow light becomes moonlight from
+// the mirrored azimuth at a fixed safe elevation.
+pub fn lighting_set_hour(mut l: Lighting, hour: f64) {
+    let h = hour - (hour / 24.0).floor() * 24.0
+    l.hour = h
+    let t = (h - 6.0) / 12.0 // 0 sunrise, 0.5 noon, 1 sunset
+    let elev = (t * 3.14159265).sin() * 0.92
+    let azim = lerpf(1.5, -1.5, t)
+    let sun_up = elev.sin()
+    l.day_factor = clampf(sun_up * 1.7, 0.0, 1.0)
+    if sun_up > 0.02 {
+        l.sun_dir = vnorm(v3(azim.sin() * elev.cos(),
+            sun_up, azim.cos() * elev.cos()))
+        // Warm low sun -> neutral noon, radiance ~2.75 noon
+        // (the pre-lighting studio key, docs/PBR.md).
+        let warm = clampf(1.0 - sun_up * 1.8, 0.0, 1.0)
+        let scale = 0.35 + 0.65 * clampf(sun_up * 2.2, 0.0, 1.0)
+        l.sun_color = cscale(clerp(col(1.0, 0.55, 0.28),
+            col(0.98, 1.0, 1.02), 1.0 - warm), 2.75 * scale)
+    } else {
+        // Moon: opposite azimuth, 24deg up, dim blue.
+        let maz = azim + 3.14159265
+        l.sun_dir = vnorm(v3(maz.sin() * 0.91, 0.41,
+            maz.cos() * 0.91))
+        l.sun_color = col(0.16, 0.20, 0.30)
+    }
+    // Sky keyframes by sun elevation: night / dawn / day.
+    let dawn = clampf(1.0 - (sun_up - 0.08).abs() * 6.0,
+        0.0, 1.0)
+    let day_top = col(0.16, 0.36, 0.82)
+    let day_hor = col(0.76, 0.81, 0.86)
+    let night_top = col(0.012, 0.02, 0.05)
+    let night_hor = col(0.05, 0.06, 0.10)
+    let top = clerp(night_top, day_top, l.day_factor)
+    let hor = clerp(night_hor, day_hor, l.day_factor)
+    l.sky_top = clerp(top, col(0.30, 0.34, 0.58), dawn * 0.45)
+    l.sky_horizon = clerp(hor, col(0.98, 0.52, 0.26),
+        dawn * 0.65)
+    // Probe ambient: sky average pre-scaled (0.48) so the
+    // diffuse env term matches the old procedural-env level
+    // at noon; night keeps a faint blue floor.
+    let avg = cscale(cadd(l.sky_top, l.sky_horizon), 0.5)
+    l.ambient = cadd(cscale(avg, 0.48),
+        col(0.008, 0.010, 0.016))
+}
+
+// ---- cascades --------------------------------------------------
+
+// Practical split scheme (uniform/log blend, lambda 0.75
+// toward log: near cascade stays tight, 140 m far splits
+// at ~14/41/140 m). splits[i] is cascade i's far depth.
+pub fn cascade_splits(near: f64, far: f64) -> Vec<f64> {
+    let out = Vec.new<f64>()
+    for i in 1..=CASCADE_COUNT {
+        let f = i.to_f64() / CASCADE_COUNT.to_f64()
+        let uniform = near + (far - near) * f
+        let log = near * ((far / near).ln() * f).exp()
+        out.push(lerpf(uniform, log, 0.75))
+    }
+    out
+}
+
+pub struct Cascade {
+    vp: Mat4
+    centre: V3 // texel-snapped ortho centre (world)
+    radius: f64 // ortho half extent, metres
+    split_far: f64 // view depth where this cascade ends
+    texel: f64 // world metres per shadow texel
+}
+
+// Light basis matching mat_look_at(centre+dir*d, centre, up).
+fn light_basis(dir: V3) -> (V3, V3) {
+    let fwd = vscale(dir, -1.0)
+    let right = vnorm(vcross(fwd, v3(0.0, 1.0, 0.0)))
+    let up = vcross(right, fwd)
+    (right, up)
+}
+
+// Snap a cascade centre to the shadow texel grid in light
+// space: sub-texel camera motion then leaves the shadow map
+// bit-identical (no swimming edges).
+pub fn cascade_snap(centre: V3, sun_dir: V3,
+    texel: f64) -> V3 {
+    let (right, up) = light_basis(sun_dir)
+    let lx = vdot(centre, right)
+    let ly = vdot(centre, up)
+    // Round to nearest texel (floor would re-snap a snapped
+    // centre one texel over on float error: not idempotent).
+    let sx = (lx / texel + 0.5).floor() * texel
+    let sy = (ly / texel + 0.5).floor() * texel
+    vadd(centre, vadd(vscale(right, sx - lx),
+        vscale(up, sy - ly)))
+}
+
+// Fit 3 cascades to the camera frustum slices. Radius is the
+// bounding sphere of the slice (centre at mid depth), so a
+// cascade covers its whole slice at any sun angle; texel
+// size grows with split distance, which bench-lights prints.
+pub fn cascade_fit(eye: V3, target: V3, fov_deg: f64,
+    aspect: f64, sun_dir: V3, shadow_far: f64) -> Vec<Cascade> {
+    let near: f64 = 0.5
+    let far = std.num.max(shadow_far, 2.0)
+    let splits = cascade_splits(near, far)
+    let fwd = vnorm(vsub(target, eye))
+    let tan_v = (fov_deg * 3.14159265 / 360.0).sin()
+        / (fov_deg * 3.14159265 / 360.0).cos()
+    let tan_h = tan_v * aspect
+    let out = Vec.new<Cascade>()
+    let prev = near
+    for i in 0..CASCADE_COUNT {
+        let split = splits[i]
+        let mid = (prev + split) * 0.5
+        let centre0 = vadd(eye, vscale(fwd, mid))
+        let hx = mid * tan_h
+        let hy = mid * tan_v
+        let hz = (split - prev) * 0.5
+        let radius = (hx * hx + hy * hy + hz * hz).sqrt()
+            * 1.05 + 0.05
+        let texel = radius * 2.0 / SHADOW_MAP_SIZE.to_f64()
+        let centre = cascade_snap(centre0, sun_dir, texel)
+        let dist = radius * 2.5 + 2.0
+        let light_eye = vadd(centre, vscale(sun_dir, dist))
+        let vp = mat_mul(
+            mat_ortho(-radius, radius, -radius, radius,
+                0.5, dist * 2.0 + radius),
+            mat_look_at(light_eye, centre, v3(0.0, 1.0, 0.0)))
+        out.push(Cascade { vp: vp, centre: centre,
+            radius: radius, split_far: split, texel: texel })
+        prev = split
+    }
+    out
+}
+
+// ---- static shadow cache + staggered redraw --------------------
+
+// Per-cascade cache state. A cascade redraws when its inputs
+// changed (sun moved, snapped centre moved, static caster
+// signature changed) or, for cascades containing dynamic
+// casters, on its stagger interval (1/2/4 frames). A cascade
+// with no dynamic casters and unchanged inputs is a cache
+// hit forever -- terrain/set shadows cost nothing per frame
+// until the sun moves. This is the ThreeBlood static-cache
+// organ, adapted: dynamic casters share the map, so their
+// cascade refreshes on the stagger instead of every frame.
+pub struct ShadowCache {
+    valid: Vec<bool>
+    sun_dir: Vec<V3>
+    centre: Vec<V3>
+    radius: Vec<f64>
+    static_sig: Vec<u64>
+    last_frame: Vec<u64>
+    redraws: Vec<u64>
+    skips: u64
+}
+
+pub fn shadow_cache_new() -> ShadowCache {
+    ShadowCache {
+        valid: Vec.filled<bool>(CASCADE_COUNT, false),
+        sun_dir: Vec.filled<V3>(CASCADE_COUNT, v3(0.0, 1.0, 0.0)),
+        centre: Vec.filled<V3>(CASCADE_COUNT, v3(0.0, 0.0, 0.0)),
+        radius: Vec.filled<f64>(CASCADE_COUNT, 0.0),
+        static_sig: Vec.filled<u64>(CASCADE_COUNT, 0u64),
+        last_frame: Vec.filled<u64>(CASCADE_COUNT, 0u64),
+        redraws: Vec.filled<u64>(CASCADE_COUNT, 0u64),
+        skips: 0u64,
+    }
+}
+
+pub fn shadow_stagger(cascade: u64) -> u64 {
+    if cascade == 0u64 { 1u64 }
+    else if cascade == 1u64 { 2u64 } else { 4u64 }
+}
+
+// Decide this frame's cascade redraws. dynamic_mask bit i =
+// cascade i contains a moving caster this frame. Returns
+// [redraw0, redraw1, redraw2]; updates the cache for the
+// cascades it schedules.
+pub fn shadow_cache_plan(mut cache: ShadowCache, frame: u64,
+    sun_dir: V3, cascades: Vec<Cascade>, static_sig: u64,
+    dynamic_mask: u64) -> Vec<bool> {
+    let plan = Vec.filled<bool>(CASCADE_COUNT, false)
+    for i in 0..CASCADE_COUNT {
+        let changed = !cache.valid[i]
+            || vdot(cache.sun_dir[i], sun_dir) < 0.99995
+            || vlen(vsub(cache.centre[i],
+                cascades[i].centre)) > 0.000001
+            || (cache.radius[i] - cascades[i].radius).abs()
+                > 0.000001
+            || cache.static_sig[i] != static_sig
+        let dynamic = (dynamic_mask >> i) & 1u64 == 1u64
+        let due = frame - cache.last_frame[i]
+            >= shadow_stagger(i)
+        if changed || (dynamic && due) {
+            plan[i] = true
+            cache.valid[i] = true
+            cache.sun_dir[i] = sun_dir
+            cache.centre[i] = cascades[i].centre
+            cache.radius[i] = cascades[i].radius
+            cache.static_sig[i] = static_sig
+            cache.last_frame[i] = frame
+            cache.redraws[i] = cache.redraws[i] + 1u64
+        } else {
+            cache.skips = cache.skips + 1u64
+        }
+    }
+    plan
+}
+
+// Static caster signature over a tri stream (sampled, cheap):
+// count + quantized positions/colours of a stride sample.
+// Any residency/set rebuild that changes geometry changes
+// the signature with overwhelming probability; the count
+// alone catches most rebuilds.
+pub fn lighting_static_sig(tris: Vec<Tri>) -> u64 {
+    let h: u64 = 1469598103
+    h = (h ^ tris.len()) * 1000003u64 % 2147483647u64
+    let stride = if tris.len() > 512u64 {
+        tris.len() / 512u64 } else { 1u64 }
+    let i: u64 = 0
+    while i < tris.len() {
+        let t = tris[i]
+        for v in [t.a, t.b, t.c] {
+            for q in [(v.x * 64.0).to_i64(),
+                (v.y * 64.0).to_i64(), (v.z * 64.0).to_i64()] {
+                let u = if q < 0i64 { (-q).to_u64() * 2u64 + 1u64 }
+                    else { q.to_u64() * 2u64 }
+                h = (h ^ u) * 1000003u64 % 2147483647u64
+            }
+        }
+        i = i + stride
+    }
+    h
+}
+
+// ---- clustered assignment (CPU froxels) ------------------------
+
+pub struct ClusterAssign {
+    counts: Vec<u64> // per cluster, <= CLUSTER_PER_MAX
+    indices: Vec<u64> // flat cluster_count * CLUSTER_PER_MAX
+    total: u64 // assignments stored
+    overflow: u64 // assignments dropped at the per-cluster cap
+    culled: u64 // lights outside the froxel volume entirely
+    nonempty: u64
+    max_per_cluster: u64
+}
+
+pub fn cluster_index(tx: u64, ty: u64, slice: u64) -> u64 {
+    (slice * CLUSTER_TILES_Y + ty) * CLUSTER_TILES_X + tx
+}
+
+pub fn cluster_slice_for_depth(z: f64) -> u64 {
+    let zz = clampf(z, CLUSTER_NEAR, CLUSTER_FAR)
+    let f = (zz / CLUSTER_NEAR).ln()
+        / (CLUSTER_FAR / CLUSTER_NEAR).ln()
+        * CLUSTER_SLICES.to_f64()
+    let s = f.floor().to_u64()
+    if s >= CLUSTER_SLICES { CLUSTER_SLICES - 1u64 } else { s }
+}
+
+fn clamp_tile(v: f64, tiles: u64) -> u64 {
+    if v < 0.0 { 0u64 }
+    else if v >= tiles.to_f64() { tiles - 1u64 }
+    else { v.floor().to_u64() }
+}
+
+// Assign lights to froxels. Conservative: a light's view-space
+// bounding box is projected (x/z and y/z interval extremes)
+// and depth-sliced; every overlapped cluster gets the light
+// and the shader distance-culls exactly. Over-inclusion
+// costs a few fragment iterations, under-inclusion would
+// pop -- so the box, not the sphere, is projected.
+pub fn cluster_assign(lights: Vec<Light>, eye: V3,
+    target: V3, fov_deg: f64, aspect: f64) -> ClusterAssign {
+    let n_clusters = cluster_count()
+    let counts = Vec.filled<u64>(n_clusters, 0u64)
+    let indices = Vec.filled<u64>(
+        n_clusters * CLUSTER_PER_MAX, 0u64)
+    let total: u64 = 0
+    let overflow: u64 = 0
+    let culled: u64 = 0
+    let fwd = vnorm(vsub(target, eye))
+    let right = vnorm(vcross(fwd, v3(0.0, 1.0, 0.0)))
+    let up = vcross(right, fwd)
+    let tan_v = (fov_deg * 3.14159265 / 360.0).sin()
+        / (fov_deg * 3.14159265 / 360.0).cos()
+    let tan_h = tan_v * aspect
+    let n_lights = std.num.min(lights.len(), LIGHT_MAX)
+    // Nearest lights claim cluster slots first: overflow
+    // drops far lights, not arbitrary list order.
+    let order = Vec.new<u64>()
+    for i in 0..n_lights { order.push(i) }
+    for i in 1u64..n_lights {
+        let key = order[i]
+        let kd = vlen(vsub(lights[key].pos, eye))
+        let j = i
+        while j > 0u64
+            && vlen(vsub(lights[order[j - 1u64]].pos, eye))
+                > kd {
+            order[j] = order[j - 1u64]
+            j = j - 1u64
+        }
+        order[j] = key
+    }
+    for oi in 0..n_lights {
+        let li = order[oi]
+        let light = lights[li]
+        let rel = vsub(light.pos, eye)
+        let vx = vdot(rel, right)
+        let vy = vdot(rel, up)
+        let vz = vdot(rel, fwd)
+        let r = light.radius
+        if vz + r < CLUSTER_NEAR || vz - r > CLUSTER_FAR {
+            culled = culled + 1u64
+            continue
+        }
+        let z0 = std.num.max(vz - r, CLUSTER_NEAR)
+        let z1 = std.num.min(vz + r, CLUSTER_FAR)
+        // NDC interval of the light sphere: centre angle
+        // +- asin(r/dist) per axis (tighter than bounding
+        // box ratio extremes, which over-assigned ~2x).
+        let dist = vlen(rel)
+        let x_lo: f64 = -1000000.0
+        let x_hi: f64 = 1000000.0
+        let y_lo: f64 = -1000000.0
+        let y_hi: f64 = 1000000.0
+        if dist > r && vz > 0.0 {
+            let alpha = std.num.min(r / dist, 1.0).asin()
+            let ax = vx.atan2(vz)
+            let ay = vy.atan2(vz)
+            x_lo = (ax - alpha).tan() / tan_h
+            x_hi = (ax + alpha).tan() / tan_h
+            y_lo = (ay - alpha).tan() / tan_v
+            y_hi = (ay + alpha).tan() / tan_v
+        }
+        if x_hi < -1.0 || x_lo > 1.0 || y_hi < -1.0
+            || y_lo > 1.0 {
+            culled = culled + 1u64
+            continue
+        }
+        let tx0 = clamp_tile((x_lo * 0.5 + 0.5)
+            * CLUSTER_TILES_X.to_f64(), CLUSTER_TILES_X)
+        let tx1 = clamp_tile((x_hi * 0.5 + 0.5)
+            * CLUSTER_TILES_X.to_f64(), CLUSTER_TILES_X)
+        // Screen y is down, view y is up: flip.
+        let ty0 = clamp_tile((0.5 - y_hi * 0.5)
+            * CLUSTER_TILES_Y.to_f64(), CLUSTER_TILES_Y)
+        let ty1 = clamp_tile((0.5 - y_lo * 0.5)
+            * CLUSTER_TILES_Y.to_f64(), CLUSTER_TILES_Y)
+        let s0 = cluster_slice_for_depth(z0)
+        let s1 = cluster_slice_for_depth(z1)
+        for slice in s0..=s1 {
+            for ty in ty0..=ty1 {
+                for tx in tx0..=tx1 {
+                    let ci = cluster_index(tx, ty, slice)
+                    if counts[ci] < CLUSTER_PER_MAX {
+                        indices[ci * CLUSTER_PER_MAX
+                            + counts[ci]] = li
+                        counts[ci] = counts[ci] + 1u64
+                        total = total + 1u64
+                    } else {
+                        overflow = overflow + 1u64
+                    }
+                }
+            }
+        }
+    }
+    let nonempty: u64 = 0
+    let max_per: u64 = 0
+    for c in counts {
+        if c > 0u64 { nonempty = nonempty + 1u64 }
+        if c > max_per { max_per = c }
+    }
+    ClusterAssign { counts: counts, indices: indices,
+        total: total, overflow: overflow, culled: culled,
+        nonempty: nonempty, max_per_cluster: max_per }
+}
+
+// ---- light falloff mirrors (shader: gpu.blood) -----------------
+
+// Windowed inverse-square attenuation, 0 at radius.
+pub fn light_attenuation(dist: f64, radius: f64) -> f64 {
+    if dist >= radius { return 0.0 }
+    let q = dist / radius
+    let window = clampf(1.0 - q * q * q * q, 0.0, 1.0)
+    window * window / (dist * dist + 1.0)
+}
+
+pub fn spot_factor(light: Light, p: V3) -> f64 {
+    let to_p = vnorm(vsub(p, light.pos))
+    let c = vdot(to_p, light.dir)
+    let t = clampf((c - light.cos_outer)
+        / std.num.max(light.cos_inner - light.cos_outer,
+            0.000001), 0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+// LTC area-light approximation (no fitted tables): closest
+// point on the rect, form factor area/(area + pi d^2),
+// facing term, roughness widens the effective rect (the LTC
+// transform's job, approximated). Returns (factor, closest).
+// Behind the rect the factor is 0.
+pub fn area_light_factor(light: Light, p: V3,
+    roughness: f64) -> (f64, V3) {
+    let n = light.dir
+    let tangent = if (n.y).abs() > 0.9 {
+        vnorm(vcross(v3(1.0, 0.0, 0.0), n))
+    } else {
+        vnorm(vcross(v3(0.0, 1.0, 0.0), n))
+    }
+    let bitangent = vcross(n, tangent)
+    let rel = vsub(p, light.pos)
+    let grow = 1.0 + roughness * 1.5
+    let hw = light.area_w * 0.5 * grow
+    let hh = light.area_h * 0.5 * grow
+    let cx = clampf(vdot(rel, tangent), -hw, hw)
+    let cy = clampf(vdot(rel, bitangent), -hh, hh)
+    let closest = vadd(light.pos, vadd(vscale(tangent, cx),
+        vscale(bitangent, cy)))
+    let to_p = vsub(p, closest)
+    let dist = vlen(to_p)
+    if dist < 0.000001 { return (1.0, closest) }
+    let facing = clampf(vdot(vscale(to_p, 1.0 / dist), n),
+        0.0, 1.0)
+    let area = light.area_w * light.area_h * grow * grow
+    let form = area / (area + 3.14159265 * dist * dist)
+    (facing * form * 3.14159265, closest)
+}
+
+// ---- demo lights ------------------------------------------------
+
+// Deterministic demo rig around a pad centre: torch points
+// on a ring/grid, down-spots on posts, area rects as lit
+// windows/doorways in two interior-ish rows. Caller adjusts
+// y to terrain. n caps at LIGHT_MAX.
+pub fn lighting_demo_lights(n: u64, centre: V3) -> Vec<Light> {
+    let lights = Vec.new<Light>()
+    let count = std.num.min(n, LIGHT_MAX)
+    let warm = col(1.0, 0.62, 0.30)
+    let lamp = col(1.0, 0.82, 0.55)
+    let cool = col(0.65, 0.78, 1.0)
+    for i in 0..count {
+        // Golden-angle spiral over the pad, denser inside.
+        let fi = i.to_f64()
+        let ang = fi * 2.399963
+        let rad = 4.0 + (fi / 256.0).sqrt() * 46.0
+        let x = centre.x + ang.cos() * rad
+        let z = centre.z + ang.sin() * rad * 0.8
+        let kind = i % 8u64
+        if kind < 5u64 {
+            let c = if i % 11u64 == 0u64 { cool } else { warm }
+            lights.push(light_point(
+                v3(x, centre.y + 2.3, z), c,
+                16.0 + (i % 5u64).to_f64() * 3.0, 13.0))
+        } else if kind < 7u64 {
+            lights.push(light_spot(
+                v3(x, centre.y + 4.2, z), v3(0.0, -1.0, 0.0),
+                lamp, 42.0, 16.0, 32.0, 55.0))
+        } else {
+            // Window/doorway rect facing the pad centre.
+            let facing = vnorm(vsub(centre, v3(x, centre.y, z)))
+            lights.push(light_area(
+                v3(x, centre.y + 2.0, z), facing,
+                col(1.0, 0.75, 0.45), 9.0, 15.0, 2.4, 1.6))
+        }
+    }
+    lights
+}
+
+// Visible fixtures for the demo rig: dark post + emissive
+// head. Emissive convention: a vertex colour channel > 1.05
+// marks the tri unlit/emissive in gpu_build_mesh (mode 2);
+// everything else in the set is lit (mode 8).
+fn push_cross_quad(mut tris: Vec<Tri>, centre: V3,
+    half_w: f64, half_h: f64, c: Col) {
+    // Two perpendicular vertical quads (4 tris, double-sided
+    // cull-none): cheap fixture geometry that fits the
+    // dynamic tri cap at 256 lights in stream mode.
+    for axis in [v3(1.0, 0.0, 0.0), v3(0.0, 0.0, 1.0)] {
+        let a = vadd(centre, vadd(vscale(axis, -half_w),
+            v3(0.0, -half_h, 0.0)))
+        let b = vadd(centre, vadd(vscale(axis, half_w),
+            v3(0.0, -half_h, 0.0)))
+        let cc = vadd(centre, vadd(vscale(axis, half_w),
+            v3(0.0, half_h, 0.0)))
+        let d = vadd(centre, vadd(vscale(axis, -half_w),
+            v3(0.0, half_h, 0.0)))
+        tris.push(Tri { a: a, b: b, c: cc, ca: c, cb: c,
+            cc: c })
+        tris.push(Tri { a: a, b: cc, c: d, ca: c, cb: c,
+            cc: c })
+    }
+}
+
+pub fn lighting_demo_tris(lights: Vec<Light>) -> Vec<Tri> {
+    let tris = Vec.new<Tri>()
+    for light in lights {
+        let p = light.pos
+        let glow = cscale(light.color, 2.4)
+        if light.kind == LIGHT_AREA {
+            // Lit window/doorway quad facing along dir.
+            let n = light.dir
+            let tangent = if (n.y).abs() > 0.9 {
+                vnorm(vcross(v3(1.0, 0.0, 0.0), n))
+            } else {
+                vnorm(vcross(v3(0.0, 1.0, 0.0), n))
+            }
+            let hw = light.area_w * 0.5
+            let hh = light.area_h * 0.5
+            let a = vadd(p, vadd(vscale(tangent, -hw),
+                v3(0.0, -hh, 0.0)))
+            let b = vadd(p, vadd(vscale(tangent, hw),
+                v3(0.0, -hh, 0.0)))
+            let cc = vadd(p, vadd(vscale(tangent, hw),
+                v3(0.0, hh, 0.0)))
+            let d = vadd(p, vadd(vscale(tangent, -hw),
+                v3(0.0, hh, 0.0)))
+            tris.push(Tri { a: a, b: b, c: cc, ca: glow,
+                cb: glow, cc: glow })
+            tris.push(Tri { a: a, b: cc, c: d, ca: glow,
+                cb: glow, cc: glow })
+        } else {
+            let post_h = if light.kind == LIGHT_SPOT {
+                4.2 } else { 2.3 }
+            push_cross_quad(mut tris,
+                v3(p.x, p.y - post_h * 0.5, p.z),
+                0.06, post_h * 0.5, col(0.16, 0.12, 0.09))
+            push_cross_quad(mut tris, p, 0.22, 0.22, glow)
+        }
+    }
+    tris
+}
+
+// Signature of the light list (upload cache key).
+pub fn lighting_lights_sig(lights: Vec<Light>) -> u64 {
+    let h: u64 = 1469598103
+    h = (h ^ lights.len()) * 1000003u64 % 2147483647u64
+    for light in lights {
+        for q in [(light.pos.x * 64.0).to_i64(),
+            (light.pos.y * 64.0).to_i64(),
+            (light.pos.z * 64.0).to_i64(),
+            (light.intensity * 64.0).to_i64(),
+            light.kind.to_i64()] {
+            let u = if q < 0i64 { (-q).to_u64() * 2u64 + 1u64 }
+                else { q.to_u64() * 2u64 }
+            h = (h ^ u) * 1000003u64 % 2147483647u64
+        }
+    }
+    h
+}
+
+test "cascade splits are practical and monotonic" {
+    let splits = cascade_splits(0.5, 140.0)
+    assert splits.len() == 3u64
+    assert splits[0u64] > 0.5 && splits[0u64] < splits[1u64]
+    assert splits[1u64] < splits[2u64]
+    assert splits[2u64] > 139.9 && splits[2u64] < 140.1
+    // Practical blend: near split far tighter than uniform
+    // (47 m), far split is the shadow far plane.
+    assert splits[0u64] < 20.0
+    let studio = cascade_splits(0.5, 12.0)
+    assert studio[0u64] > 2.0 && studio[0u64] < 4.0
+    // Fitted cascades: radius/texel grow with split, VP maps
+    // the snapped centre inside the ortho box.
+    let eye = v3(0.0, 2.0, 30.0)
+    let cascades = cascade_fit(eye, v3(0.0, 1.0, 0.0),
+        62.0, 16.0 / 9.0, vnorm(v3(0.45, 0.75, 0.65)), 140.0)
+    assert cascades.len() == 3u64
+    assert cascades[0u64].radius < cascades[1u64].radius
+    assert cascades[1u64].radius < cascades[2u64].radius
+    assert cascades[0u64].texel < 0.015
+    assert cascades[2u64].texel > cascades[0u64].texel * 4.0
+    for c in cascades {
+        let clip = mat_point(c.vp.clone(), c.centre)
+        assert clip.x > -0.01 && clip.x < 0.01
+        assert clip.y > -0.01 && clip.y < 0.01
+        assert clip.z > 0.0 && clip.z < 1.0
+        assert (c.texel * SHADOW_MAP_SIZE.to_f64()
+            - c.radius * 2.0).abs() < 0.000001
+    }
+}
+
+test "cascade texel snap is stable under sub-texel motion" {
+    let sun = vnorm(v3(0.45, 0.75, 0.65))
+    let texel = 0.01
+    let centre = v3(10.003, 1.0, -4.997)
+    let snapped = cascade_snap(centre, sun, texel)
+    // Snap moves the centre by at most one texel diagonal.
+    assert vlen(vsub(snapped, centre)) <= texel * 1.5
+    // A focus shift well under a texel (along the light
+    // right axis, staying in the same texel cell) snaps to
+    // the identical centre: no shadow swimming.
+    let (right, _up) = light_basis(sun)
+    let shifted = vadd(centre, vscale(right, texel * 0.1))
+    let snapped2 = cascade_snap(shifted, sun, texel)
+    // Same cell or the neighbouring one, never a drift:
+    // snapped centres differ by a whole number of texels.
+    let d = vdot(vsub(snapped2, snapped), right) / texel
+    assert (d - d.floor()).abs() < 0.001
+        || (d.ceil() - d).abs() < 0.001
+    // Idempotent: snapping a snapped centre is a no-op.
+    let again = cascade_snap(snapped, sun, texel)
+    assert vlen(vsub(again, snapped)) < 0.0000001
+    // Whole-fit stability: tiny eye motion, same snapped
+    // near-cascade centre (radius unchanged).
+    let a = cascade_fit(v3(0.0, 2.0, 30.0), v3(0.0, 1.0, 0.0),
+        62.0, 16.0 / 9.0, sun, 140.0)
+    let b = cascade_fit(v3(0.001, 2.0, 30.0),
+        v3(0.001, 1.0, 0.0), 62.0, 16.0 / 9.0, sun, 140.0)
+    assert vlen(vsub(a[0u64].centre, b[0u64].centre))
+        <= a[0u64].texel * 1.5
+}
+
+test "cluster assignment counts, culling and cap" {
+    let eye = v3(0.0, 1.7, 0.0)
+    let target = v3(0.0, 1.7, -10.0)
+    // One light dead ahead: assigned, to the centre tiles.
+    let one = Vec.new<Light>()
+    one.push(light_point(v3(0.0, 2.0, -20.0),
+        col(1.0, 1.0, 1.0), 10.0, 8.0))
+    let a = cluster_assign(one, eye, target, 62.0, 16.0 / 9.0)
+    assert a.total > 0u64 && a.culled == 0u64
+    assert a.max_per_cluster == 1u64
+    let centre_slice = cluster_slice_for_depth(20.0)
+    let ci = cluster_index(CLUSTER_TILES_X / 2u64,
+        CLUSTER_TILES_Y / 2u64, centre_slice)
+    assert a.counts[ci] == 1u64
+    // Behind the camera and beyond cluster far: culled.
+    let far = Vec.new<Light>()
+    far.push(light_point(v3(0.0, 2.0, 30.0),
+        col(1.0, 1.0, 1.0), 10.0, 8.0))
+    far.push(light_point(v3(0.0, 2.0, -400.0),
+        col(1.0, 1.0, 1.0), 10.0, 8.0))
+    far.push(light_point(v3(200.0, 2.0, -20.0),
+        col(1.0, 1.0, 1.0), 10.0, 8.0))
+    let b = cluster_assign(far, eye, target, 62.0, 16.0 / 9.0)
+    assert b.culled == 3u64 && b.total == 0u64
+    // Cap: 64 lights at one spot overflow the per-cluster
+    // cap, counts never exceed it, total+overflow accounts
+    // for every attempted assignment.
+    let many = Vec.new<Light>()
+    for _i in 0..64u64 {
+        many.push(light_point(v3(0.0, 2.0, -20.0),
+            col(1.0, 1.0, 1.0), 10.0, 8.0))
+    }
+    let c = cluster_assign(many, eye, target, 62.0, 16.0 / 9.0)
+    assert c.max_per_cluster == CLUSTER_PER_MAX
+    assert c.overflow > 0u64
+    let sum: u64 = 0
+    for count in c.counts {
+        assert count <= CLUSTER_PER_MAX
+        sum = sum + count
+    }
+    assert sum == c.total
+    // Demo rig at the acceptance count assigns sanely.
+    let demo = lighting_demo_lights(256u64, v3(0.0, 0.0, -70.0))
+    assert demo.len() == 256u64
+    let d = cluster_assign(demo, v3(0.0, 2.0, 15.0),
+        v3(0.0, 2.0, -70.0), 62.0, 16.0 / 9.0)
+    assert d.total > 256u64
+    assert d.nonempty > 50u64
+    assert d.max_per_cluster <= CLUSTER_PER_MAX
+    // Slice mapping is log: near slices are thin.
+    assert cluster_slice_for_depth(0.5) == 0u64
+    assert cluster_slice_for_depth(256.0)
+        == CLUSTER_SLICES - 1u64
+    assert cluster_slice_for_depth(2.0)
+        < cluster_slice_for_depth(20.0)
+}
+
+test "static shadow cache invalidation and stagger" {
+    let sun = vnorm(v3(0.45, 0.75, 0.65))
+    let cascades = cascade_fit(v3(0.0, 2.0, 30.0),
+        v3(0.0, 1.0, 0.0), 62.0, 16.0 / 9.0, sun, 140.0)
+    let cache = shadow_cache_new()
+    // Frame 0: everything redraws (cold cache).
+    let p0 = shadow_cache_plan(mut cache, 0u64, sun,
+        cascades, 42u64, 0u64)
+    assert p0[0u64] && p0[1u64] && p0[2u64]
+    // Static scene, no dynamic casters: pure cache hits.
+    for frame in 1..=16u64 {
+        let p = shadow_cache_plan(mut cache, frame, sun,
+            cascades, 42u64, 0u64)
+        assert !p[0u64] && !p[1u64] && !p[2u64]
+    }
+    assert cache.skips == 48u64
+    // Dynamic casters in all cascades: stagger 1/2/4.
+    let dyn_all: u64 = 7
+    let p17 = shadow_cache_plan(mut cache, 17u64, sun,
+        cascades, 42u64, dyn_all)
+    assert p17[0u64] && p17[1u64] && p17[2u64]
+    let p18 = shadow_cache_plan(mut cache, 18u64, sun,
+        cascades, 42u64, dyn_all)
+    assert p18[0u64] && !p18[1u64] && !p18[2u64]
+    let p19 = shadow_cache_plan(mut cache, 19u64, sun,
+        cascades, 42u64, dyn_all)
+    assert p19[0u64] && p19[1u64] && !p19[2u64]
+    let p21 = shadow_cache_plan(mut cache, 21u64, sun,
+        cascades, 42u64, dyn_all)
+    assert p21[2u64]
+    // Sun move invalidates every cascade immediately.
+    let sun2 = vnorm(v3(0.30, 0.80, 0.52))
+    let cascades2 = cascade_fit(v3(0.0, 2.0, 30.0),
+        v3(0.0, 1.0, 0.0), 62.0, 16.0 / 9.0, sun2, 140.0)
+    let p22 = shadow_cache_plan(mut cache, 22u64, sun2,
+        cascades2, 42u64, 0u64)
+    assert p22[0u64] && p22[1u64] && p22[2u64]
+    // Static signature change (set rebuild) invalidates.
+    let p23 = shadow_cache_plan(mut cache, 23u64, sun2,
+        cascades2, 43u64, 0u64)
+    assert p23[0u64] && p23[1u64] && p23[2u64]
+    // Camera move to a new snapped centre invalidates.
+    let cascades3 = cascade_fit(v3(0.0, 2.0, 10.0),
+        v3(0.0, 1.0, -20.0), 62.0, 16.0 / 9.0, sun2, 140.0)
+    let p24 = shadow_cache_plan(mut cache, 24u64, sun2,
+        cascades3, 43u64, 0u64)
+    assert p24[0u64]
+    // Signature: identical tris, identical sig; moved tri,
+    // different sig.
+    let tris = Vec.new<Tri>()
+    tris.push(Tri { a: v3(0.0, 0.0, 0.0), b: v3(1.0, 0.0, 0.0),
+        c: v3(0.0, 1.0, 0.0), ca: col(1.0, 0.0, 0.0),
+        cb: col(0.0, 1.0, 0.0), cc: col(0.0, 0.0, 1.0) })
+    let sig_a = lighting_static_sig(tris)
+    assert sig_a == lighting_static_sig(tris.clone())
+    tris[0u64].a = v3(5.0, 0.0, 0.0)
+    assert lighting_static_sig(tris) != sig_a
+}
+
+test "day night sun sky and ambient" {
+    let noon = lighting_at_hour(12.0, Vec.new<Light>(), 140.0)
+    assert noon.sun_dir.y > 0.75
+    assert noon.day_factor > 0.99
+    assert noon.sun_color.g > 2.5
+    assert noon.ambient.r > 0.15
+    let night = lighting_at_hour(0.0, Vec.new<Light>(), 140.0)
+    assert night.day_factor == 0.0
+    assert night.sun_dir.y > 0.3 // moon, cascades well-formed
+    assert night.sun_color.b > night.sun_color.r
+    assert night.sun_color.r < 0.3
+    assert night.sky_top.r < noon.sky_top.r * 0.2
+    assert night.ambient.r < noon.ambient.r * 0.25
+    // Dawn: warm sun, orange horizon.
+    let dawn = lighting_at_hour(6.6, Vec.new<Light>(), 140.0)
+    assert dawn.sun_color.r > dawn.sun_color.b * 1.5
+    assert dawn.sky_horizon.r > dawn.sky_horizon.b
+    assert dawn.day_factor > 0.0 && dawn.day_factor < 0.8
+    // Default hour keeps the studio key modelling.
+    let def = lighting_default()
+    let key = vnorm(v3(0.45, 0.75, 0.65))
+    assert vdot(def.sun_dir, key) > 0.95
+    assert def.day_factor > 0.99
+    // Hour wraps.
+    let wrapped = lighting_at_hour(36.0, Vec.new<Light>(),
+        140.0)
+    assert wrapped.hour == 12.0
+}
+
+test "spot area and attenuation mirrors" {
+    // Attenuation: finite at 0, zero at radius, monotonic.
+    assert light_attenuation(0.0, 10.0) == 1.0
+    assert light_attenuation(10.0, 10.0) == 0.0
+    assert light_attenuation(2.0, 10.0)
+        > light_attenuation(5.0, 10.0)
+    // Spot: centre 1, outside outer cone 0.
+    let spot = light_spot(v3(0.0, 4.0, 0.0),
+        v3(0.0, -1.0, 0.0), col(1.0, 1.0, 1.0), 40.0, 16.0,
+        30.0, 50.0)
+    assert spot_factor(spot, v3(0.0, 0.0, 0.0)) > 0.99
+    assert spot_factor(spot, v3(10.0, 0.0, 0.0)) == 0.0
+    let edge = spot_factor(spot, v3(2.9, 0.0, 0.0))
+    assert edge > 0.0 && edge < 1.0
+    // Area: facing centre beats edge and behind; bigger
+    // rect and roughness both spread more light off-axis.
+    let area = light_area(v3(0.0, 2.0, 0.0),
+        v3(0.0, 0.0, 1.0), col(1.0, 1.0, 1.0), 9.0, 15.0,
+        2.4, 1.6)
+    let (centre, _c) = area_light_factor(area,
+        v3(0.0, 2.0, 3.0), 0.3)
+    let (side, _s) = area_light_factor(area,
+        v3(4.0, 2.0, 3.0), 0.3)
+    let (behind, _b) = area_light_factor(area,
+        v3(0.0, 2.0, -3.0), 0.3)
+    assert centre > side && side > 0.0
+    assert behind == 0.0
+    let (rough_side, _r) = area_light_factor(area,
+        v3(4.0, 2.0, 3.0), 1.0)
+    assert rough_side > side
+    let big = light_area(v3(0.0, 2.0, 0.0),
+        v3(0.0, 0.0, 1.0), col(1.0, 1.0, 1.0), 9.0, 15.0,
+        4.8, 3.2)
+    let (big_centre, _bc) = area_light_factor(big,
+        v3(0.0, 2.0, 3.0), 0.3)
+    assert big_centre > centre
+    // Demo rig kinds and fixtures.
+    let demo = lighting_demo_lights(256u64, v3(0.0, 0.0, 0.0))
+    let kinds = Vec.filled<u64>(3u64, 0u64)
+    for light in demo { kinds[light.kind] = kinds[light.kind] + 1u64 }
+    assert kinds[LIGHT_POINT] == 160u64
+    assert kinds[LIGHT_SPOT] == 64u64
+    assert kinds[LIGHT_AREA] == 32u64
+    let tris = lighting_demo_tris(demo)
+    assert tris.len() > 256u64
+    let emissive: u64 = 0
+    for t in tris {
+        if t.ca.r > 1.05 || t.ca.g > 1.05 || t.ca.b > 1.05 {
+            emissive = emissive + 1u64
+        }
+    }
+    assert emissive > 0u64
+    // Packing contract arithmetic.
+    assert LIGHT_MAX * LIGHT_PACK_BYTES == LIGHTS_BUFFER_BYTES
+    assert cluster_count() == 2304u64
+    assert cluster_count() * (1u64 + CLUSTER_PER_MAX)
+        == CLUSTER_DATA_U32
+    assert CLUSTER_DATA_U32 * 4u64 == CLUSTER_BUFFER_BYTES
+}

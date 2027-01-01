@@ -97,6 +97,11 @@ pub struct Window {
     code_space: u32
     code_v: u32
     code_o: u32
+    code_e: u32
+    code_f: u32
+    code_p: u32
+    code_f5: u32
+    code_f9: u32
     lock_wanted: bool
     prev_keys: Vec<u8>
 }
@@ -114,18 +119,33 @@ pub struct WinInput {
     toggle_view: bool
     cycle_outfit: bool
     toggle_lock: bool
+    interact: bool // E rising edge (UI prompt)
+    possess: bool // F rising edge (possess nearest / return)
+    toggle_profile: bool // P rising edge (profile HUD)
+    save_game: bool // F5 rising edge
+    load_game: bool // F9 rising edge
     quit: bool
     resized: bool
     mouse_dx: f64
     mouse_dy: f64
+    // Absolute pointer for 2D UI (valid when not grabbed;
+    // click is a per-frame ButtonPress edge, caller zeroes).
+    mouse_x: f64
+    mouse_y: f64
+    mouse_down: bool
+    click: bool
 }
 
 pub fn win_input_new() -> WinInput {
     WinInput { w: false, a: false, s: false, d: false,
         shift: false, space: false, toggle_view: false, cycle_outfit: false,
-        toggle_lock: false,
+        toggle_lock: false, interact: false, possess: false,
+        toggle_profile: false, save_game: false,
+        load_game: false,
         quit: false, resized: false,
-        mouse_dx: 0.0, mouse_dy: 0.0 }
+        mouse_dx: 0.0, mouse_dy: 0.0,
+        mouse_x: 0.0, mouse_y: 0.0,
+        mouse_down: false, click: false }
 }
 
 fn c_bytes(s: str) -> Vec<u8> {
@@ -207,7 +227,7 @@ pub fn window_open(w: u64, h: u64, title: str)
     }
     // KeyPress|KeyRelease|ButtonPress|PointerMotion|
     // StructureNotify|Exposure
-    let mask: i64 = 1 + 2 + 4 + 64 + 131072 + 32768 + 2097152
+    let mask: i64 = 1 + 2 + 4 + 8 + 64 + 131072 + 32768 + 2097152
     let _ = X11Lib.select_input(fp[X_SELECT], dpy, win, mask)
     let _ = X11Lib.store_name(fp[X_NAME], dpy, win, c_bytes(title))
     let wm_delete = X11Lib.intern_atom(fp[X_ATOM], dpy,
@@ -234,6 +254,11 @@ pub fn window_open(w: u64, h: u64, title: str)
         code_space: X11Lib.keysym_to_keycode(kc, dpy, 0x20u64),
         code_v: X11Lib.keysym_to_keycode(kc, dpy, 0x76u64),
         code_o: X11Lib.keysym_to_keycode(kc, dpy, 0x6fu64),
+        code_e: X11Lib.keysym_to_keycode(kc, dpy, 0x65u64),
+        code_f: X11Lib.keysym_to_keycode(kc, dpy, 0x66u64),
+        code_p: X11Lib.keysym_to_keycode(kc, dpy, 0x70u64),
+        code_f5: X11Lib.keysym_to_keycode(kc, dpy, 0xffc2u64),
+        code_f9: X11Lib.keysym_to_keycode(kc, dpy, 0xffc6u64),
         lock_wanted: true,
         prev_keys: Vec.filled<u8>(32u64, 0u8),
     }
@@ -316,6 +341,8 @@ pub fn window_poll(mut win: Window, mut input: WinInput)
             // V/O/Esc/Q actions: keymap edges below (KeyPress
             // for these is swallowed under grab/XWayland).
         } else if kind == 6i32 { // MotionNotify
+            input.mouse_x = ev_i32(ev, 64u64).to_f64()
+            input.mouse_y = ev_i32(ev, 68u64).to_f64()
             if win.grabbed {
                 let cx = (win.w / 2u64).to_i32()
                 let cy = (win.h / 2u64).to_i32()
@@ -331,9 +358,17 @@ pub fn window_poll(mut win: Window, mut input: WinInput)
                         0u32, cx, cy)
                 }
             }
-        } else if kind == 4i32 { // ButtonPress: click re-grabs
-            win.lock_wanted = true
-            if !win.grabbed { window_grab(mut win) }
+        } else if kind == 4i32 { // ButtonPress
+            // Recorded for 2D UI; the play loop re-grabs only
+            // when the click did not land on a widget.
+            input.mouse_x = ev_i32(ev, 64u64).to_f64()
+            input.mouse_y = ev_i32(ev, 68u64).to_f64()
+            input.mouse_down = true
+            input.click = true
+        } else if kind == 5i32 { // ButtonRelease
+            input.mouse_x = ev_i32(ev, 64u64).to_f64()
+            input.mouse_y = ev_i32(ev, 68u64).to_f64()
+            input.mouse_down = false
         } else if kind == 9i32 { // FocusIn: re-assert if wanted
             if win.lock_wanted && !win.grabbed {
                 window_grab(mut win)
@@ -373,6 +408,21 @@ pub fn window_poll(mut win: Window, mut input: WinInput)
     }
     if key_edge(win.prev_keys, keys, win.code_o) {
         input.cycle_outfit = true
+    }
+    if key_edge(win.prev_keys, keys, win.code_e) {
+        input.interact = true
+    }
+    if key_edge(win.prev_keys, keys, win.code_f) {
+        input.possess = true
+    }
+    if key_edge(win.prev_keys, keys, win.code_p) {
+        input.toggle_profile = true
+    }
+    if key_edge(win.prev_keys, keys, win.code_f5) {
+        input.save_game = true
+    }
+    if key_edge(win.prev_keys, keys, win.code_f9) {
+        input.load_game = true
     }
     if key_edge(win.prev_keys, keys, win.code_esc) {
         input.toggle_lock = true

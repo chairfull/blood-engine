@@ -12,6 +12,26 @@
 //   atrium nav-test [doc] [tile_n]  grid A* sample queries
 //   atrium play [--npcs N] [--npc-asset path] [doc] [w] [h] [frames]
 //   atrium replay [script|-] [doc]      headless input proof
+//   atrium stream-test [doc]  streaming cells proof (STREAMING.md)
+//   atrium play --stream  streamed cells + portal demo
+//   atrium bench-cluster [asset] [n]  Nanite-lite clusters/LOD
+//                               CPU select (docs/NANITE.md)
+//   atrium shot-cluster [path] [asset] [dist]  selected clusters,
+//                               debug colours, software render
+//   atrium shot-pbr [path] [w] [h] [gpu|sw]  material grid demo
+//                               (docs/PBR.md)
+//   atrium bench-lights [n] [hour] [doc]  clustered lights +
+//                               cascades CPU bench (LIGHTING.md)
+//   atrium face-test [asset|-]  face/hair headless proof
+//                               (docs/FACE-HAIR.md)
+//   atrium shot-face [path] [asset] [atlas|-] [expr] [t]
+//                               [hair-lod|-1] [sw|gpu] [w] [h]
+//   atrium play --lights N --time H [--cycle]  demo rig +
+//                               day/night (docs/LIGHTING.md)
+//   atrium quest-test [doc]  areas/look/bus/quest/storylet/
+//                               memory replay (docs/QUEST.md)
+//   atrium anim-test [asset|-]  blend/root/IK/look/transition
+//                               proof (docs/ANIMATION.md)
 //   atrium bench / bench-gltf   headless frames, prints mean frame ms
 //   atrium help
 //
@@ -82,21 +102,26 @@ pub fn render_model_tris(mut f: Frame, cam: Camera, model: GltfModel,
         let ic = model.indices[tri * 3u64 + 2u64]
         let mat_i = if tri < model.tri_material.len() {
             model.tri_material[tri] } else { 0u64 }
-        let textured = mat_i < model.mat_tex.len()
-            && model.mat_tex[mat_i] == 1u64
+        let textured = mat_i < model.mat_slot_base.len()
+            && model.mat_slot_base[mat_i] >= 0i64
+            && mat_i == model.tex_material
         let is_eye = studio && mat_i < model.mat_names.len()
             && str_contains_ci(model.mat_names[mat_i], "eye")
         let rough = if mat_i < model.mat_rough.len() {
-            model.mat_rough[mat_i] } else { 0.6 }
+            model.mat_rough[mat_i] } else { 1.0 }
+        let metal = if mat_i < model.mat_metal.len() {
+            model.mat_metal[mat_i] } else { 0.0 }
+        // Software path is the parity/fallback renderer: GGX
+        // specular by authored roughness, metallic-boosted. The
+        // full map/env PBR is the GPU shader (docs/PBR.md).
         let spec: f64 = if !studio { 1.2 }
             else if is_eye { 1.1 }
             else if textured { 3.2 }
-            else if rough < 0.75 { 1.0 }
-            else { 0.25 }
+            else if rough < 0.75 { 1.0 + metal * 2.0 }
+            else { 0.25 + metal * 1.5 }
         let use_rough: f64 = if !studio { 0.55 }
             else if is_eye { 0.10 }
-            else if textured { clampf(rough, 0.38, 0.62) }
-            else { rough }
+            else { clampf(rough, 0.05, 1.0) }
         let albedo = if textured || is_eye { col(1.0, 1.0, 1.0) }
             else if mat_i < model.mat_colors.len() {
                 model.mat_colors[mat_i] }
@@ -209,7 +234,7 @@ fn gpu_scene(path: str, scene: SceneDraw,
     fails { std.sys.IoError } {
     let result = try {
                 gpu_render(scene, w, h, frames, joint_frames,
-                    Vec.new<CrowdInstance>(), shadow_view_proj())?
+                    Vec.new<CrowdInstance>())?
             } catch {
                 e => {
                     out("gpu unavailable: ${e.message}\n")?
@@ -222,7 +247,7 @@ fn gpu_scene(path: str, scene: SceneDraw,
 
 // GPU crowd bench: N instances of one character (GLB or baked
 // .atrium-asset via load_any), grid layout, varied yaw/phase,
-// 1920x1080 MSAA + one shadow cascade over the grid. Adapter name
+// 1920x1080 MSAA + 3 shadow cascades over the grid. Adapter name
 // printed with every number (lavapipe is not R9 data).
 fn gpu_crowd(shot_path: str, asset: str, move model: GltfModel,
     load_ms: f64, count: u64, frames: u64)
@@ -230,11 +255,9 @@ fn gpu_crowd(shot_path: str, asset: str, move model: GltfModel,
     fails { std.sys.IoError } {
     let char_tris = model.indices.len() / 3u64
     let (scene, instances, layout) = crowd_scene(move model, count)
-    let shadow = shadow_view_proj_for(layout.centre,
-        layout.shadow_radius)
     let result = try {
                 gpu_render(scene, 1920u64, 1080u64, frames,
-                    Vec.new<Vec<Mat4>>(), instances, shadow)?
+                    Vec.new<Vec<Mat4>>(), instances)?
             } catch {
                 e => {
                     out("gpu unavailable: ${e.message}\n")?
@@ -251,7 +274,7 @@ pub fn main() fails { std.sys.IoError } {
     provide { std.Unsafe } {
      provide { std.sys.Host } {
        provide { bgpu.Gpu, std.Log.Null } {
-        provide { X11Lib } {
+        provide { X11Lib, AudioLib } {
         let args = std.os.args()
         let verb = if args.len() > 0u64 { args[0u64] } else { "help" }
         if verb == "shot" {
@@ -437,7 +460,9 @@ pub fn main() fails { std.sys.IoError } {
             let bytes = asset_bake(model)
             let bake_ms = (std.perf.now_ns() - t1).to_f64() / 1000000.0
             std.sys.Fs.write_atomic(out_path, bytes.view_of())?
-            out("bake ${out_path} from ${asset} atlas=${atlas} tex_ok=${tex_ok} verts=${model.positions.len()} tris=${model.indices.len() / 3u64} joints=${model.skin_joints.len()} morphs=${model.morph_count} morph-entries=${model.morph_verts.len()} tex=${model.tex_w}x${model.tex_h} src ${src_bytes} bytes -> baked ${bytes.len()} bytes parse ${parse_ms} ms bake-write ${bake_ms} ms\n")?
+            let (map_base, map_mr, map_normal, map_ao)
+                = model_map_counts(model)
+            out("bake ${out_path} from ${asset} atlas=${atlas} tex_ok=${tex_ok} verts=${model.positions.len()} tris=${model.indices.len() / 3u64} joints=${model.skin_joints.len()} morphs=${model.morph_count} morph-entries=${model.morph_verts.len()} materials=${model.mat_colors.len()} maps base=${map_base} mr=${map_mr} normal=${map_normal} ao=${map_ao} bank-images=${model.textures.len()} bank-bytes=${model_bank_bytes(model)} tex=${model.tex_w}x${model.tex_h} src ${src_bytes} bytes -> baked ${bytes.len()} bytes parse ${parse_ms} ms bake-write ${bake_ms} ms\n")?
         } else if verb == "shot-baked" {
             // shot-baked [path] [asset] [atlas|-] [yaw] [mode] [w] [h]
             // Same framing as shot-studio; asset may be .glb or
@@ -666,14 +691,28 @@ pub fn main() fails { std.sys.IoError } {
             // loads no character asset. Asset may be .glb or
             // baked .atrium-asset (load_any).
             let uncapped = args.contains("--uncapped")
+            let stream_mode = args.contains("--stream")
+            let cycle = args.contains("--cycle")
+            let dynres_on = args.contains("--dynres")
             let npc_count = NPC_DEFAULT_COUNT
             let npc_asset = "assets/CesiumMan.glb"
+            let light_count: u64 = 0
+            let hour: f64 = 10.2
             let pargs = Vec.new<str>()
             let ai: u64 = 0
             while ai < args.len() {
                 let a = args[ai]
-                if a == "--uncapped" {
+                if a == "--uncapped" || a == "--stream"
+                    || a == "--cycle" || a == "--dynres" {
                     ai = ai + 1u64
+                } else if a == "--lights"
+                    && ai + 1u64 < args.len() {
+                    light_count = parse_u64(args[ai + 1u64])
+                    ai = ai + 2u64
+                } else if a == "--time"
+                    && ai + 1u64 < args.len() {
+                    hour = parse_f64(args[ai + 1u64])
+                    ai = ai + 2u64
                 } else if a == "--npcs" && ai + 1u64 < args.len() {
                     npc_count = parse_u64(args[ai + 1u64])
                     ai = ai + 2u64
@@ -696,7 +735,10 @@ pub fn main() fails { std.sys.IoError } {
                 parse_u64(pargs[4u64]) } else { 0u64 }
             let data = std.sys.Fs.read(doc_path)?
             let doc = stamp_doc_parse(move data)
-            let tile = terrain_bake(doc, 256u64)
+            // Stream mode bakes cells on demand; no whole tile.
+            let tile = if stream_mode {
+                terrain_bake(doc, 2u64)
+            } else { terrain_bake(doc, 256u64) }
             let model = model_empty()
             if true { // player body always; NPCs share asset
                 let loaded: (GltfModel, f64) = try {
@@ -714,8 +756,14 @@ pub fn main() fails { std.sys.IoError } {
                     out("play npc asset=${npc_asset} verts=${model.positions.len()} joints=${model.skin_joints.len()} load ${loaded.1} ms\n")?
                 }
             }
-            play_loop(doc, tile, w, h, frames, uncapped,
-                npc_count, move model)?
+            if stream_mode {
+                stream_play_loop(doc, w, h, frames, uncapped,
+                    move model, light_count, hour, cycle)?
+            } else {
+                play_loop(doc, tile, w, h, frames, uncapped,
+                    npc_count, move model, light_count, hour,
+                    cycle, dynres_on)?
+            }
         } else if verb == "replay" {
             // replay [script|-] [doc]  default: built-in script
             let script_path = if args.len() > 1u64 { args[1u64] }
@@ -745,6 +793,588 @@ pub fn main() fails { std.sys.IoError } {
                 fail std.sys.IoError { kind: .Invalid,
                     path: "replay" }
             }
+        } else if verb == "face-test" {
+            // face-test [asset|-]: synthetic proof always; with
+            // an asset, also its morph-name mapping + per-
+            // expression displacement. No render.
+            let t0 = std.perf.now_ns()
+            let (passed, failed, log) = face_self_test()
+            out("face-test\n${log}")?
+            let asset = if args.len() > 1u64 { args[1u64] }
+                else { "-" }
+            if asset != "-" {
+                let (model, load_ms) = load_any(asset, "-")?
+                let rig = face_rig_from_model(model)
+                out("face-test asset=${asset} load ${load_ms} ms verts=${model.positions.len()} morphs=${model.morph_count} entries=${model.morph_verts.len()} names=${model.morph_names.len()} mapped=${rig.mapped_channels}/20\n")?
+                for ch in 0..FACE_CHANNELS {
+                    if rig.rows[ch].is_empty() { continue }
+                    let pose = face_pose_neutral()
+                    pose.channels[ch] = 1.0
+                    let w = face_morph_weights(rig, pose)
+                    let (disp, vert, touched) =
+                        morph_displacement(model, w)
+                    out("face-test channel ${face_channel_name(ch)} rows=${rig.rows[ch].len()} disp=${disp} vert=${vert} touched=${touched}\n")?
+                }
+            }
+            let ms = (std.perf.now_ns() - t0).to_f64() / 1000000.0
+            out("face-test pass=${passed} fail=${failed} ${ms} ms\n")?
+            if failed > 0u64 {
+                fail std.sys.IoError { kind: .Invalid,
+                    path: "face-test" }
+            }
+        } else if verb == "anim-test" {
+            // anim-test [asset|-]: synthetic proof always
+            // (blend weights, root displacement, IK reach/
+            // clamp, look clamp, transition phase match, ACL
+            // packing, pose cache); with an asset (default
+            // CesiumMan) also rig detection, derived clips,
+            // contacts, ACL estimate and pose-eval timing on
+            // the real skeleton. No render.
+            let t0 = std.perf.now_ns()
+            let (passed, failed, log) = anim_self_test()
+            out("anim-test\n${log}")?
+            let asset = if args.len() > 1u64 { args[1u64] }
+                else { "assets/CesiumMan.glb" }
+            if asset != "-" {
+                let (model, load_ms) = load_any(asset, "-")?
+                let place = character_place(model, 0.5, 0.0)
+                let (a_passed, a_failed, a_log) =
+                    anim_asset_report(model, place.m[5u64])
+                passed = passed + a_passed
+                failed = failed + a_failed
+                out("anim-test asset=${asset} load ${load_ms} ms\n${a_log}")?
+            }
+            let ms = (std.perf.now_ns() - t0).to_f64()
+                / 1000000.0
+            out("anim-test pass=${passed} fail=${failed} ${ms} ms\n")?
+            if failed > 0u64 {
+                fail std.sys.IoError { kind: .Invalid,
+                    path: "anim-test" }
+            }
+        } else if verb == "shot-face" {
+            // shot-face [path] [asset] [atlas|-] [expr] [t]
+            //   [hair-lod|-1 auto] [sw|gpu] [w] [h]
+            // expr: neutral|happy|angry|surprised|blink|talk|
+            // cycle. Closeup studio scene, hair on, face
+            // weights through the seam (CPU sparse / GPU
+            // vertex-shader morphs).
+            let path = if args.len() > 1u64 { args[1u64] }
+                else { "shot-face.png" }
+            let asset = if args.len() > 2u64 { args[2u64] }
+                else { "assets/CesiumMan.glb" }
+            let atlas = if args.len() > 3u64 { args[3u64] }
+                else { "-" }
+            let expr = if args.len() > 4u64 { args[4u64] }
+                else { "happy" }
+            let t = if args.len() > 5u64 {
+                parse_f64(args[5u64]) } else { 0.5 }
+            let hair_lod = if args.len() > 6u64 {
+                parse_u64(args[6u64]) } else { 0u64 }
+            let backend = if args.len() > 7u64 { args[7u64] }
+                else { "gpu" }
+            let w = if args.len() > 8u64 {
+                parse_u64(args[8u64]) } else { 1920u64 }
+            let h = if args.len() > 9u64 {
+                parse_u64(args[9u64]) } else { 1080u64 }
+            let (model, load_ms) = load_any(asset, atlas)?
+            let rig = face_rig_from_model(model)
+            let pose = if expr == "talk" {
+                face_pose_talk(t, 7u64)
+            } else if expr == "cycle" {
+                face_compose(face_expr_cycle(t, 7u64),
+                    Vec.filled<f64>(FACE_VISEME_COUNT, 0.0),
+                    face_blink_at(t, 7u64),
+                    face_breath_at(t, 7u64))
+            } else {
+                let e = face_expr_from_name(expr)
+                face_pose_expr(if e < 0i64 { FACE_NEUTRAL }
+                    else { e.to_u64() }, 1.0, t, 7u64)
+            }
+            let weights = face_morph_weights(rig, pose)
+            let (disp, _vert, touched) =
+                morph_displacement(model, weights)
+            let scene = studio_scene(move model, 0.0, 1u64, t,
+                true)
+            scene_set_face(mut scene, move weights)
+            scene_set_hair_lod(mut scene, 0.0, t, hair_lod)
+            out("shot-face ${path} ${w}x${h} asset=${asset} expr=${expr} t=${t} hair-lod=${hair_lod} backend=${backend} morphs=${rig.morph_count} mapped=${rig.mapped_channels}/20 disp=${disp} touched=${touched} hair-tris=${scene.hair.len()} load ${load_ms} ms\n")?
+            if backend == "gpu" {
+                let joint_frames = Vec.new<Vec<Mat4>>()
+                if scene.character is .Some(ch) {
+                    joint_frames.push(
+                        gltf_joint_matrices(ch.model, t))
+                }
+                gpu_scene(path, scene, joint_frames, w, h, 1u64)?
+            } else {
+                let frame = frame_new(w, h)
+                let (skin_ms, render_ms) = render_scene_sw(
+                    mut frame, scene, t, true)
+                let png = frame_png(frame)
+                std.sys.Fs.write_atomic(path, png.view_of())?
+                out("shot-face sw skin ${skin_ms} ms render ${render_ms} ms, ${png.len()} bytes\n")?
+            }
+        } else if verb == "ui-test" {
+            // Headless 3D-native UI proof: layout, text measure,
+            // raycast hit/miss, projection, pointer, GPU sizes.
+            let t0 = std.perf.now_ns()
+            let (passed, failed, log) = ui_self_test()
+            let ms = (std.perf.now_ns() - t0).to_f64()
+                / 1000000.0
+            out("ui-test ${log}pass=${passed} fail=${failed} ${ms} ms\n")?
+            if failed > 0u64 {
+                fail std.sys.IoError { kind: .Invalid,
+                    path: "ui-test" }
+            }
+        } else if verb == "stream-test" {
+            // stream-test [doc]: headless streaming proof --
+            // traversal, residency, bake ms, eviction, portal.
+            let doc_path = if args.len() > 1u64 { args[1u64] }
+                else { "terrain/demo.stamps" }
+            let data = std.sys.Fs.read(doc_path)?
+            let doc = stamp_doc_parse(move data)
+            let t0 = std.perf.now_ns()
+            let (passed, failed, log) = stream_self_test(doc)
+            let ms = (std.perf.now_ns() - t0).to_f64()
+                / 1000000.0
+            out("stream-test doc=${doc_path}\n${log}stream-test pass=${passed} fail=${failed} ${ms} ms\n")?
+            if failed > 0u64 {
+                fail std.sys.IoError { kind: .Invalid,
+                    path: "stream-test" }
+            }
+        } else if verb == "quest-test" {
+            // quest-test [doc]: replay the quest document
+            // headless -- pad area, look-at sign, fetch +
+            // witness stage transitions asserted from the
+            // event log, zero game code (docs/QUEST.md).
+            let doc_path = if args.len() > 1u64 { args[1u64] }
+                else { "quests/demo.quests" }
+            let raw = std.sys.Fs.read(doc_path)?
+            let bytes = std.bytes.Bytes.with_capacity(raw.len())
+            for k in 0..raw.len() {
+                bytes.push_byte(raw[k])
+            }
+            let text = match try bytes.to_str() {
+                Result.Ok(t) => t,
+                Result.Err(_) => "",
+            }
+            let t0 = std.perf.now_ns()
+            let (passed, failed, log) = quest_self_test(text)
+            let ms = (std.perf.now_ns() - t0).to_f64()
+                / 1000000.0
+            out("quest-test doc=${doc_path}\n${log}quest-test pass=${passed} fail=${failed} ${ms} ms\n")?
+            if failed > 0u64 {
+                fail std.sys.IoError { kind: .Invalid,
+                    path: "quest-test" }
+            }
+        } else if verb == "bench-cluster" {
+            // bench-cluster [asset] [n instances]
+            // Nanite-lite v1 (docs/NANITE.md): build the cluster
+            // LOD chain, then CPU-select n grid instances at a
+            // sweep of camera distances. Prints per-level stats
+            // and, per distance, kept clusters/tris vs the
+            // draw-everything-at-L0 baseline + mean select ms
+            // for all n instances. CPU only; no GPU numbers.
+            let asset = if args.len() > 1u64 { args[1u64] }
+                else { "assets/CesiumMan.glb" }
+            let count = if args.len() > 2u64 {
+                parse_u64(args[2u64]) } else { 100u64 }
+            let n = if count == 0u64 { 100u64 } else { count }
+            let (model, load_ms) = load_any(asset, "-")?
+            let t0 = std.perf.now_ns()
+            let mesh = cluster_build(model.positions,
+                model.indices)
+            let build_ms = (std.perf.now_ns() - t0).to_f64()
+                / 1000000.0
+            out("bench-cluster ${asset} verts=${mesh.source_verts} tris=${mesh.source_tris} diag=${mesh.diag} m load ${load_ms} ms cluster-build ${build_ms} ms levels=${cluster_level_count(mesh)} clusters-total=${mesh.clusters.len()}\n")?
+            for level in 0..cluster_level_count(mesh) {
+                let (clusters, tris, mean_radius, max_tris,
+                    mean_tris) = cluster_level_stats(mesh, level)
+                out("  L${level} clusters=${clusters} tris=${tris} error=${mesh.level_error[level]} m mean-cluster-tris=${mean_tris} max-cluster-tris=${max_tris} mean-radius=${mean_radius} m\n")?
+            }
+            // Grid of instances centred on the origin.
+            let cols_f = n.to_f64().sqrt().ceil()
+            let cols = if cols_f < 1.0 { 1u64 }
+                else { cols_f.to_u64() }
+            let spacing = std.num.max(mesh.radius * 2.3, 1.0)
+            let offsets = Vec.new<V3>()
+            for i in 0..n {
+                let gx = (i % cols).to_f64()
+                    - (cols - 1u64).to_f64() * 0.5
+                let gz = (i / cols).to_f64()
+                    - (cols - 1u64).to_f64() * 0.5
+                offsets.push(v3(gx * spacing, 0.0, gz * spacing))
+            }
+            let baseline_tris = mesh.source_tris * n
+            let dists = Vec.new<f64>()
+            dists.push(3.0); dists.push(6.0); dists.push(12.0)
+            dists.push(25.0); dists.push(50.0); dists.push(100.0)
+            dists.push(200.0)
+            let reps: u64 = 200
+            let kept = Vec.new<u64>()
+            for di in 0..dists.len() {
+                let d = dists[di]
+                let cam = camera_look(
+                    v3(0.0, mesh.center.y + d * 0.35, d),
+                    v3(0.0, mesh.center.y, 0.0), 38.0, 1080u64)
+                let view = cluster_view(cam, 1920u64, 1080u64,
+                    1.0, true)
+                let kept_clusters: u64 = 0
+                let kept_tris: u64 = 0
+                let culled_frustum: u64 = 0
+                let culled_cone: u64 = 0
+                let level_hist = Vec.filled<u64>(
+                    cluster_level_count(mesh), 0u64)
+                let checksum: u64 = 0
+                let t1 = std.perf.now_ns()
+                for _rep in 0..reps {
+                    kept_clusters = 0u64
+                    kept_tris = 0u64
+                    culled_frustum = 0u64
+                    culled_cone = 0u64
+                    for lvl in 0..level_hist.len() {
+                        level_hist[lvl] = 0u64
+                    }
+                    for i in 0..n {
+                        let pick = cluster_select(mesh, view,
+                            offsets[i], 1.0, mut kept)
+                        kept_clusters = kept_clusters
+                            + pick.clusters_kept
+                        kept_tris = kept_tris + pick.tris_kept
+                        culled_frustum = culled_frustum
+                            + pick.culled_frustum
+                        culled_cone = culled_cone
+                            + pick.culled_cone
+                        level_hist[pick.level]
+                            = level_hist[pick.level] + 1u64
+                        checksum = checksum + kept_tris
+                    }
+                }
+                let select_ms = (std.perf.now_ns() - t1).to_f64()
+                    / reps.to_f64() / 1000000.0
+                let hist = ""
+                for lvl in 0..level_hist.len() {
+                    if level_hist[lvl] > 0u64 {
+                        hist = "${hist}L${lvl}:${level_hist[lvl]} "
+                    }
+                }
+                let pct = if baseline_tris > 0u64 {
+                    kept_tris.to_f64()
+                        / baseline_tris.to_f64() * 100.0
+                } else { 0.0 }
+                out("  dist=${d} m instances=${n} levels[${hist}] kept-clusters=${kept_clusters} kept-tris=${kept_tris} (${pct}% of L0-all ${baseline_tris}) culled frustum=${culled_frustum} cone=${culled_cone} select mean ${select_ms} ms/${n} instances (checksum ${checksum})\n")?
+            }
+        } else if verb == "shot-cluster" {
+            // shot-cluster [path] [asset] [dist]
+            // Selected clusters in debug colours via the dynamic
+            // Tri stream + software rasteriser: partition and
+            // LOD level visible at a glance. Bind pose (no
+            // skinning): cluster bounds are rest-pose bounds.
+            let path = if args.len() > 1u64 { args[1u64] }
+                else { "shot-cluster.png" }
+            let asset = if args.len() > 2u64 { args[2u64] }
+                else { "assets/CesiumMan.glb" }
+            let dist = if args.len() > 3u64 {
+                parse_f64(args[3u64]) } else { 4.0 }
+            let (model, load_ms) = load_any(asset, "-")?
+            let mesh = cluster_build(model.positions,
+                model.indices)
+            let frame = frame_new(1920u64, 1080u64)
+            frame_reset(mut frame, col(0.50, 0.57, 0.68),
+                col(0.86, 0.88, 0.91))
+            let cam = camera_look(
+                v3(dist * 0.35, mesh.center.y + dist * 0.25, dist),
+                mesh.center, 38.0, 1080u64)
+            let view = cluster_view(cam, 1920u64, 1080u64, 1.0,
+                false)
+            let kept = Vec.new<u64>()
+            let pick = cluster_select(mesh, view,
+                v3(0.0, 0.0, 0.0), 1.0, mut kept)
+            let tris = Vec.new<Tri>()
+            let emitted = cluster_emit(mesh, kept,
+                v3(0.0, 0.0, 0.0), 1.0, col(0.8, 0.8, 0.8),
+                true, mut tris)
+            for i in 0..tris.len() {
+                frame_tri(mut frame, cam, tris[i])
+            }
+            let png = frame_png(frame)
+            std.sys.Fs.write_atomic(path, png.view_of())?
+            out("shot-cluster ${path} 1920x1080 asset=${asset} dist=${dist} level=${pick.level} kept-clusters=${pick.clusters_kept} tris=${emitted} culled-frustum=${pick.culled_frustum} load ${load_ms} ms, ${png.len()} bytes\n")?
+        } else if verb == "shot-pbr" {
+            // shot-pbr [path] [w] [h] [gpu|sw]: material grid
+            // (metallic rows x roughness columns + mapped row),
+            // docs/PBR.md. GPU is the demo; sw is the fallback
+            // rasteriser's approximation of the same model.
+            let path = if args.len() > 1u64 { args[1u64] }
+                else { "shot-pbr.png" }
+            let w = if args.len() > 2u64 {
+                parse_u64(args[2u64]) } else { 1920u64 }
+            let h = if args.len() > 3u64 {
+                parse_u64(args[3u64]) } else { 1080u64 }
+            let backend = if args.len() > 4u64 { args[4u64] }
+                else { "gpu" }
+            let model = pbr_grid_model()
+            let (map_base, map_mr, map_normal, map_ao)
+                = model_map_counts(model)
+            let baked_len = asset_bake(model).len()
+            out("shot-pbr ${path} ${w}x${h} backend=${backend} materials=${model.mat_colors.len()} maps base=${map_base} mr=${map_mr} normal=${map_normal} ao=${map_ao} bank-images=${model.textures.len()} bank-bytes=${model_bank_bytes(model)} baked-bytes=${baked_len} tris=${model.indices.len() / 3u64}\n")?
+            if backend == "sw" {
+                let frame = frame_new(w, h)
+                let (_skin_ms, _render_ms) = render_studio_into(
+                    mut frame, move model, 0.0, 0u64, 0.0, false)
+                let png = frame_png(frame)
+                std.sys.Fs.write_atomic(path, png.view_of())?
+                out("shot-pbr wrote ${path} ${png.len()} bytes (software)\n")?
+            } else {
+                gpu_studio(path, move model, 0.0, 0u64, w, h,
+                    1u64, 0.0, false)?
+            }
+        } else if verb == "bench-lights" {
+            // bench-lights [n] [hour] [doc]: CPU clustered
+            // assignment + cascade fit + shadow-cache plan
+            // over the real play scene shape (docs/LIGHTING.md).
+            // No GPU work: the GPU number is the user's, from
+            // play --lights N --time H --uncapped frame-mean.
+            let n_req = if args.len() > 1u64 {
+                parse_u64(args[1u64]) } else { 256u64 }
+            let n = if n_req == 0u64 { 256u64 }
+                else { std.num.min(n_req, LIGHT_MAX) }
+            let hour = if args.len() > 2u64 {
+                parse_f64(args[2u64]) } else { 19.5 }
+            let doc_path = if args.len() > 3u64 { args[3u64] }
+                else { "terrain/demo.stamps" }
+            let data = std.sys.Fs.read(doc_path)?
+            let doc = stamp_doc_parse(move data)
+            let tile = terrain_bake(doc, 256u64)
+            let spawn = play_spawn(doc)
+            let pad_x = spawn.x
+            let pad_z = spawn.z - 70.0
+            let pad_y = tile_sample(tile, pad_x, pad_z) + 0.06
+            let demo_lights = lighting_demo_lights(n,
+                v3(pad_x, pad_y, pad_z))
+            for i in 0..demo_lights.len() {
+                let lp = demo_lights[i].pos
+                demo_lights[i].pos = v3(lp.x,
+                    tile_sample(tile, lp.x, lp.z)
+                        + (lp.y - pad_y), lp.z)
+            }
+            let kinds = Vec.filled<u64>(3u64, 0u64)
+            for light in demo_lights {
+                kinds[light.kind] = kinds[light.kind] + 1u64
+            }
+            let scene = play_scene(doc, tile, spawn,
+                model_empty(), 0u64)
+            let set_tris = scene.set.len()
+                + lighting_demo_tris(demo_lights).len()
+            let eye = play_eye(spawn, tile)
+            let target = play_target(spawn, tile)
+            let lighting = lighting_at_hour(hour,
+                demo_lights.clone(), 140.0)
+            // Cluster assignment timing (mean of 200).
+            let reps: u64 = 200
+            let assign = cluster_assign(demo_lights, eye,
+                target, PLAY_FOV, 16.0 / 9.0)
+            let t0 = std.perf.now_ns()
+            let checksum: u64 = 0
+            for _rep in 0..reps {
+                let a = cluster_assign(demo_lights, eye,
+                    target, PLAY_FOV, 16.0 / 9.0)
+                checksum = checksum + a.total
+            }
+            let assign_ms = (std.perf.now_ns() - t0).to_f64()
+                / reps.to_f64() / 1000000.0
+            let cascades = cascade_fit(eye, target, PLAY_FOV,
+                16.0 / 9.0, lighting.sun_dir, 140.0)
+            // Shadow plan simulation, 240 frames: dynamic
+            // casters in every cascade (worst case) and
+            // fully static (cache-hit case).
+            let sim_frames: u64 = 240
+            let cache_dyn = shadow_cache_new()
+            let cache_static = shadow_cache_new()
+            let sig = lighting_static_sig(scene.set)
+            for frame in 0..sim_frames {
+                let _p = shadow_cache_plan(mut cache_dyn,
+                    frame, lighting.sun_dir, cascades, sig,
+                    7u64)
+                let _q = shadow_cache_plan(mut cache_static,
+                    frame, lighting.sun_dir, cascades, sig,
+                    0u64)
+            }
+            let redraws_dyn = cache_dyn.redraws[0u64]
+                + cache_dyn.redraws[1u64]
+                + cache_dyn.redraws[2u64]
+            let redraws_static = cache_static.redraws[0u64]
+                + cache_static.redraws[1u64]
+                + cache_static.redraws[2u64]
+            // Draw stats for the play shape: 21 instances
+            // (20 NPCs + player body), set+dyn+sky+UI main.
+            let instances: u64 = 21
+            let main_draws = 3u64 + instances + 3u64
+            let shadow_draws_per_redraw = 2u64 + instances
+            let avg_shadow_draws = redraws_dyn.to_f64()
+                / sim_frames.to_f64()
+                * shadow_draws_per_redraw.to_f64()
+            let avg_shadow_tris = redraws_dyn.to_f64()
+                / sim_frames.to_f64() * set_tris.to_f64()
+            let upload_bytes = LIGHTS_BUFFER_BYTES
+                + CLUSTER_BUFFER_BYTES
+            out("bench-lights n=${n} (point=${kinds[0u64]} spot=${kinds[1u64]} area=${kinds[2u64]}) hour=${hour} doc=${doc_path} day-factor=${lighting.day_factor} sun-dir=(${lighting.sun_dir.x},${lighting.sun_dir.y},${lighting.sun_dir.z}) sun-radiance=(${lighting.sun_color.r},${lighting.sun_color.g},${lighting.sun_color.b}) ambient=(${lighting.ambient.r},${lighting.ambient.g},${lighting.ambient.b})\n")?
+            out("  clusters ${CLUSTER_TILES_X}x${CLUSTER_TILES_Y}x${CLUSTER_SLICES}=${cluster_count()} cap=${CLUSTER_PER_MAX}/cluster assignments=${assign.total} nonempty=${assign.nonempty} max/cluster=${assign.max_per_cluster} overflow=${assign.overflow} culled=${assign.culled} assign mean ${assign_ms} ms (${reps} reps, checksum ${checksum}) upload=${upload_bytes} B/assign (lights ${LIGHTS_BUFFER_BYTES} + froxels ${CLUSTER_BUFFER_BYTES}, cache-keyed)\n")?
+            for i in 0..CASCADE_COUNT {
+                let c = cascades[i]
+                let texel_cm = c.texel * 100.0
+                out("  cascade${i} split=${c.split_far} m radius=${c.radius} m texel=${texel_cm} cm stagger=${shadow_stagger(i)}f redraws/240f dyn=${cache_dyn.redraws[i]} static=${cache_static.redraws[i]}\n")?
+            }
+            out("  draws/frame main=${main_draws} (sky+set+dyn+${instances} instances+UI<=3) shadow-avg=${avg_shadow_draws} (dyn worst case; static redraws/240f=${redraws_static}) set-tris=${set_tris} shadow-tris/frame-avg=${avg_shadow_tris} (excl. character tris)\n")?
+            out("  gpu ms: yours -- ./bin/cannibal play --lights ${n} --time ${hour} --uncapped (frame-mean + shadow-redraws/skips + cluster-assign on exit)\n")?
+        } else if verb == "systems-test"
+            || verb == "audio-test"
+            || verb == "particles-test"
+            || verb == "save-test"
+            || verb == "phys-test"
+            || verb == "npc-test"
+            || verb == "platform-test" {
+            // Remaining AAA systems v1 cores (docs/SYSTEMS.md).
+            // Each *-test runs one core; systems-test runs all.
+            let total_pass: u64 = 0
+            let total_fail: u64 = 0
+            let run_all = verb == "systems-test"
+            if run_all || verb == "audio-test" {
+                let (passed, failed, log) = audio_self_test()
+                total_pass = total_pass + passed
+                total_fail = total_fail + failed
+                let dev = audio_open()
+                out("audio-test ${log}output=${dev.label} pass=${passed} fail=${failed}\n")?
+                audio_close(mut dev)
+            }
+            if run_all || verb == "particles-test" {
+                let (passed, failed, log)
+                    = particles_self_test()
+                total_pass = total_pass + passed
+                total_fail = total_fail + failed
+                out("particles-test ${log}pass=${passed} fail=${failed}\n")?
+            }
+            if run_all || verb == "save-test" {
+                let (passed, failed, log) = save_self_test()
+                total_pass = total_pass + passed
+                total_fail = total_fail + failed
+                out("save-test ${log}pass=${passed} fail=${failed}\n")?
+            }
+            if run_all || verb == "phys-test" {
+                let (passed, failed, log) = try {
+                    phys_depth_self_test()?
+                } catch {
+                    _e => (0u64, 1u64, "bbox3d world failed ")
+                }
+                total_pass = total_pass + passed
+                total_fail = total_fail + failed
+                out("phys-test ${log}pass=${passed} fail=${failed}\n")?
+            }
+            if run_all || verb == "npc-test" {
+                let (passed, failed, log)
+                    = npc_depth_self_test()
+                total_pass = total_pass + passed
+                total_fail = total_fail + failed
+                // 500-thinker census: synthetic grid, player
+                // far (demoted records), 60 ticks timed.
+                let grid = nav_grid_new(100u64, 100u64, 4.0,
+                    -200.0, -200.0)
+                let census = npc_world_new(move grid, 500u64,
+                    42u64, v3(0.0, 0.0, 0.0))
+                npc_world_observe(mut census,
+                    v3(10000.0, 0.0, 10000.0), 0.0, false)
+                let stamp = stamp_doc_parse(
+                    move std.bytes.of_str(
+                    "seed 1\nsize 400\nwater -10\npad 5 20 0 0 4 -40 -40 40 -40 40 40 -40 40\n"))
+                let tile = terrain_bake(stamp, 65u64)
+                let t0 = std.perf.now_ns()
+                for _t in 0..60u64 {
+                    npc_world_step(mut census, tile)
+                }
+                let census_ms = (std.perf.now_ns() - t0)
+                    .to_f64() / 60.0 / 1000000.0
+                out("npc-test ${log}census500=${census.npcs.len()} step=${census_ms}ms/tick arrivals=${census.arrivals} pass=${passed} fail=${failed}\n")?
+            }
+            if run_all || verb == "platform-test" {
+                let (passed, failed, log)
+                    = platform_self_test()
+                total_pass = total_pass + passed
+                total_fail = total_fail + failed
+                let info = platform_probe()
+                out("platform-test ${log}backend=${info.backend} wayland=${info.wayland_display} display=${info.display} pad=${if info.pad_present { info.pad_path } else { "none" }} pass=${passed} fail=${failed}\n")?
+            }
+            if run_all {
+                let (passed, failed, log) = prof_self_test()
+                total_pass = total_pass + passed
+                total_fail = total_fail + failed
+                out("profile-test ${log}pass=${passed} fail=${failed}\n")?
+            }
+            out("${verb} pass=${total_pass} fail=${total_fail}\n")?
+            if total_fail > 0u64 {
+                fail std.sys.IoError { kind: .Invalid,
+                    path: "systems-test" }
+            }
+        } else if verb == "profile" {
+            // profile [frames]: CPU zones + pass ring over a
+            // real systems workload (mixer, particles, cloth,
+            // save serialise). GPU pass timestamps are not in
+            // v1; gpu-submit in play is CPU submit+wait.
+            let frames_req = if args.len() > 1u64 {
+                parse_u64(args[1u64]) } else { 240u64 }
+            let frames = if frames_req == 0u64 { 240u64 }
+                else { std.num.min(frames_req, 5000u64) }
+            let prof = prof_new()
+            let pass_sim = prof_pass_slot(mut prof, "sim")
+            let pass_audio = prof_pass_slot(mut prof, "audio")
+            let pass_fx = prof_pass_slot(mut prof, "fx")
+            let mixer = mixer_new()
+            for i in 0..32u64 {
+                let _v = audio_play_tone(mut mixer,
+                    110.0 + i.to_f64() * 17.0, 0.05,
+                    v3(i.to_f64() - 16.0, 0.0, -8.0),
+                    true, 0.0)
+            }
+            let pool = particles_new(32768u64)
+            let emitter = emitter_new(v3(0.0, 0.0, 0.0),
+                v3(0.0, 1.0, 0.0), 20000.0)
+            emitter.life_s = 1.0
+            let cloth = cloth_new(16u64, 12u64, 0.25,
+                v3(0.0, 2.0, 0.0))
+            cloth.wind = v3(0.0, 0.0, 4.0)
+            for _f in 0..frames {
+                let frame_t0 = std.perf.now_ns()
+                prof_begin(mut prof, ZONE_FRAME)
+                let sim_t0 = std.perf.now_ns()
+                prof_begin(mut prof, ZONE_SIM)
+                cloth_step(mut cloth, 1.0 / 60.0, 3u64)
+                prof_end(mut prof, ZONE_SIM)
+                let sim_ms = (std.perf.now_ns() - sim_t0)
+                    .to_f64() / 1000000.0
+                let audio_t0 = std.perf.now_ns()
+                prof_begin(mut prof, ZONE_AUDIO)
+                let _peak = mixer_mix(mut mixer, AUDIO_BLOCK)
+                prof_end(mut prof, ZONE_AUDIO)
+                let audio_ms = (std.perf.now_ns() - audio_t0)
+                    .to_f64() / 1000000.0
+                let fx_t0 = std.perf.now_ns()
+                prof_begin(mut prof, ZONE_PARTICLES)
+                let _s = emitter_step(mut pool, mut emitter,
+                    1.0 / 60.0)
+                particles_step(mut pool, 1.0 / 60.0)
+                prof_end(mut prof, ZONE_PARTICLES)
+                let fx_ms = (std.perf.now_ns() - fx_t0)
+                    .to_f64() / 1000000.0
+                prof_end(mut prof, ZONE_FRAME)
+                let frame_ms = (std.perf.now_ns() - frame_t0)
+                    .to_f64() / 1000000.0
+                let pass_ms = Vec.filled<f64>(
+                    PROF_MAX_PASSES, 0.0)
+                pass_ms[pass_sim] = sim_ms
+                pass_ms[pass_audio] = audio_ms
+                pass_ms[pass_fx] = fx_ms
+                prof_frame_end(mut prof, frame_ms, pass_ms)
+            }
+            out("profile frames=${frames} particles=${pool.pos.len()} voices=${audio_active_count(mixer)}\n")?
+            out(prof_report(prof))?
         } else if verb == "bench" {
             let frames = if args.len() > 1u64 { parse_u64(args[1u64]) } else { 60u64 }
             let n = if frames == 0u64 { 60u64 } else { frames }
@@ -769,7 +1399,7 @@ pub fn main() fails { std.sys.IoError } {
             let worst_ms = worst_ns.to_f64() / 1000000.0
             out("bench ${n} frames 960x540 software: mean ${mean_ms} ms, worst ${worst_ms} ms (checksum ${checksum})\n")?
         } else {
-            out("atrium — headless engine verbs:\n  shot [path] [time]  render one frame to PNG (default shot.png, t=0.35)\n  shot-gltf [path] [asset] [time] [sw|gpu]\n  shot-studio [path] [asset] [atlas|-] [yaw] [mode] [w] [h] [anim|-] [anim_index] [t] [hair] [sw|gpu]\n  shot-gpu [path] [asset] [atlas|-] [yaw] [mode] [w] [h] [anim|-] [anim_index] [t] [hair]\n  bench-gpu [frames] [asset] [atlas|-]  1920x1080 GPU frames\n  bench-gpu-crowd [n] [frames] [shot|-] [asset] [atlas|-]  N skinned instances, 1920x1080 GPU\n  bake [in.glb] [atlas|-] [out.atrium-asset]\n  shot-baked [path] [asset] [atlas|-] [yaw] [mode] [w] [h]\n  bench-load [in.glb] [atlas|-] [baked] [iters]\n  bench-skin [asset] [atlas|-] [iters]\n  bench-crowd [asset] [atlas|-] [count] [frames] [w] [h] [shot|-]\n  shot-terrain [path] [doc] [tile_n]\n  nav-test [doc] [tile_n]  grid A* over terrain walkable mask\n  play [--uncapped] [--npcs N] [--npc-asset path] [doc] [w] [h] [frames]  window: WASD + mouse, NPCs on nav paths (default 20, 0=none), Esc mouse lock, Q quit, frame HUD\n  replay [script|-] [doc]  headless step/input/expect proof\n  bench [frames]      render N frames, print mean frame ms\n  bench-gltf [frames] [asset]\n")?
+            out("atrium — headless engine verbs:\n  shot [path] [time]  render one frame to PNG (default shot.png, t=0.35)\n  shot-gltf [path] [asset] [time] [sw|gpu]\n  shot-studio [path] [asset] [atlas|-] [yaw] [mode] [w] [h] [anim|-] [anim_index] [t] [hair] [sw|gpu]\n  shot-gpu [path] [asset] [atlas|-] [yaw] [mode] [w] [h] [anim|-] [anim_index] [t] [hair]\n  bench-gpu [frames] [asset] [atlas|-]  1920x1080 GPU frames\n  bench-gpu-crowd [n] [frames] [shot|-] [asset] [atlas|-]  N skinned instances, 1920x1080 GPU\n  bake [in.glb] [atlas|-] [out.atrium-asset]\n  shot-baked [path] [asset] [atlas|-] [yaw] [mode] [w] [h]\n  bench-load [in.glb] [atlas|-] [baked] [iters]\n  bench-skin [asset] [atlas|-] [iters]\n  bench-crowd [asset] [atlas|-] [count] [frames] [w] [h] [shot|-]\n  bench-cluster [asset] [n instances]  Nanite-lite CPU select sweep\n  bench-lights [n] [hour] [doc]  clustered lights/cascades CPU bench\n  play --lights N --time H [--cycle]  demo light rig + day/night\n  shot-pbr [path] [w] [h] [gpu|sw]  PBR material grid demo\n  shot-cluster [path] [asset] [dist]  selected clusters, debug colours\n  shot-terrain [path] [doc] [tile_n]\n  nav-test [doc] [tile_n]  grid A* over terrain walkable mask\n  play [--uncapped] [--npcs N] [--npc-asset path] [doc] [w] [h] [frames]  window: WASD + mouse, NPCs on nav paths (default 20, 0=none), Esc mouse lock, Q quit, frame HUD\n  replay [script|-] [doc]  headless step/input/expect proof\n  ui-test  headless 3D-native UI layout/raycast/projection proof\n  face-test [asset|-]  face/hair proof: sparse morphs, layers, visemes, hair LOD\n  shot-face [path] [asset] [atlas|-] [expr] [t] [hair-lod] [sw|gpu] [w] [h]  face closeup\n  stream-test [doc]  headless streaming cells: traversal/residency/bake/eviction/portal\n  quest-test [doc]  headless areas/look-at/event-bus/quest/storylet/memory replay\n  anim-test [asset|-]  blend/root/IK/look/transition/ACL headless proof\n  play --stream [doc] [w] [h] [frames]  streamed 4x4 cells x2 regions, portal at pad\n  systems-test        AAA systems v1 cores: audio/particles/save/phys/npc/platform/profile\n  audio-test | particles-test | save-test | phys-test | npc-test | platform-test\n  profile [frames]    CPU zones + pass ring over systems workload (P = HUD in play)\n  play --dynres       dynamic resolution controller (default off, R9 verdict owed)\n  bench [frames]      render N frames, print mean frame ms\n  bench-gltf [frames] [asset]\n")?
         }
         }
        }

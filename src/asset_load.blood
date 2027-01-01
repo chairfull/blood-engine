@@ -10,15 +10,30 @@ fn sec_range(data: [u8], kind: u64) -> (u64, u64) {
 }
 
 pub fn asset_load(data: [u8]) -> Option<GltfModel> {
-    if data.len() < asset_header_bytes() { return Option.None }
+    if data.len() < 64u64 + asset_v2_sections() * 24u64 {
+        return Option.None
+    }
     let magic = "ATRMASST"
     for i in 0..8u64 {
         if data[i] != magic.byte(i) { return Option.None }
     }
-    if read_u32le(data, 8u64).to_u64() != asset_version() {
+    // v4 (morph names), v3 (PBR slots + texture bank) and v2
+    // (single texture, 40 B materials) all load; anything else
+    // is rejected. Morph names are empty for v2/v3.
+    let version = read_u32le(data, 8u64).to_u64()
+    if version != 2u64 && version != 3u64
+        && version != asset_version() {
         return Option.None
     }
-    if read_u32le(data, 20u64) != 21u32 { return Option.None }
+    let sections = if version == 2u64 { asset_v2_sections() }
+        else if version == 3u64 { asset_v3_sections() }
+        else { asset_sections() }
+    if read_u32le(data, 20u64).to_u64() != sections {
+        return Option.None
+    }
+    if data.len() < 64u64 + sections * 24u64 {
+        return Option.None
+    }
     let verts = read_u32le(data, 24u64).to_u64()
     let index_count = read_u32le(data, 28u64).to_u64()
     let joint_count = read_u32le(data, 32u64).to_u64()
@@ -30,7 +45,7 @@ pub fn asset_load(data: [u8]) -> Option<GltfModel> {
     let tex_w = read_u32le(data, 56u64).to_u64()
     let tex_h = read_u32le(data, 60u64).to_u64()
     // Every section inside the file, kinds in directory order.
-    for s in 0..21u64 {
+    for s in 0..sections {
         let at = 64u64 + s * 24u64
         if read_u32le(data, at).to_u64() != s { return Option.None }
         let (off, len) = sec_range(data, s)
@@ -86,14 +101,45 @@ pub fn asset_load(data: [u8]) -> Option<GltfModel> {
     for i in 0..(tm_len / 2u64) {
         model.tri_material.push(read_u16le(data, tm_off + i * 2u64))
     }
-    // Materials.
+    // Materials. v3: 72 B with factors + slots. v2: 40 B with a
+    // tex flag; factors/slots synthesise to the old behaviour
+    // (metal 0, primary base-colour slot filled from the legacy
+    // texture section below).
     let (mat_off, _g) = sec_range(data, sec_materials())
     for i in 0..mat_count {
-        let at = mat_off + i * 40u64
-        model.mat_colors.push(col(read_f64le(data, at),
-            read_f64le(data, at + 8u64), read_f64le(data, at + 16u64)))
-        model.mat_rough.push(read_f64le(data, at + 24u64))
-        model.mat_tex.push(read_u32le(data, at + 32u64).to_u64())
+        if version == 2u64 {
+            let at = mat_off + i * 40u64
+            model.mat_colors.push(col(read_f64le(data, at),
+                read_f64le(data, at + 8u64),
+                read_f64le(data, at + 16u64)))
+            model.mat_rough.push(read_f64le(data, at + 24u64))
+            model.mat_metal.push(0.0)
+            model.mat_normal_scale.push(1.0)
+            model.mat_ao_strength.push(1.0)
+            model.mat_slot_base.push(
+                if read_u32le(data, at + 32u64) != 0u32 {
+                    0i64 } else { -1i64 })
+            model.mat_slot_mr.push(-1i64)
+            model.mat_slot_normal.push(-1i64)
+            model.mat_slot_ao.push(-1i64)
+        } else {
+            let at = mat_off + i * asset_material_bytes()
+            model.mat_colors.push(col(read_f64le(data, at),
+                read_f64le(data, at + 8u64),
+                read_f64le(data, at + 16u64)))
+            model.mat_rough.push(read_f64le(data, at + 24u64))
+            model.mat_metal.push(read_f64le(data, at + 32u64))
+            model.mat_normal_scale.push(
+                read_f64le(data, at + 40u64))
+            model.mat_ao_strength.push(
+                read_f64le(data, at + 48u64))
+            model.mat_slot_base.push(
+                read_i32le(data, at + 56u64))
+            model.mat_slot_mr.push(read_i32le(data, at + 60u64))
+            model.mat_slot_normal.push(
+                read_i32le(data, at + 64u64))
+            model.mat_slot_ao.push(read_i32le(data, at + 68u64))
+        }
     }
     // Material names blob (eye detection after bake).
     let (names_off, names_len) = sec_range(data, sec_mat_names())
@@ -215,12 +261,91 @@ pub fn asset_load(data: [u8]) -> Option<GltfModel> {
         model.morph_dnrm.push((read_i16le(data, mn_off + i * 2u64).to_f64()
             / 16384.0).to_f32())
     }
-    // Texture: one bulk copy out of the map.
-    let (tex_off, tex_len) = sec_range(data, sec_texture())
-    if tex_len > 0u64 {
-        let bytes = std.bytes.Bytes.with_capacity(tex_len)
-        bytes.push_bytes(data[tex_off..tex_off + tex_len])
-        model.tex_pixels = std.bytes.Bytes.into_vec(move bytes)
+    if version >= 4u64 {
+        // Morph names blob (expression/viseme mapping).
+        let (mn_off, mn_len) = sec_range(data, sec_morph_names())
+        let mn_end = mn_off + mn_len
+        let mcursor = mn_off
+        for _i in 0..morph_count {
+            if mcursor + 4u64 > mn_end {
+                model.morph_names.push("")
+                continue
+            }
+            let nlen = read_u32le(data, mcursor).to_u64()
+            mcursor = mcursor + 4u64
+            if mcursor + nlen > mn_end {
+                model.morph_names.push("")
+                mcursor = mn_end
+                continue
+            }
+            let bytes = std.bytes.Bytes.with_capacity(nlen)
+            for k in 0..nlen {
+                bytes.push_byte(data[mcursor + k])
+            }
+            let decoded = try bytes.to_str()
+            let mname = match decoded {
+                Result.Ok(v) => v,
+                Result.Err(_) => "",
+            }
+            model.morph_names.push(mname)
+            mcursor = mcursor + nlen
+        }
+    }
+    if version == 2u64 {
+        // Legacy texture: one bulk copy out of the map, plus a
+        // one-image bank so slot consumers see a uniform model.
+        let (tex_off, tex_len) = sec_range(data, sec_texture())
+        if tex_len > 0u64 {
+            let bytes = std.bytes.Bytes.with_capacity(tex_len)
+            bytes.push_bytes(data[tex_off..tex_off + tex_len])
+            model.tex_pixels = std.bytes.Bytes.into_vec(move bytes)
+            model.textures.push(TexImage {
+                w: tex_w, h: tex_h, channels: 4u64,
+                pixels: model.tex_pixels.clone() })
+        }
+    } else {
+        // Texture bank: headers + RGBA8 pixels. Unknown pixel
+        // formats (BC7 reserved) reject the file rather than
+        // misread it.
+        let bank_count = read_u32le(data, meta + 44u64).to_u64()
+        let (bh_off, bh_len) = sec_range(data, sec_bank_headers())
+        let (bp_off, bp_len) = sec_range(data, sec_bank_pixels())
+        if bh_len < bank_count * asset_bank_header_bytes() {
+            return Option.None
+        }
+        for i in 0..bank_count {
+            let at = bh_off + i * asset_bank_header_bytes()
+            let w = read_u32le(data, at).to_u64()
+            let h = read_u32le(data, at + 4u64).to_u64()
+            let format = read_u32le(data, at + 12u64)
+            let off = read_u64le(data, at + 16u64)
+            let len = read_u64le(data, at + 24u64)
+            if format != 0u32 || len != w * h * 4u64
+                || off > bp_len || len > bp_len - off {
+                return Option.None
+            }
+            let bytes = std.bytes.Bytes.with_capacity(len)
+            bytes.push_bytes(data[bp_off + off..bp_off + off + len])
+            model.textures.push(TexImage {
+                w: w, h: h, channels: 4u64,
+                pixels: std.bytes.Bytes.into_vec(move bytes) })
+        }
+        // Rebuild the legacy primary-texture view from the
+        // tex_material base-colour slot.
+        model.tex_w = 0u64
+        model.tex_h = 0u64
+        model.tex_channels = 0u64
+        if model.tex_material < model.mat_slot_base.len() {
+            let slot = model.mat_slot_base[model.tex_material]
+            if slot >= 0i64
+                && slot.to_u64() < model.textures.len() {
+                let tex = model.textures[slot.to_u64()]
+                model.tex_w = tex.w
+                model.tex_h = tex.h
+                model.tex_channels = 4u64
+                model.tex_pixels = tex.pixels.clone()
+            }
+        }
     }
     Option.Some(model)
 }
@@ -237,9 +362,15 @@ test "baked asset roundtrips a synthetic model" {
     model.indices.push(0u64); model.indices.push(1u64); model.indices.push(1u64)
     model.tri_material.push(0u64)
     model.mat_colors.push(col(0.1, 0.2, 0.3))
-    model.mat_tex.push(1u64)
     model.mat_names.push("Eye_L")
     model.mat_rough.push(0.25)
+    model.mat_metal.push(0.9)
+    model.mat_normal_scale.push(0.5)
+    model.mat_ao_strength.push(0.75)
+    model.mat_slot_base.push(0i64)
+    model.mat_slot_mr.push(1i64)
+    model.mat_slot_normal.push(-1i64)
+    model.mat_slot_ao.push(1i64)
     model.base_color = col(0.1, 0.2, 0.3)
     model.prim_count = 1u64
     model.duration = 2.0
@@ -265,10 +396,18 @@ test "baked asset roundtrips a synthetic model" {
     model.morph_dnrm.push(0.25f32)
     model.morph_dnrm.push(0.0f32)
     model.morph_dnrm.push(-1.0f32)
+    model.morph_names.push("mouthSmile")
     model.tex_w = 2u64; model.tex_h = 1u64; model.tex_channels = 3u64
     for b in [10u8, 20u8, 30u8, 40u8, 50u8, 60u8] {
         model.tex_pixels.push(b)
     }
+    // Bank: base colour (RGB, normalised to RGBA8 at bake) and a
+    // shared ORM image serving the MR + AO slots.
+    model.textures.push(TexImage { w: 2u64, h: 1u64,
+        channels: 3u64,
+        pixels: [10u8, 20u8, 30u8, 40u8, 50u8, 60u8] })
+    model.textures.push(TexImage { w: 1u64, h: 1u64,
+        channels: 4u64, pixels: [200u8, 64u8, 230u8, 255u8] })
     let bytes = asset_bake(model)
     assert bytes[0u64] == 65u8
     let loaded = asset_load(bytes.view_of())
@@ -280,9 +419,18 @@ test "baked asset roundtrips a synthetic model" {
             assert m.uvs[1u64] == 0.75
             assert m.indices[2u64] == 1u64
             assert m.mat_colors[0u64].g == 0.2
-            assert m.mat_tex[0u64] == 1u64
             assert m.mat_names[0u64] == "Eye_L"
             assert m.mat_rough[0u64] == 0.25
+            assert m.mat_metal[0u64] == 0.9
+            assert m.mat_normal_scale[0u64] == 0.5
+            assert m.mat_ao_strength[0u64] == 0.75
+            assert m.mat_slot_base[0u64] == 0i64
+            assert m.mat_slot_mr[0u64] == 1i64
+            assert m.mat_slot_normal[0u64] == -1i64
+            assert m.mat_slot_ao[0u64] == 1i64
+            assert m.textures.len() == 2u64
+            assert m.textures[1u64].pixels[0u64] == 200u8
+            assert m.textures[1u64].pixels[2u64] == 230u8
             assert m.nodes[0u64].parent == -1i64
             assert m.nodes[0u64].rest_t.z == 3.0
             assert m.channels[0u64].path == "rotation"
@@ -292,6 +440,8 @@ test "baked asset roundtrips a synthetic model" {
             assert m.morph_verts[0u64] == 1u64
             assert m.morph_dpos[1u64] == -0.5f32
             assert m.morph_dnrm[0u64] == 0.25f32
+            assert m.morph_names.len() == 1u64
+            assert m.morph_names[0u64] == "mouthSmile"
             assert m.tex_channels == 4u64
             assert m.tex_pixels.len() == 8u64
             assert m.tex_pixels[3u64] == 255u8

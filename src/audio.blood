@@ -1,0 +1,655 @@
+// Audio v1: mixer core + ALSA/dlopen output (null sink fallback).
+//
+// Voices are fixed slots (64): procedural tone/noise or a loaded
+// WAV clip, gain, 3D position with inverse-distance attenuation,
+// equal-power pan from listener basis, and an occlusion
+// approximation (caller-supplied 0..1 blocked factor -> gain
+// cut + one-pole lowpass coefficient; no raycast in the mixer,
+// the host feeds it from physics/areas). Mixing is pure CPU
+// into an interleaved stereo f64 block, then s16 for output:
+// the same block the tests assert on is what ALSA receives.
+// Output: libasound.so.2 dlopen'd like libX11 (no link-time
+// dep, headless verbs never load it until audio_open). Any
+// failure (no lib, no device, busy) = null sink, reported in
+// the label, never a crash. Music/TTS hooks: a voice is a
+// voice -- stream decoding is a later slice.
+namespace atrium
+
+pub const AUDIO_RATE: u64 = 48000
+pub const AUDIO_MAX_VOICES: u64 = 64
+pub const AUDIO_BLOCK: u64 = 1024 // frames per mix block
+
+pub const VOICE_TONE: u64 = 0
+pub const VOICE_NOISE: u64 = 1
+pub const VOICE_CLIP: u64 = 2
+
+pub struct AudioClip {
+    rate: u64
+    channels: u64
+    samples: Vec<f64> // interleaved, -1..1
+}
+
+pub struct Voice {
+    active: bool
+    kind: u64
+    freq: f64        // tone Hz
+    phase: f64       // cycles
+    gain: f64
+    pos: V3
+    spatial: bool    // false = flat (UI/music)
+    ref_dist: f64    // attenuation reference metres
+    max_dist: f64
+    occlusion: f64   // 0 clear .. 1 fully blocked (host-fed)
+    lp_state: f64    // one-pole lowpass state (occlusion)
+    lp_state_r: f64
+    clip: u64        // index into mixer clips, clip voices
+    clip_pos: f64    // sample frame cursor (resampled)
+    loop_clip: bool
+    age_frames: u64
+    life_frames: u64 // 0 = until stopped / clip end
+    rng: u64         // noise voice state
+    bus: u64         // 0 sfx, 1 music, 2 voice/dialogue
+}
+
+pub struct Mixer {
+    voices: Vec<Voice>
+    clips: Vec<AudioClip>
+    listener_pos: V3
+    listener_right: V3
+    master: f64
+    bus_gain: Vec<f64> // [sfx, music, voice]
+    block: Vec<f64>    // last mixed block, stereo interleaved
+    peak: f64          // last block peak (pre-clamp)
+    clipped: u64       // samples clamped in last block
+    frames_mixed: u64
+    started: u64
+    stolen: u64
+}
+
+fn voice_new() -> Voice {
+    Voice {
+        active: false, kind: VOICE_TONE, freq: 440.0,
+        phase: 0.0, gain: 1.0, pos: v3(0.0, 0.0, 0.0),
+        spatial: false, ref_dist: 1.0, max_dist: 60.0,
+        occlusion: 0.0, lp_state: 0.0, lp_state_r: 0.0,
+        clip: 0u64, clip_pos: 0.0, loop_clip: false,
+        age_frames: 0u64, life_frames: 0u64, rng: 22222u64,
+        bus: 0u64,
+    }
+}
+
+pub fn mixer_new() -> Mixer {
+    let voices = Vec.new<Voice>()
+    for _i in 0..AUDIO_MAX_VOICES { voices.push(voice_new()) }
+    Mixer {
+        voices: voices,
+        clips: Vec.new<AudioClip>(),
+        listener_pos: v3(0.0, 0.0, 0.0),
+        listener_right: v3(1.0, 0.0, 0.0),
+        master: 0.9,
+        bus_gain: Vec.filled<f64>(3u64, 1.0),
+        block: Vec.filled<f64>(AUDIO_BLOCK * 2u64, 0.0),
+        peak: 0.0, clipped: 0u64, frames_mixed: 0u64,
+        started: 0u64, stolen: 0u64,
+    }
+}
+
+pub fn mixer_set_listener(mut m: Mixer, pos: V3, right: V3) {
+    m.listener_pos = pos
+    m.listener_right = vnorm(right)
+}
+
+// Spatial gain/pan for a voice: (gain, pan -1 left..1 right).
+// Inverse-distance attenuation, equal-power pan, occlusion cut.
+pub fn audio_spatial(m: Mixer, v: Voice) -> (f64, f64) {
+    if !v.spatial { return (v.gain, 0.0) }
+    let rel = vsub(v.pos, m.listener_pos)
+    let dist = vlen(rel)
+    if dist > v.max_dist { return (0.0, 0.0) }
+    let att = v.ref_dist
+        / (v.ref_dist + std.num.max(dist - v.ref_dist, 0.0))
+    let pan = if dist > 0.001 {
+        clampf(vdot(vscale(rel, 1.0 / dist),
+            m.listener_right), -1.0, 1.0)
+    } else { 0.0 }
+    let occ = clampf(v.occlusion, 0.0, 1.0)
+    (v.gain * att * (1.0 - 0.85 * occ), pan)
+}
+
+// Equal-power pan gains.
+pub fn audio_pan_gains(pan: f64) -> (f64, f64) {
+    let a = (clampf(pan, -1.0, 1.0) + 1.0) * 0.78539816339745
+    (a.cos(), a.sin())
+}
+
+fn mixer_alloc(mut m: Mixer) -> u64 {
+    for i in 0..m.voices.len() {
+        if !m.voices[i].active { return i }
+    }
+    // Steal the oldest voice.
+    let oldest: u64 = 0
+    let oldest_age: u64 = 0
+    for i in 0..m.voices.len() {
+        if m.voices[i].age_frames > oldest_age {
+            oldest_age = m.voices[i].age_frames
+            oldest = i
+        }
+    }
+    m.stolen = m.stolen + 1u64
+    oldest
+}
+
+pub fn audio_play_tone(mut m: Mixer, freq: f64, gain: f64,
+    pos: V3, spatial: bool, life_s: f64) -> u64 {
+    let id = mixer_alloc(mut m)
+    let v = voice_new()
+    v.active = true
+    v.kind = VOICE_TONE
+    v.freq = freq
+    v.gain = gain
+    v.pos = pos
+    v.spatial = spatial
+    v.life_frames = (life_s * AUDIO_RATE.to_f64()).to_u64()
+    v.rng = 22222u64 + id * 7919u64
+    m.voices[id] = v
+    m.started = m.started + 1u64
+    id
+}
+
+pub fn audio_play_noise(mut m: Mixer, gain: f64, pos: V3,
+    spatial: bool, life_s: f64, seed: u64) -> u64 {
+    let id = audio_play_tone(mut m, 0.0, gain, pos, spatial,
+        life_s)
+    m.voices[id].kind = VOICE_NOISE
+    m.voices[id].rng = if seed == 0u64 { 987654321u64 }
+        else { seed }
+    id
+}
+
+pub fn audio_play_clip(mut m: Mixer, clip: u64, gain: f64,
+    pos: V3, spatial: bool, loop_clip: bool) -> u64 {
+    if clip >= m.clips.len() { return AUDIO_MAX_VOICES }
+    let id = mixer_alloc(mut m)
+    let v = voice_new()
+    v.active = true
+    v.kind = VOICE_CLIP
+    v.gain = gain
+    v.pos = pos
+    v.spatial = spatial
+    v.clip = clip
+    v.loop_clip = loop_clip
+    m.voices[id] = v
+    m.started = m.started + 1u64
+    id
+}
+
+pub fn audio_stop(mut m: Mixer, id: u64) {
+    if id < m.voices.len() { m.voices[id].active = false }
+}
+
+pub fn audio_active_count(m: Mixer) -> u64 {
+    let n: u64 = 0
+    for v in m.voices { if v.active { n = n + 1u64 } }
+    n
+}
+
+
+fn wav_rd16(data: Vec<u8>, at: u64) -> u64 {
+    data[at].to_u64() | (data[at + 1u64].to_u64() << 8u64)
+}
+
+fn wav_rd32(data: Vec<u8>, at: u64) -> u64 {
+    data[at].to_u64() | (data[at + 1u64].to_u64() << 8u64)
+        | (data[at + 2u64].to_u64() << 16u64)
+        | (data[at + 3u64].to_u64() << 24u64)
+}
+
+fn wav_put32(mut b: Vec<u8>, v: u64) {
+    for i in 0..4u64 {
+        b.push(((v >> (i * 8u64)) & 255u64).to_u8())
+    }
+}
+
+fn wav_put16(mut b: Vec<u8>, v: u64) {
+    b.push((v & 255u64).to_u8())
+    b.push(((v >> 8u64) & 255u64).to_u8())
+}
+
+// WAV load: RIFF PCM16 / float32, mono/stereo. Returns clip
+// index or AUDIO_MAX_VOICES on malformed input. No resample at
+// load: the mixer resamples by cursor step (linear interp).
+pub fn audio_wav_parse(mut m: Mixer, data: Vec<u8>) -> u64 {
+    if data.len() < 44u64 { return AUDIO_MAX_VOICES }
+    if data[0u64] != 82u8 || data[1u64] != 73u8
+        || data[8u64] != 87u8 || data[9u64] != 65u8 {
+        return AUDIO_MAX_VOICES // not RIFF/WAVE
+    }
+    let fmt: u64 = 0
+    let channels: u64 = 0
+    let rate: u64 = 0
+    let bits: u64 = 0
+    let data_at: u64 = 0
+    let data_len: u64 = 0
+    let at: u64 = 12
+    while at + 8u64 <= data.len() {
+        let id0 = data[at]
+        let id1 = data[at + 1u64]
+        let size = wav_rd32(data, at + 4u64)
+        if id0 == 102u8 && id1 == 109u8 { // "fmt "
+            fmt = wav_rd16(data, at + 8u64)
+            channels = wav_rd16(data, at + 10u64)
+            rate = wav_rd32(data, at + 12u64)
+            bits = wav_rd16(data, at + 22u64)
+        } else if id0 == 100u8 && id1 == 97u8 { // "data"
+            data_at = at + 8u64
+            data_len = size
+        }
+        at = at + 8u64 + size + (size % 2u64)
+    }
+    if channels == 0u64 || channels > 2u64 || rate == 0u64
+        || data_len == 0u64 || data_at >= data.len() {
+        return AUDIO_MAX_VOICES
+    }
+    let bytes_per = bits / 8u64
+    if bytes_per == 0u64 { return AUDIO_MAX_VOICES }
+    let frames = data_len / (bytes_per * channels)
+    let samples = Vec.new<f64>()
+    for f in 0..frames {
+        for ch in 0..channels {
+            let o = data_at
+                + (f * channels + ch) * bytes_per
+            if o + bytes_per > data.len() {
+                samples.push(0.0)
+                continue
+            }
+            if fmt == 3u64 && bits == 32u64 {
+                let b = wav_rd32(data, o).to_u32()
+                samples.push(f32.from_bits(b).to_f64())
+            } else if bits == 16u64 {
+                let raw = wav_rd16(data, o)
+                let s = if raw >= 32768u64 {
+                    raw.to_f64() - 65536.0
+                } else { raw.to_f64() }
+                samples.push(s / 32768.0)
+            } else if bits == 8u64 {
+                samples.push((data[o].to_f64() - 128.0) / 128.0)
+            } else {
+                return AUDIO_MAX_VOICES
+            }
+        }
+    }
+    m.clips.push(AudioClip { rate: rate, channels: channels,
+        samples: samples })
+    m.clips.len() - 1u64
+}
+
+// Synthetic WAV bytes (tests + demo tone export): PCM16 mono.
+pub fn audio_wav_tone_bytes(freq: f64, seconds: f64,
+    rate: u64) -> Vec<u8> {
+    let frames = (seconds * rate.to_f64()).to_u64()
+    let data_len = frames * 2u64
+    let out = Vec.new<u8>()
+    for c in [82u8, 73u8, 70u8, 70u8] { out.push(c) } // RIFF
+    wav_put32(mut out, 36u64 + data_len)
+    for c in [87u8, 65u8, 86u8, 69u8] { out.push(c) } // WAVE
+    for c in [102u8, 109u8, 116u8, 32u8] { out.push(c) }
+    wav_put32(mut out, 16u64)
+    wav_put16(mut out, 1u64) // PCM
+    wav_put16(mut out, 1u64) // mono
+    wav_put32(mut out, rate)
+    wav_put32(mut out, rate * 2u64)
+    wav_put16(mut out, 2u64)
+    wav_put16(mut out, 16u64)
+    for c in [100u8, 97u8, 116u8, 97u8] { out.push(c) }
+    wav_put32(mut out, data_len)
+    for f in 0..frames {
+        let t = f.to_f64() / rate.to_f64()
+        let s = (t * freq * 6.283185307179586).sin() * 0.5
+        let raw = (s * 32767.0).to_i64()
+        let u = if raw < 0i64 { raw + 65536i64 } else { raw }
+        wav_put16(mut out, u.to_u64())
+    }
+    out
+}
+
+// Mix one block into m.block (stereo interleaved f64),
+// voice-major: each voice renders its whole block into the
+// accumulator (cache-friendly, no per-sample voice clone).
+// Spatial gains are block-rate (host updates positions per
+// frame, not per sample): standard AAA split. Occlusion
+// lowpass coefficient falls with occlusion, so blocked
+// voices go muffled, not just quiet. Returns peak.
+pub fn mixer_mix(mut m: Mixer, frames: u64) -> f64 {
+    let n = std.num.min(frames, AUDIO_BLOCK)
+    for i in 0..(n * 2u64) { m.block[i] = 0.0 }
+    for id in 0..m.voices.len() {
+        if !m.voices[id].active { continue }
+        let (g, pan) = audio_spatial(m, m.voices[id])
+        let (gl, gr) = audio_pan_gains(pan)
+        let bus = m.bus_gain[std.num.min(m.voices[id].bus,
+            2u64)]
+        let gain_l = g * gl * bus * m.master
+        let gain_r = g * gr * bus * m.master
+        let occ = clampf(m.voices[id].occlusion, 0.0, 1.0)
+        let lp_a = 1.0 - occ * 0.92
+        let lp_l = m.voices[id].lp_state
+        let lp_r = m.voices[id].lp_state_r
+        let kind = m.voices[id].kind
+        let freq = m.voices[id].freq
+        let phase = m.voices[id].phase
+        let rng = m.voices[id].rng
+        let clip_pos = m.voices[id].clip_pos
+        let age = m.voices[id].age_frames
+        let life = m.voices[id].life_frames
+        let audible = gain_l != 0.0 || gain_r != 0.0
+        for f in 0..n {
+            let s: f64 = 0.0
+            let s_r: f64 = 0.0
+            if kind == VOICE_TONE {
+                let env = clampf(age.to_f64() / 240.0,
+                    0.0, 1.0)
+                let rel = if life > 0u64 && age < life {
+                    clampf((life - age).to_f64() / 480.0,
+                        0.0, 1.0)
+                } else if life > 0u64 { 0.0 } else { 1.0 }
+                s = (phase * 6.283185307179586).sin()
+                    * env * rel
+                s_r = s
+                phase = phase + freq / AUDIO_RATE.to_f64()
+                if phase >= 1.0 {
+                    phase = phase - phase.floor()
+                }
+            } else if kind == VOICE_NOISE {
+                rng = (rng * 1103515245u64 + 12345u64)
+                    % 2147483648u64
+                s = rng.to_f64() / 1073741824.0 - 1.0
+                s_r = s
+            } else {
+                let clip_id = m.voices[id].clip
+                if clip_id >= m.clips.len() {
+                    m.voices[id].active = false
+                    break
+                }
+                let clip = m.clips[clip_id]
+                let clip_frames = clip.samples.len()
+                    / clip.channels
+                if clip_frames == 0u64 {
+                    m.voices[id].active = false
+                    break
+                }
+                if clip_pos >= clip_frames.to_f64() {
+                    if m.voices[id].loop_clip {
+                        clip_pos = clip_pos
+                            - clip_frames.to_f64()
+                    } else {
+                        m.voices[id].active = false
+                        break
+                    }
+                }
+                let i0 = clip_pos.floor().to_u64()
+                let frac = clip_pos - i0.to_f64()
+                let i1 = std.num.min(i0 + 1u64,
+                    clip_frames - 1u64)
+                s = lerpf(clip.samples[i0 * clip.channels],
+                    clip.samples[i1 * clip.channels], frac)
+                s_r = if clip.channels > 1u64 {
+                    lerpf(
+                        clip.samples[i0 * clip.channels + 1u64],
+                        clip.samples[i1 * clip.channels + 1u64],
+                        frac)
+                } else { s }
+                clip_pos = clip_pos
+                    + clip.rate.to_f64()
+                    / AUDIO_RATE.to_f64()
+            }
+            age = age + 1u64
+            if audible {
+                lp_l = lp_l + lp_a * (s - lp_l)
+                lp_r = lp_r + lp_a * (s_r - lp_r)
+                m.block[f * 2u64] = m.block[f * 2u64]
+                    + lp_l * gain_l
+                m.block[f * 2u64 + 1u64]
+                    = m.block[f * 2u64 + 1u64]
+                    + lp_r * gain_r
+            }
+            if life > 0u64 && age >= life {
+                m.voices[id].active = false
+                break
+            }
+        }
+        m.voices[id].phase = phase
+        m.voices[id].rng = rng
+        m.voices[id].clip_pos = clip_pos
+        m.voices[id].age_frames = age
+        m.voices[id].lp_state = lp_l
+        m.voices[id].lp_state_r = lp_r
+    }
+    let peak: f64 = 0.0
+    let clipped: u64 = 0
+    for i in 0..(n * 2u64) {
+        let a = m.block[i].abs()
+        if a > peak { peak = a }
+        if a > 1.0 { clipped = clipped + 1u64 }
+    }
+    m.peak = peak
+    m.clipped = clipped
+    m.frames_mixed = m.frames_mixed + n
+    peak
+}
+
+
+// s16 interleaved bytes for output / WAV export of a block.
+pub fn mixer_block_s16(m: Mixer, frames: u64) -> Vec<u8> {
+    let n = std.num.min(frames, AUDIO_BLOCK)
+    let out = Vec.new<u8>()
+    for i in 0..(n * 2u64) {
+        let s = clampf(m.block[i], -1.0, 1.0)
+        let raw = (s * 32767.0).to_i64()
+        let u = if raw < 0i64 { raw + 65536i64 } else { raw }
+        out.push((u.to_u64() & 255u64).to_u8())
+        out.push(((u.to_u64() >> 8u64) & 255u64).to_u8())
+    }
+    out
+}
+
+// ---- ALSA output via dlopen (null sink on any failure) ----
+
+pub extern service AudioLib {
+    fn dlopen(@ptr name: [u8], flags: i32) -> u64 = "dlopen"
+    fn dlsym(lib: u64, name: std.ffi.CStr) -> u64 = "dlsym"
+    @indirect fn pcm_open(fp: u64, @ptr mut pcm: [u64],
+        @ptr name: [u8], stream: i32, mode: i32) -> i32
+    @indirect fn pcm_set_params(fp: u64, pcm: u64,
+        format: i32, access: i32, channels: u32, rate: u32,
+        soft_resample: i32, latency_us: u32) -> i32
+    @indirect fn pcm_writei(fp: u64, pcm: u64,
+        @ptr buf: [u8], frames: u64) -> i64
+    @indirect fn pcm_recover(fp: u64, pcm: u64, err: i32,
+        silent: i32) -> i32
+    @indirect fn pcm_close(fp: u64, pcm: u64) -> i32
+}
+
+pub struct AudioOut {
+    pcm: u64
+    fp_open: u64
+    fp_params: u64
+    fp_write: u64
+    fp_recover: u64
+    fp_close: u64
+    label: str // "alsa:default" or "null (<why>)"
+    blocks_written: u64
+    frames_written: u64
+    underruns: u64
+}
+
+pub fn audio_out_null(why: str) -> AudioOut {
+    AudioOut { pcm: 0u64, fp_open: 0u64, fp_params: 0u64,
+        fp_write: 0u64, fp_recover: 0u64, fp_close: 0u64,
+        label: "null (${why})", blocks_written: 0u64,
+        frames_written: 0u64, underruns: 0u64 }
+}
+
+// Try ALSA "default", non-blocking, S16_LE stereo 48 kHz.
+// SND_PCM_STREAM_PLAYBACK=0, NONBLOCK=1, FORMAT_S16_LE=2,
+// ACCESS_RW_INTERLEAVED=3 (alsa/pcm.h constants).
+pub fn audio_open() -> AudioOut needs { AudioLib } {
+    let lib = AudioLib.dlopen(c_bytes("libasound.so.2"), 2i32)
+    if lib == 0u64 {
+        return audio_out_null("libasound.so.2 not loadable")
+    }
+    let fp_open = AudioLib.dlsym(lib, c"snd_pcm_open")
+    let fp_params = AudioLib.dlsym(lib, c"snd_pcm_set_params")
+    let fp_write = AudioLib.dlsym(lib, c"snd_pcm_writei")
+    let fp_recover = AudioLib.dlsym(lib, c"snd_pcm_recover")
+    let fp_close = AudioLib.dlsym(lib, c"snd_pcm_close")
+    if fp_open == 0u64 || fp_params == 0u64
+        || fp_write == 0u64 || fp_close == 0u64 {
+        return audio_out_null("libasound missing snd_pcm_*")
+    }
+    let handle = Vec.filled<u64>(1u64, 0u64)
+    let rc = AudioLib.pcm_open(fp_open, mut handle,
+        c_bytes("default"), 0i32, 1i32)
+    if rc < 0i32 || handle[0u64] == 0u64 {
+        return audio_out_null("snd_pcm_open default rc=${rc}")
+    }
+    let pcm = handle[0u64]
+    let rc2 = AudioLib.pcm_set_params(fp_params, pcm, 2i32,
+        3i32, 2u32, AUDIO_RATE.to_u32(), 1i32, 50000u32)
+    if rc2 < 0i32 {
+        let _ = AudioLib.pcm_close(fp_close, pcm)
+        return audio_out_null("snd_pcm_set_params rc=${rc2}")
+    }
+    AudioOut { pcm: pcm, fp_open: fp_open,
+        fp_params: fp_params, fp_write: fp_write,
+        fp_recover: fp_recover, fp_close: fp_close,
+        label: "alsa:default", blocks_written: 0u64,
+        frames_written: 0u64, underruns: 0u64 }
+}
+
+// Write one mixed block; null sink just counts. Non-blocking:
+// short writes drop the remainder (counted as underrun-ish),
+// -EPIPE recovers once. Never blocks the frame loop.
+pub fn audio_write(mut out_dev: AudioOut, m: Mixer,
+    frames: u64) needs { AudioLib } {
+    out_dev.blocks_written = out_dev.blocks_written + 1u64
+    if out_dev.pcm == 0u64 {
+        out_dev.frames_written = out_dev.frames_written
+            + frames
+        return
+    }
+    let bytes = mixer_block_s16(m, frames)
+    let written = AudioLib.pcm_writei(out_dev.fp_write,
+        out_dev.pcm, bytes, frames)
+    if written < 0i64 {
+        out_dev.underruns = out_dev.underruns + 1u64
+        if out_dev.fp_recover != 0u64 {
+            let _ = AudioLib.pcm_recover(out_dev.fp_recover,
+                out_dev.pcm, written.to_i32(), 1i32)
+        }
+    } else {
+        out_dev.frames_written = out_dev.frames_written
+            + written.to_u64()
+        if written.to_u64() < frames {
+            out_dev.underruns = out_dev.underruns + 1u64
+        }
+    }
+}
+
+pub fn audio_close(mut out_dev: AudioOut) needs { AudioLib } {
+    if out_dev.pcm != 0u64 {
+        let _ = AudioLib.pcm_close(out_dev.fp_close,
+            out_dev.pcm)
+        out_dev.pcm = 0u64
+    }
+}
+
+pub fn audio_self_test() -> (u64, u64, str) {
+    let passed: u64 = 0
+    let failed: u64 = 0
+    let log = ""
+    let m = mixer_new()
+    mixer_set_listener(mut m, v3(0.0, 0.0, 0.0),
+        v3(1.0, 0.0, 0.0))
+    // Attenuation + pan: right/near louder right, far quieter.
+    let near_r = audio_play_tone(mut m, 440.0, 0.8,
+        v3(2.0, 0.0, 0.0), true, 1.0)
+    let (g_near, pan_near) = audio_spatial(m,
+        m.voices[near_r])
+    let far = audio_play_tone(mut m, 440.0, 0.8,
+        v3(0.0, 0.0, -40.0), true, 1.0)
+    let (g_far, pan_far) = audio_spatial(m, m.voices[far])
+    let beyond = audio_play_tone(mut m, 440.0, 0.8,
+        v3(0.0, 0.0, -200.0), true, 1.0)
+    let (g_beyond, _pb) = audio_spatial(m, m.voices[beyond])
+    if pan_near > 0.99 && pan_far.abs() < 0.01
+        && g_near > g_far * 4.0 && g_beyond == 0.0 {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+    log = "${log}pan-near=${pan_near} g-near=${g_near} g-far=${g_far} "
+    // Occlusion cuts gain and (via lowpass) high-freq energy.
+    m.voices[near_r].occlusion = 1.0
+    let (g_occ, _po) = audio_spatial(m, m.voices[near_r])
+    if g_occ < g_near * 0.2 {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+    m.voices[near_r].occlusion = 0.0
+    // Mix: energy present, right > left for the right voice,
+    // peak bounded by summed gains, s16 bytes sized right.
+    let peak = mixer_mix(mut m, AUDIO_BLOCK)
+    let e_l: f64 = 0.0
+    let e_r: f64 = 0.0
+    for f in 0..AUDIO_BLOCK {
+        e_l = e_l + m.block[f * 2u64].abs()
+        e_r = e_r + m.block[f * 2u64 + 1u64].abs()
+    }
+    let s16 = mixer_block_s16(m, AUDIO_BLOCK)
+    if peak > 0.05 && e_r > e_l && s16.len()
+        == AUDIO_BLOCK * 4u64 {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+    log = "${log}peak=${peak} eL=${e_l} eR=${e_r} clipped=${m.clipped} "
+    // WAV roundtrip: synth 220 Hz, parse, play as clip.
+    let wav = audio_wav_tone_bytes(220.0, 0.25, 24000u64)
+    let clip = audio_wav_parse(mut m, wav)
+    let bad = audio_wav_parse(mut m,
+        Vec.filled<u8>(64u64, 7u8))
+    if clip < AUDIO_MAX_VOICES
+        && m.clips[clip].rate == 24000u64
+        && m.clips[clip].samples.len() == 6000u64
+        && bad == AUDIO_MAX_VOICES {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+    let clip_voice = audio_play_clip(mut m, clip, 0.5,
+        v3(0.0, 0.0, 0.0), false, false)
+    let peak2 = mixer_mix(mut m, AUDIO_BLOCK)
+    if clip_voice < AUDIO_MAX_VOICES && peak2 > 0.01 {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+    // Noise voice + voice stealing at capacity.
+    let _n = audio_play_noise(mut m, 0.3, v3(0.0, 0.0, 0.0),
+        false, 0.5, 42u64)
+    for _i in 0..80u64 {
+        let _v = audio_play_tone(mut m, 110.0, 0.05,
+            v3(0.0, 0.0, 0.0), false, 2.0)
+    }
+    if audio_active_count(m) == AUDIO_MAX_VOICES
+        && m.stolen > 0u64 {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+    log = "${log}voices=${audio_active_count(m)} stolen=${m.stolen} started=${m.started} "
+    // 64-voice mix cost (the roadmap acceptance number, CPU).
+    let t0 = std.perf.now_ns()
+    let reps: u64 = 200
+    for _r in 0..reps { let _p = mixer_mix(mut m,
+        AUDIO_BLOCK) }
+    let mix_ms = (std.perf.now_ns() - t0).to_f64()
+        / reps.to_f64() / 1000000.0
+    log = "${log}mix64-${AUDIO_BLOCK}f=${mix_ms}ms "
+    (passed, failed, log)
+}
+
+test "audio mixer spatial wav voices" {
+    let (passed, failed, _log) = audio_self_test()
+    assert failed == 0u64
+    assert passed >= 6u64
+}

@@ -1,0 +1,23 @@
+# Cannibal quest demo: fetch + witness, zero game code.
+# Format: docs/QUEST.md. Coordinates are anchor-relative;
+# play supplies pad/sign/spawn anchors, quest-test replays
+# the same document headless.
+area town-pad box -20 -3 -20 20 15 20 anchor pad layer 1 mask 3 place town-pad
+area sign-ring sphere 0 -2.3 2 7 anchor sign layer 1 mask 1 place sign-ring
+look town-sign 0 0 0 anchor sign radius 1.8 cone 0.94 dwell 0.7 dist 45
+item parcel -11 0.5 10 anchor pad radius 3
+flag pad-gate 0
+
+quest fetch autostart title "Fetch the parcel"
+stage reach objective "Reach the town pad" when area_entered actor=player place=town-pad do bark "The pad. The parcel should be by the sign." do unlock pad-gate
+stage read objective "Read the town sign" when look_at actor=player target=town-sign do bark "Parcel pickup: west side of the pad."
+stage take objective "Take the parcel" when item_taken actor=player item=parcel do bark "Got it. Back to the sign." do spawn courier at town-pad do schedule town-pad 17.5
+stage deliver objective "Return to the sign" when area_entered actor=player place=sign-ring flag=pad-gate do bark "Delivered." do set fetch-done 1
+
+quest witness autostart title "Witness"
+stage notice objective "Be seen taking the parcel" when memory kind=item_taken actor=player min=0.25 do bark "You were seen taking that."
+stage report objective "Linger on the pad" when area_stay actor=player place=town-pad count=2 do set witness-done 1
+
+storylet pad-greeting salience 0.8 cooldown 90 once requires pad-gate when area_entered place=town-pad do bark "Welcome to the pad."
+storylet sign-muse salience 0.4 cooldown 45 when look_at target=town-sign do bark "Weathered paint, fresh gossip."
+storylet parcel-watch salience 0.9 cooldown 60 once when item_taken item=parcel do bark "Hey - that parcel was waiting for someone."

@@ -33,6 +33,8 @@ pub struct StampDoc {
 pub struct TerrainTile {
     n: u64             // samples per edge
     size: f64
+    ox: f64            // world x of sample (0,0); whole tile: -size/2
+    oz: f64            // world z of sample (0,0)
     water: f64
     height: Vec<f64>   // collision heightfield, metres
     biome: Vec<u64>    // splat dominant biome per sample
@@ -258,21 +260,32 @@ fn influence(sdf: f64, falloff: f64) -> f64 {
 
 // ---- baker ----------------------------------------------------------
 pub fn terrain_bake(doc: StampDoc, n: u64) -> TerrainTile {
+    terrain_bake_at(doc, n, -doc.size * 0.5, -doc.size * 0.5,
+        doc.size)
+}
+
+// Bake one square window of the document at world origin
+// (ox,oz) with edge `size`: a streaming cell. Same phases and
+// world-coordinate noise/stamps as the whole-tile bake, so
+// adjacent cells agree on shared edges (roads: node heights
+// sample the cell window, clamped outside it -- a road crossing
+// a cell edge can seam by the clamp error; see STREAMING.md).
+pub fn terrain_bake_at(doc: StampDoc, n: u64, ox: f64, oz: f64,
+    size: f64) -> TerrainTile {
     let tile = TerrainTile {
-        n: n, size: doc.size, water: doc.water,
+        n: n, size: size, ox: ox, oz: oz, water: doc.water,
         height: Vec.filled<f64>(n * n, 0.0),
         biome: Vec.filled<u64>(n * n, 0u64),
         road_mask: Vec.filled<f64>(n * n, 0.0),
         walkable: Vec.filled<u64>(n * n, 0u64),
         detail_mask: Vec.filled<f64>(n * n, 0.0),
     }
-    let half = doc.size * 0.5
-    let step = doc.size / (n - 1u64).to_f64()
+    let step = size / (n - 1u64).to_f64()
     // Phase 1+2: base rolling land, region stamps in stack order.
     for iz in 0..n {
         for ix in 0..n {
-            let x = -half + ix.to_f64() * step
-            let z = -half + iz.to_f64() * step
+            let x = ox + ix.to_f64() * step
+            let z = oz + iz.to_f64() * step
             let h = 6.0 + 7.0 * fbm(doc.seed, x / 260.0, z / 260.0)
             let detail: f64 = 0.35
             let biome: u64 = 0
@@ -304,8 +317,8 @@ pub fn terrain_bake(doc: StampDoc, n: u64) -> TerrainTile {
     // Phase 3: procedural detail, masked by stamp influence.
     for iz in 0..n {
         for ix in 0..n {
-            let x = -half + ix.to_f64() * step
-            let z = -half + iz.to_f64() * step
+            let x = ox + ix.to_f64() * step
+            let z = oz + iz.to_f64() * step
             let i = iz * n + ix
             let m = tile.detail_mask[i]
             let crevice = ridged(doc.seed + 31u64,
@@ -322,8 +335,8 @@ pub fn terrain_bake(doc: StampDoc, n: u64) -> TerrainTile {
         if s.kind != 2u64 { continue }
         for iz in 0..n {
             for ix in 0..n {
-                let x = -half + ix.to_f64() * step
-                let z = -half + iz.to_f64() * step
+                let x = ox + ix.to_f64() * step
+                let z = oz + iz.to_f64() * step
                 let inf = influence(poly_sdf(s.pts, x, z), s.falloff)
                 if inf <= 0.001 { continue }
                 let i = iz * n + ix
@@ -363,8 +376,8 @@ pub fn terrain_bake(doc: StampDoc, n: u64) -> TerrainTile {
         }
         for iz in 0..n {
             for ix in 0..n {
-                let x = -half + ix.to_f64() * step
-                let z = -half + iz.to_f64() * step
+                let x = ox + ix.to_f64() * step
+                let z = oz + iz.to_f64() * step
                 let best: f64 = 1000000.0
                 let best_h: f64 = 0.0
                 for k in 1..count {
@@ -421,10 +434,9 @@ pub fn terrain_bake(doc: StampDoc, n: u64) -> TerrainTile {
 }
 
 pub fn tile_sample(tile: TerrainTile, x: f64, z: f64) -> f64 {
-    let half = tile.size * 0.5
-    let fx = clampf((x + half) / tile.size, 0.0, 1.0)
+    let fx = clampf((x - tile.ox) / tile.size, 0.0, 1.0)
         * (tile.n - 1u64).to_f64()
-    let fz = clampf((z + half) / tile.size, 0.0, 1.0)
+    let fz = clampf((z - tile.oz) / tile.size, 0.0, 1.0)
         * (tile.n - 1u64).to_f64()
     let ix = fx.floor().to_u64()
     let iz = fz.floor().to_u64()
@@ -454,7 +466,7 @@ fn tile_slope(tile: TerrainTile, ix: u64, iz: u64) -> f64 {
 }
 
 // ---- render ---------------------------------------------------------
-fn biome_col(b: u64) -> Col {
+pub fn biome_col(b: u64) -> Col {
     if b == 1u64 { col(0.32, 0.30, 0.29) }       // rock
     else if b == 2u64 { col(0.76, 0.66, 0.42) }  // sand
     else if b == 3u64 { col(0.92, 0.94, 0.97) }  // snow
@@ -466,9 +478,8 @@ fn terrain_vertex(tile: TerrainTile, ix: u64, iz: u64,
     eye: V3) -> (V3, Col) {
     let n = tile.n
     let step = tile.size / (n - 1u64).to_f64()
-    let half = tile.size * 0.5
-    let x = -half + ix.to_f64() * step
-    let z = -half + iz.to_f64() * step
+    let x = tile.ox + ix.to_f64() * step
+    let z = tile.oz + iz.to_f64() * step
     let i = iz * n + ix
     let h = tile.height[i]
     let xm = if ix == 0u64 { ix } else { ix - 1u64 }
@@ -497,7 +508,7 @@ fn terrain_vertex(tile: TerrainTile, ix: u64, iz: u64,
     (v3(x, h, z), clerp(lit, col(0.62, 0.68, 0.78), fog))
 }
 
-fn push_box(mut tris: Vec<Tri>, cx: f64, cy: f64, cz: f64,
+pub fn push_box(mut tris: Vec<Tri>, cx: f64, cy: f64, cz: f64,
     sx: f64, sy: f64, sz: f64, albedo: Col) {
     let x0 = cx - sx * 0.5
     let x1 = cx + sx * 0.5
@@ -519,7 +530,7 @@ fn push_box(mut tris: Vec<Tri>, cx: f64, cy: f64, cz: f64,
     }
 }
 
-fn push_cone(mut tris: Vec<Tri>, cx: f64, cy: f64, cz: f64,
+pub fn push_cone(mut tris: Vec<Tri>, cx: f64, cy: f64, cz: f64,
     r: f64, h: f64, albedo: Col) {
     let seg: u64 = 7
     for i in 0..seg {
@@ -578,9 +589,9 @@ pub fn terrain_tris(doc: StampDoc, tile: TerrainTile, eye: V3,
                 + hash2(13u64, ix.to_i64(), iz.to_i64()) * 9.0
             let h = tile_sample(tile, x, z)
             if h < doc.water + 1.5 || h > 52.0 { continue }
-            let fx = clampf((x + tile.size * 0.5) / tile.size,
+            let fx = clampf((x - tile.ox) / tile.size,
                 0.0, 1.0) * (n - 1u64).to_f64()
-            let fz = clampf((z + tile.size * 0.5) / tile.size,
+            let fz = clampf((z - tile.oz) / tile.size,
                 0.0, 1.0) * (n - 1u64).to_f64()
             let idx = fz.to_u64() * n + fx.to_u64()
             if tile.road_mask[idx] > 0.15 { continue }

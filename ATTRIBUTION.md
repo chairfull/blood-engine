@@ -29,6 +29,13 @@
   list), f64/V3 types, dynamic layers over the terrain mask.
   See docs/NAV.md.
 
+- ThreeBlood — MIT, © 2026 João Paulo Furtado (Three.js r188 API
+  in Blood; ported Three.js code MIT, KTX2/Draco decoders
+  blood-3d-formats by Needle, MIT/Apache-2.0). Organs studied
+  read-only for docs/CANNIBALISE.md; no code copied.
+- meshoptimizer clusterlod design — MIT, Arseny Kapoulkine.
+  Algorithm reference for docs/NANITE.md; no code copied (v1
+  simplifier is our own vertex clustering).
 - CesiumMan sample character (`assets/CesiumMan.glb`) — CC-BY 4.0,
   © 2017 Cesium, via Khronos glTF Sample Assets
   (github.com/KhronosGroup/glTF-Sample-Assets). The Cesium logo on
@@ -36,6 +43,14 @@
   Spike stand-in only, not shipped game content.
 - Blood `image` package — MIT, Anomaly (first-party, via
   `blood pkg add image`). JPEG texture decode at import time.
+
+- Hair shading techniques — Kajiya & Kay anisotropic
+  specular; Huang et al. elliptical GGX hair shading
+  direction; Yuksel & Keyser deep opacity maps (analytic
+  approximation only). Techniques studied, own implementation
+  in `src/looks.blood` / `src/gpu.blood`; see
+  docs/FACE-HAIR.md. ThreeBlood morph sparse-update discipline
+  noted above (organ studied, no code copied).
 
 Copied code is marked at the copy site with source + licence.
 Techniques are credited in docs/CANNIBALISE.md.

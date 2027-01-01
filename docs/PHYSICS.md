@@ -21,3 +21,9 @@ push-out) for deterministic replay; boom obstruction analytic
 + `phys_ray_clear` bbox3d raycast available. Dynamic crates /
 mover-planes character are next. User test:
 `./bin/cannibal play --uncapped --npcs 50` (Space jump, V view).
+
+## Depth v1 (slice 10)
+
+Dynamic crate stack + distance joints (bbox3d) and verlet
+cloth; `phys-test` stack/joint/cloth asserts + step ms.
+See docs/SYSTEMS.md.

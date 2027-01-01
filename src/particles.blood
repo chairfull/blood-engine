@@ -1,0 +1,479 @@
+// Particles/VFX/post v1.
+//
+// Particles: CPU pool (SoA-ish fixed slots, swap-remove dead),
+// emitters with rate/cone/gravity/drag, billboard quads emitted
+// into the existing dynamic Tri stream (play) and software
+// rasteriser (replay/tests) -- no new GPU pipeline needed for
+// v1. GPU compute particles are the scale-up path (100k bench
+// in particles-test measures the CPU pool honestly; the pool
+// layout is the upload shape a compute shader would consume).
+//
+// Post: CPU reference passes over an f64 RGB buffer -- bloom
+// (threshold + separable blur + add), SMAA-lite (luma edge
+// detect + directional blend; NOT full SMAA pattern search),
+// and TRAA-lite (temporal accumulation with clamp-to-history
+// neighbourhood, jitter offsets supplied by caller). These are
+// the reference math + design contract for the GPU post chain
+// (ThreeBlood census: TRAA/SMAA adopted techniques, see
+// docs/SYSTEMS.md); GPU passes are next, gated on R9 numbers.
+namespace atrium
+
+pub const PARTICLE_MAX: u64 = 65536
+
+pub struct ParticlePool {
+    pos: Vec<V3>
+    vel: Vec<V3>
+    col: Vec<Col>
+    size: Vec<f64>     // billboard half-size, metres
+    life: Vec<f64>     // remaining seconds
+    life0: Vec<f64>    // initial life (fade curve)
+    gravity: f64       // pool-wide, m/s^2 (negative = rise)
+    drag: f64          // 1/s velocity damping
+    spawned: u64
+    died: u64
+    dropped: u64       // spawn refused at capacity
+}
+
+// capacity is advisory (vecs grow to it); PARTICLE_MAX is the
+// hard ceiling enforced in particles_spawn.
+pub fn particles_new(capacity: u64) -> ParticlePool {
+    let _cap = std.num.min(capacity, PARTICLE_MAX)
+    ParticlePool {
+        pos: Vec.new<V3>(), vel: Vec.new<V3>(),
+        col: Vec.new<Col>(), size: Vec.new<f64>(),
+        life: Vec.new<f64>(), life0: Vec.new<f64>(),
+        gravity: -9.8, drag: 0.0,
+        spawned: 0u64, died: 0u64, dropped: 0u64,
+    }
+}
+
+pub fn particles_capacity() -> u64 { PARTICLE_MAX }
+
+pub fn particles_spawn(mut p: ParticlePool, pos: V3, vel: V3,
+    colr: Col, size: f64, life_s: f64) -> bool {
+    if p.pos.len() >= PARTICLE_MAX {
+        p.dropped = p.dropped + 1u64
+        return false
+    }
+    p.pos.push(pos)
+    p.vel.push(vel)
+    p.col.push(colr)
+    p.size.push(size)
+    p.life.push(life_s)
+    p.life0.push(std.num.max(life_s, 0.001))
+    p.spawned = p.spawned + 1u64
+    true
+}
+
+pub struct Emitter {
+    pos: V3
+    dir: V3          // cone axis
+    cone_cos: f64    // cos(half-angle); 1 = pencil, -1 = sphere
+    speed: f64
+    speed_var: f64   // 0..1 fraction
+    rate: f64        // particles/second
+    acc: f64         // fractional spawn accumulator
+    col: Col
+    size: f64
+    life_s: f64
+    rng: u64
+    active: bool
+}
+
+pub fn emitter_new(pos: V3, dir: V3, rate: f64) -> Emitter {
+    Emitter {
+        pos: pos, dir: vnorm(dir), cone_cos: 0.7,
+        speed: 3.0, speed_var: 0.4, rate: rate, acc: 0.0,
+        col: col(1.0, 0.6, 0.25), size: 0.06, life_s: 1.2,
+        rng: 1234567u64, active: true,
+    }
+}
+
+fn emit_rand(mut e: Emitter) -> f64 {
+    e.rng = (e.rng * 1103515245u64 + 12345u64) % 2147483648u64
+    e.rng.to_f64() / 2147483648.0
+}
+
+// Emit for dt; returns spawned count. Cone sampling: uniform
+// in cos(theta) around dir with a random azimuth basis.
+pub fn emitter_step(mut p: ParticlePool, mut e: Emitter,
+    dt: f64) -> u64 {
+    if !e.active { return 0u64 }
+    e.acc = e.acc + e.rate * dt
+    let n = e.acc.floor().to_u64()
+    e.acc = e.acc - n.to_f64()
+    let side_raw = vcross(e.dir, v3(0.0, 1.0, 0.0))
+    let side = if vlen(side_raw) < 0.01 { v3(1.0, 0.0, 0.0) }
+        else { vnorm(side_raw) }
+    let up = vcross(side, e.dir)
+    let spawned: u64 = 0
+    for _i in 0..n {
+        let cos_t = lerpf(1.0, e.cone_cos, emit_rand(mut e))
+        let sin_t = (1.0 - cos_t * cos_t).sqrt()
+        let az = emit_rand(mut e) * 6.283185307179586
+        let dir = vadd(vscale(e.dir, cos_t),
+            vadd(vscale(side, sin_t * az.cos()),
+                 vscale(up, sin_t * az.sin())))
+        let speed = e.speed * (1.0 - e.speed_var
+            + 2.0 * e.speed_var * emit_rand(mut e))
+        if particles_spawn(mut p, e.pos,
+            vscale(dir, speed), e.col, e.size, e.life_s) {
+            spawned = spawned + 1u64
+        }
+    }
+    spawned
+}
+
+// Integrate + kill. Swap-remove keeps the pool dense; order
+// is not stable (billboards do not care; trails would sort).
+pub fn particles_step(mut p: ParticlePool, dt: f64) {
+    let damp = clampf(1.0 - p.drag * dt, 0.0, 1.0)
+    let i: u64 = 0
+    while i < p.pos.len() {
+        p.life[i] = p.life[i] - dt
+        if p.life[i] <= 0.0 {
+            let last = p.pos.len() - 1u64
+            p.pos[i] = p.pos[last]
+            p.vel[i] = p.vel[last]
+            p.col[i] = p.col[last]
+            p.size[i] = p.size[last]
+            p.life[i] = p.life[last]
+            p.life0[i] = p.life0[last]
+            let _a = try p.pos.pop()
+            let _b = try p.vel.pop()
+            let _c = try p.col.pop()
+            let _d = try p.size.pop()
+            let _e = try p.life.pop()
+            let _f = try p.life0.pop()
+            p.died = p.died + 1u64
+            continue
+        }
+        let v = p.vel[i]
+        p.vel[i] = v3(v.x * damp,
+            (v.y + p.gravity * dt) * damp, v.z * damp)
+        p.pos[i] = vadd(p.pos[i], vscale(p.vel[i], dt))
+        i = i + 1u64
+    }
+}
+
+// Billboard quads (2 tris each) facing `eye`, colour faded by
+// remaining life. Appends to the dynamic Tri stream.
+pub fn particles_emit_tris(p: ParticlePool, eye: V3,
+    mut tris: Vec<Tri>) -> u64 {
+    let emitted: u64 = 0
+    for i in 0..p.pos.len() {
+        let to_eye = vsub(eye, p.pos[i])
+        let fwd = vnorm(to_eye)
+        let right_raw = vcross(v3(0.0, 1.0, 0.0), fwd)
+        let right = if vlen(right_raw) < 0.01 {
+            v3(1.0, 0.0, 0.0) } else { vnorm(right_raw) }
+        let up = vcross(fwd, right)
+        let fade = clampf(p.life[i] / p.life0[i], 0.0, 1.0)
+        let c = cscale(p.col[i], fade)
+        let s = p.size[i]
+        let a = vadd(p.pos[i],
+            vadd(vscale(right, -s), vscale(up, -s)))
+        let b = vadd(p.pos[i],
+            vadd(vscale(right, s), vscale(up, -s)))
+        let cc = vadd(p.pos[i],
+            vadd(vscale(right, s), vscale(up, s)))
+        let d = vadd(p.pos[i],
+            vadd(vscale(right, -s), vscale(up, s)))
+        tris.push(Tri { a: a, b: b, c: cc,
+            ca: c, cb: c, cc: c })
+        tris.push(Tri { a: a, b: cc, c: d,
+            ca: c, cb: c, cc: c })
+        emitted = emitted + 2u64
+    }
+    emitted
+}
+
+// ---- Post reference passes (f64 RGB, w*h*3) ----
+
+pub struct PostChain {
+    bloom_threshold: f64
+    bloom_strength: f64
+    bloom_radius: u64    // blur taps each side (box, 2 passes)
+    smaa_strength: f64   // 0 off .. 1 full blend
+    traa_alpha: f64      // history weight 0..0.95
+    history: Vec<f64>    // TRAA accumulation buffer
+    history_w: u64
+    history_h: u64
+    jitter_index: u64
+}
+
+pub fn post_new() -> PostChain {
+    PostChain {
+        bloom_threshold: 1.0, bloom_strength: 0.35,
+        bloom_radius: 4u64, smaa_strength: 0.8,
+        traa_alpha: 0.85, history: Vec.new<f64>(),
+        history_w: 0u64, history_h: 0u64, jitter_index: 0u64,
+    }
+}
+
+// Halton(2,3) jitter in pixels, centred: the TRAA sub-pixel
+// offset sequence (8-frame cycle). GPU path applies this to
+// the projection; CPU reference just exposes the sequence.
+pub fn post_jitter(index: u64) -> (f64, f64) {
+    let seq_x = [0.0f64, -0.25, 0.25, -0.375, 0.375,
+        -0.125, 0.125, -0.4375]
+    let seq_y = [0.0f64, 0.333333, -0.333333, 0.111111,
+        -0.111111, 0.444444, -0.444444, 0.222222]
+    (seq_x[index % 8u64], seq_y[index % 8u64])
+}
+
+fn post_luma(r: f64, g: f64, b: f64) -> f64 {
+    r * 0.2126 + g * 0.7152 + b * 0.0722
+}
+
+fn post_blur_axis(src: Vec<f64>, mut dst: Vec<f64>,
+    w: u64, h: u64, radius: u64, horizontal: bool) {
+    for y in 0..h {
+        for x in 0..w {
+            let acc_r: f64 = 0.0
+            let acc_g: f64 = 0.0
+            let acc_b: f64 = 0.0
+            let taps: f64 = 0.0
+            for t in 0..(radius * 2u64 + 1u64) {
+                let off = t.to_i64() - radius.to_i64()
+                let sx = if horizontal {
+                    clampf(x.to_f64() + off.to_f64(), 0.0,
+                        (w - 1u64).to_f64()).to_u64()
+                } else { x }
+                let sy = if horizontal { y } else {
+                    clampf(y.to_f64() + off.to_f64(), 0.0,
+                        (h - 1u64).to_f64()).to_u64()
+                }
+                let o = (sy * w + sx) * 3u64
+                acc_r = acc_r + src[o]
+                acc_g = acc_g + src[o + 1u64]
+                acc_b = acc_b + src[o + 2u64]
+                taps = taps + 1.0
+            }
+            let o = (y * w + x) * 3u64
+            dst[o] = acc_r / taps
+            dst[o + 1u64] = acc_g / taps
+            dst[o + 2u64] = acc_b / taps
+        }
+    }
+}
+
+// Bloom: threshold bright pass, separable box blur x2
+// (approx gaussian), additive composite. In place.
+pub fn post_bloom(mut rgb: Vec<f64>, w: u64, h: u64,
+    post: PostChain) {
+    if w == 0u64 || h == 0u64 { return }
+    let bright = Vec.filled<f64>(w * h * 3u64, 0.0)
+    for i in 0..(w * h) {
+        let r = rgb[i * 3u64]
+        let g = rgb[i * 3u64 + 1u64]
+        let b = rgb[i * 3u64 + 2u64]
+        let l = post_luma(r, g, b)
+        let k = clampf((l - post.bloom_threshold)
+            / std.num.max(l, 0.001), 0.0, 1.0)
+        bright[i * 3u64] = r * k
+        bright[i * 3u64 + 1u64] = g * k
+        bright[i * 3u64 + 2u64] = b * k
+    }
+    let tmp = Vec.filled<f64>(w * h * 3u64, 0.0)
+    post_blur_axis(bright, mut tmp, w, h,
+        post.bloom_radius, true)
+    post_blur_axis(tmp, mut bright, w, h,
+        post.bloom_radius, false)
+    for i in 0..(w * h * 3u64) {
+        rgb[i] = rgb[i] + bright[i] * post.bloom_strength
+    }
+}
+
+fn post_luma_at(src: Vec<f64>, w: u64, x: u64, y: u64)
+    -> f64 {
+    let o = (y * w + x) * 3u64
+    post_luma(src[o], src[o + 1u64], src[o + 2u64])
+}
+
+// SMAA-lite: luma edge detection, blend across the stronger
+// edge direction. Not SMAA pattern/area search -- labelled
+// lite everywhere; the GPU slice implements real SMAA or
+// TRAA-only if TRAA ghosting verdict allows (docs/SYSTEMS.md).
+pub fn post_smaa_lite(mut rgb: Vec<f64>, w: u64, h: u64,
+    post: PostChain) -> u64 {
+    if w < 3u64 || h < 3u64 || post.smaa_strength <= 0.0 {
+        return 0u64
+    }
+    let src = rgb.clone()
+    let edges: u64 = 0
+    for y in 1..(h - 1u64) {
+        for x in 1..(w - 1u64) {
+            let c = post_luma_at(src, w, x, y)
+            let dx = (post_luma_at(src, w, x + 1u64, y)
+                - post_luma_at(src, w, x - 1u64, y)).abs()
+            let dy = (post_luma_at(src, w, x, y + 1u64)
+                - post_luma_at(src, w, x, y - 1u64)).abs()
+            let edge = std.num.max(dx, dy)
+            if edge < 0.08 { continue }
+            edges = edges + 1u64
+            // Blend toward the neighbour pair across the edge.
+            let (ax, ay, bx, by) = if dx > dy {
+                (x - 1u64, y, x + 1u64, y)
+            } else { (x, y - 1u64, x, y + 1u64) }
+            let k = clampf(edge * 2.0, 0.0, 0.5)
+                * post.smaa_strength
+            let o = (y * w + x) * 3u64
+            let oa = (ay * w + ax) * 3u64
+            let ob = (by * w + bx) * 3u64
+            for ch in 0..3u64 {
+                let avg = (src[oa + ch] + src[ob + ch]) * 0.5
+                rgb[o + ch] = lerpf(src[o + ch], avg, k)
+            }
+            let _ = c
+        }
+    }
+    edges
+}
+
+// TRAA-lite accumulate: history clamped to the current 3x3
+// neighbourhood min/max (the standard ghosting bound), then
+// alpha blend. First frame / resize seeds history.
+pub fn post_traa(mut post: PostChain, mut rgb: Vec<f64>,
+    w: u64, h: u64) {
+    if post.history_w != w || post.history_h != h
+        || post.history.len() != w * h * 3u64 {
+        post.history = rgb.clone()
+        post.history_w = w
+        post.history_h = h
+        post.jitter_index = post.jitter_index + 1u64
+        return
+    }
+    let alpha = clampf(post.traa_alpha, 0.0, 0.95)
+    for y in 0..h {
+        for x in 0..w {
+            for ch in 0..3u64 {
+                let lo: f64 = 1000000.0
+                let hi: f64 = -1000000.0
+                for dy in 0..3u64 {
+                    for dx in 0..3u64 {
+                        let sx = clampf(x.to_f64()
+                            + dx.to_f64() - 1.0, 0.0,
+                            (w - 1u64).to_f64()).to_u64()
+                        let sy = clampf(y.to_f64()
+                            + dy.to_f64() - 1.0, 0.0,
+                            (h - 1u64).to_f64()).to_u64()
+                        let v = rgb[(sy * w + sx) * 3u64 + ch]
+                        if v < lo { lo = v }
+                        if v > hi { hi = v }
+                    }
+                }
+                let o = (y * w + x) * 3u64 + ch
+                let hist = clampf(post.history[o], lo, hi)
+                rgb[o] = lerpf(rgb[o], hist, alpha)
+            }
+        }
+    }
+    post.history = rgb.clone()
+    post.jitter_index = post.jitter_index + 1u64
+}
+
+pub fn particles_self_test() -> (u64, u64, str) {
+    let passed: u64 = 0
+    let failed: u64 = 0
+    let log = ""
+    // Emitter rate + gravity + death.
+    let pool = particles_new(4096u64)
+    let e = emitter_new(v3(0.0, 0.0, 0.0), v3(0.0, 1.0, 0.0),
+        600.0)
+    e.life_s = 0.5
+    for _f in 0..36u64 {
+        let _s = emitter_step(mut pool, mut e, 1.0 / 60.0)
+        particles_step(mut pool, 1.0 / 60.0)
+    }
+    // ~0.5 s life at 600/s -> ~300 alive steady, some died.
+    if pool.pos.len() > 200u64 && pool.pos.len() < 400u64
+        && pool.died > 0u64 && pool.spawned > 290u64 {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+    log = "${log}alive=${pool.pos.len()} spawned=${pool.spawned} died=${pool.died} "
+    // Billboard tris: 2 per particle, finite, faded colour.
+    let tris = Vec.new<Tri>()
+    let emitted = particles_emit_tris(pool, v3(0.0, 1.0, 5.0),
+        mut tris)
+    if emitted == pool.pos.len() * 2u64
+        && tris.len() == emitted {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+    // Capacity refusal counted, not silent.
+    let small = particles_new(4u64)
+    for _i in 0..(PARTICLE_MAX + 5u64) {
+        let _ok = particles_spawn(mut small, v3(0.0, 0.0, 0.0),
+            v3(0.0, 0.0, 0.0), col(1.0, 1.0, 1.0), 0.1, 10.0)
+    }
+    if small.pos.len() == PARTICLE_MAX
+        && small.dropped == 5u64 {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+    // 100k-scale CPU step cost (pool capped 65536; two pools
+    // would be the 100k shape -- report per-pool ms honestly).
+    let t0 = std.perf.now_ns()
+    let reps: u64 = 60
+    for _r in 0..reps {
+        particles_step(mut small, 1.0 / 60.0)
+    }
+    let step_ms = (std.perf.now_ns() - t0).to_f64()
+        / reps.to_f64() / 1000000.0
+    log = "${log}step-${PARTICLE_MAX}=${step_ms}ms "
+    // Post: bloom adds energy around a bright dot only.
+    let post = post_new()
+    let w: u64 = 32
+    let h: u64 = 32
+    let img = Vec.filled<f64>(w * h * 3u64, 0.1)
+    let centre = (16u64 * w + 16u64) * 3u64
+    img[centre] = 4.0
+    img[centre + 1u64] = 4.0
+    img[centre + 2u64] = 4.0
+    let before = img[(16u64 * w + 20u64) * 3u64]
+    post_bloom(mut img, w, h, post)
+    let after = img[(16u64 * w + 20u64) * 3u64]
+    let corner = img[0u64]
+    if after > before + 0.01 && corner < 0.11 {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+    log = "${log}bloom-neighbour=${after} corner=${corner} "
+    // SMAA-lite finds the step edge and softens it.
+    let img2 = Vec.filled<f64>(w * h * 3u64, 0.0)
+    for y in 0..h {
+        for x in 16u64..w {
+            let o = (y * w + x) * 3u64
+            img2[o] = 1.0
+            img2[o + 1u64] = 1.0
+            img2[o + 2u64] = 1.0
+        }
+    }
+    let edges = post_smaa_lite(mut img2, w, h, post)
+    let edge_px = img2[(16u64 * w + 15u64) * 3u64]
+    if edges >= 30u64 && edge_px > 0.01 && edge_px < 0.5 {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+    log = "${log}smaa-edges=${edges} edge-px=${edge_px} "
+    // TRAA: static image converges to itself; a moved bright
+    // dot leaves bounded ghost (clamp), jitter cycles.
+    let chain = post_new()
+    let img3 = Vec.filled<f64>(w * h * 3u64, 0.2)
+    post_traa(mut chain, mut img3, w, h)
+    post_traa(mut chain, mut img3, w, h)
+    let still = img3[0u64]
+    img3[centre] = 2.0
+    post_traa(mut chain, mut img3, w, h)
+    let (jx, jy) = post_jitter(chain.jitter_index)
+    if still > 0.19 && still < 0.21
+        && img3[centre] > 0.2 && img3[centre] < 2.0
+        && jx.abs() <= 0.5 && jy.abs() <= 0.5 {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+    log = "${log}traa-centre=${img3[centre]} jitter=(${jx},${jy}) "
+    (passed, failed, log)
+}
+
+test "particles pool emitter billboards post" {
+    let (passed, failed, _log) = particles_self_test()
+    assert failed == 0u64
+    assert passed >= 6u64
+}

@@ -1,0 +1,176 @@
+# Lighting — cascades, clustered lights, day/night (slice 6)
+
+Shadow cascades with a static cache, clustered point/spot/
+area lights, a day/night sun cycle and sky-probe ambient,
+feeding the PBR BRDF (docs/PBR.md). Technique credit:
+ThreeBlood organs census (docs/CANNIBALISE.md) — clustered
+lighting, CSM practical splits, static shadow cache with
+caster signature, LTC area lights. No code copied.
+
+```
+atrium bench-lights [n] [hour] [doc]   # CPU bench, default 256 @ 19.5
+atrium play --lights N --time H [--cycle] [--stream]
+```
+
+Acceptance demo: `play --lights 256 --time 19.5 --uncapped`
+— 256-light pad at dusk, frame-mean on the R9 is the number
+that counts (not measured on the VM; no VM render exists
+for this slice, by instruction).
+
+## Model
+
+State lives in `Lighting` (`src/lighting.blood`, carried by
+`SceneDraw`): hour, sun/moon direction + radiance, sky
+colours, probe ambient, light list, shadow far plane,
+static caster signature. Pure CPU: cascade fitting,
+froxel assignment and the cache plan are unit-tested
+headless; `src/gpu.blood` owns buffers/textures/shader.
+
+**Day/night.** `--time H` (0–24, sunrise 6, sunset 18;
+default 10.2, near the old studio key so studio shots keep
+their modelling). Sun elevation peaks ~53° at noon,
+azimuth sweeps east→west; radiance is warm/dim at the
+horizon, ~2.75 neutral at noon. Below the horizon the
+shadow light becomes dim blue moonlight from the mirrored
+azimuth at a safe elevation, so cascades stay well-formed
+all night. Sky colours keyframe night/dawn/day by sun
+elevation; the sky shader adds a sun/moon disc + halo and
+hash stars at night. `--cycle` advances time (1 game hour
+per 120 s); default is fixed at H for comparable benches.
+
+**Probe ambient.** Ambient is the sky average pre-scaled
+(0.48) as a one-probe irradiance term for the diffuse env;
+specular env stays the procedural-sky lobe (sun direction/
+tint now from the cycle). Baked env probes replace both
+later (PBR roadmap).
+
+**Cascades.** 3 cascades, 2048² depth array, practical
+(uniform/log, λ=0.5) splits over 0.5 m..shadow_far
+(play 140 m → splits ≈12/40/140 m; studio 12 m). Each
+cascade ortho-fits its frustum slice's bounding sphere
+and **texel-snaps** its centre in light space, so
+sub-texel camera motion leaves the map bit-identical.
+Fragment selects by view depth, blends across the last
+10% before each split, fades beyond the far split, PCF
+3×3, normal offset ~1.5 texels. Set/terrain, dynamic
+props and characters all cast (hair still does not).
+
+**Static cache + stagger.** Per-cascade cache state
+(sun direction, snapped centre, radius, static caster
+signature sampled from the set tri stream). A cascade
+redraws when an input changed — sun move, centre cell
+change, set rebuild (streaming residency) — or, if it
+contains dynamic casters, on its stagger interval
+(1/2/4 frames: far dynamic shadows update at 15 Hz).
+A cascade with no dynamic casters and unchanged inputs
+is a cache hit indefinitely: static terrain/set shadows
+cost nothing per frame until the sun moves. This is the
+ThreeBlood static-cache organ adapted to one shared map
+per cascade (no separate static/dynamic maps: 3×2048²
+Depth32 = 50 MB; a second set would double it).
+
+**Clustered lights.** Cap 256 lights (point/spot/area).
+CPU froxel assignment: 16×9 screen tiles × 16 log depth
+slices (0.5–256 m), ≤48 lights/cluster, overflow counted
+and dropped. A light's view-space bounding box is
+projected conservatively; the shader distance-culls
+exactly. Lists + lights upload as read-only storage
+buffers (16 KiB + 451,584 B), cache-keyed by camera/
+lights signature so a still camera uploads nothing.
+Fragment reads only its cluster: windowed inverse-square
+attenuation, spot smoothstep cone, area lights via an
+**LTC approximation** — closest rect point, form factor
+`area/(area+πd²)`, facing term, roughness-widened rect —
+no fitted LTC tables (the tables are the upgrade path).
+Clustered lights feed the same GGX `pbr_direct` as the
+sun; they cast no shadows (shadowed/area split matches
+ThreeBlood's).
+
+**Lit set.** Terrain/set triangles are baked-colour, not
+albedo, so they relight by modulation (mode 8): baked
+colour × day factor × cascade-shadow term + clustered
+diffuse pools + night ambient floor. Day look is
+preserved at the default hour; night dims and torches
+pool. A colour channel >1.05 is the emissive convention
+(demo fixtures, unlit at any hour). Full set relighting
+needs an albedo set stream — roadmap below.
+
+**Demo rig.** `--lights N` places N deterministic lights
+around the town pad (golden-angle spiral): 5/8 torch
+points, 2/8 down-spots on posts, 1/8 area rects as lit
+windows/doorways facing the pad, with post + emissive
+head fixtures (static set in play, dynamic stream in
+`--stream`). Default `--lights 0` preserves the old
+baseline exactly.
+
+## Uniform/storage contract
+
+Globals grew 272 B → **512 B** (5 mat4: view-proj, 3
+cascade VPs, model; 12 vec4: camera, sky, params, sun,
+ambient, splits, radii, camera basis), stride = size.
+Group 1: cascade depth array + comparison sampler.
+Group 2: lights + froxel storage buffers. All sizes are
+contract-asserted in tests (the 272 B lesson).
+
+## Measured (VM, Jan 1 2027; no GPU numbers)
+
+`bench-lights` on the VM (shared/contended, spawn camera
+over the pad, 200 reps): 256 lights (160 point/64 spot/
+32 area) assign mean **0.20 ms**, 8,808 assignments over
+439 nonempty froxels, overflow 994 attempts (nearest
+lights claim slots first); 64 lights assign **0.052 ms**,
+overflow 3. Cascades at 140 m far: splits 14.2/39.4/140 m,
+texels 1.17/3.61/12.4 cm; plan simulation 240 frames:
+dynamic worst case redraws 240/120/60, fully static 1/1/1
+(cache hits thereafter). Draws/frame: main 27, shadow
+avg 40.25 worst case (set 141k tris, ~247k shadow tris/
+frame avg excl. characters — per-cascade caster culling
+is roadmap). `blood check` ok, `blood test` 485 passed
+(479 + 6 lighting), generic build `atrium` 10,149,288 B /
+`atrium-runtime` 372,472 B, 0 AVX ymm/zmm in both.
+R9 frame ms for the 256-light dusk scene, cascade shadow
+cost vs the old single map, and storage-buffer cost on
+RADV/GL are owed — no VM render exists for this slice.
+
+## Caveats
+
+- No VM render: shader/storage/array paths are
+  compile-checked and unit-tested only. First render is
+  the R9 verdict (black screen = check Globals 512 B
+  binding, group 2 storage, depth-array sampling first).
+- Storage buffers in the fragment stage need Vulkan or
+  GL 4.3-class; the old GL 3.3 floor no longer holds for
+  the lit path (R9 RADV is Vulkan; GL fallback unproven).
+- Set modulation is not relighting: baked shading/fog
+  stay in the colour, sun direction does not re-shade
+  terrain facets, clustered pools use the tri normal.
+- Far-cascade dynamic shadows update at 15 Hz (stagger);
+  a fast NPC crossing the far split can lag its shadow.
+- Per-cluster cap 48: dense torch clusters overflow
+  (counted in bench-lights) and dropped lights pop by
+  assignment order, not importance.
+- Area lights are an LTC approximation, not LTC: no
+  fitted tables, rect tangent derived from the normal
+  (no authored rect orientation), no specular streak
+  shaping beyond the closest-point GGX.
+- Clustered lights cast no shadows; interiors leak light
+  through walls within radius.
+- Shadow array is 50 MB VRAM; cascade size is fixed
+  2048² regardless of tier.
+
+## Roadmap
+
+1. R9 numbers: 256-light dusk frame ms, cascade redraw
+   cost, assign+upload on FX-6300; tier cascade size /
+   cluster cap from those.
+2. Importance-sorted cluster overflow; compute-shader
+   assignment if CPU assign ms matters at 256.
+3. True LTC tables + authored rect orientation; shadowed
+   spot lights (atlas) for hero interiors.
+4. Albedo set stream (terrain/set relight properly,
+   per-vertex normals already there); hair shadow casting.
+5. Baked env probes / GI probe grid replacing sky-average
+   ambient; volumetrics for torch glow.
+6. Separate static/dynamic shadow maps if the stagger
+   shows; per-cascade caster culling (set tris are drawn
+   whole into every redrawn cascade today).

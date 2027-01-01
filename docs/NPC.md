@@ -44,3 +44,10 @@ relief. Replay: `time H`, `goto-npc`, fields `npc-barks`,
 Memory of events, relationships, dialogue trees, jobs/roles,
 interior goals (per-game), bark HUD text (needs font atlas),
 turned/Affected memory-off mode, 500-thinker census bench.
+
+## Depth v1 (slice 10)
+
+Types on the root brain (social/worker/guard), episodic
+memory with decay, relationships, dialogue lines by
+type/rel/memory/needs. See docs/SYSTEMS.md; `npc-test`
+includes the 500-thinker census.

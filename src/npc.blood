@@ -39,6 +39,36 @@ pub const NPC_GREET: u64 = 3
 pub const NPC_IDLE: u64 = 4
 pub const NPC_PROMOTE_R: f64 = 180.0
 
+// Root-brain depth v1: types on the shared brain (per-game
+// types layer on these), episodic memory, relationships,
+// dialogue lines. Memory kinds are generic event tags; quest
+// memory (quest.blood) is the world-level witness log, this is
+// the person's own -- dialogue reads the person's.
+pub const NPC_KIND_SOCIAL: u64 = 0
+pub const NPC_KIND_WORKER: u64 = 1
+pub const NPC_KIND_GUARD: u64 = 2
+pub const MEM_GREETED: u64 = 1
+pub const MEM_SAW_RUNNING: u64 = 2
+pub const MEM_SAW_AIR: u64 = 3
+pub const MEM_TALKED: u64 = 4
+pub const MEM_WARNED: u64 = 5
+pub const NPC_MEM_CAP: u64 = 16
+
+pub fn npc_kind_name(kind: u64) -> str {
+    match kind {
+        1u64 => "worker", 2u64 => "guard", _ => "social",
+    }
+}
+
+// Deterministic type mix: mostly social, workers common,
+// guards rare. Index 0 is social (demo/test anchor).
+pub fn npc_kind_for_index(idx: u64) -> u64 {
+    match idx % 6u64 {
+        1u64 => NPC_KIND_WORKER, 3u64 => NPC_KIND_WORKER,
+        4u64 => NPC_KIND_GUARD, _ => NPC_KIND_SOCIAL,
+    }
+}
+
 pub fn npc_name(idx: u64) -> str {
     match idx % 20u64 {
         0u64 => "Ada", 1u64 => "Ben", 2u64 => "Cleo",
@@ -75,6 +105,27 @@ pub struct Npc {
     promoted: bool
     greet_ready: u64
     notice_ready: u64
+    // Pawn link (src/pawn.blood, docs/PAWN.md): mounted or
+    // player-possessed NPCs pause brain + nav; the pawn layer
+    // owns their transform until dismount/unpossess.
+    pawn_id: u64
+    mounted: bool
+    possessed: bool
+    pose_drop: f64
+    // Depth v1: type, post (worker station / guard beat
+    // anchor), relationships -100..100, guard alert 0..100,
+    // dialogue stage, episodic memory (parallel vecs, cap
+    // NPC_MEM_CAP, salience decays with age at query).
+    kind: u64
+    post: V3
+    rel_player: f64
+    rel_group: f64
+    alert: f64
+    dialogue_stage: u64
+    mem_kind: Vec<u64>
+    mem_who: Vec<u64>
+    mem_tick: Vec<u64>
+    mem_salience: Vec<f64>
 }
 
 pub struct NpcWorld {
@@ -95,6 +146,10 @@ pub struct NpcWorld {
     player_air: bool
     bark: str
     barks: u64
+    // Speaker + line + expiry for world-space bark panels.
+    bark_idx: u64
+    bark_line: str
+    bark_until: u64
 }
 
 // Group size for the next group: pairs, every third group a
@@ -260,6 +315,9 @@ pub fn npc_world_new(move grid: NavGrid, count: u64, seed: u64,
         player_air: false,
         bark: "",
         barks: 0u64,
+        bark_idx: 0u64,
+        bark_line: "",
+        bark_until: 0u64,
     }
     let placed: u64 = 0
     let group_index: u64 = 0
@@ -329,6 +387,20 @@ pub fn npc_world_new(move grid: NavGrid, count: u64, seed: u64,
                 promoted: true,
                 greet_ready: 0u64,
                 notice_ready: 0u64,
+                pawn_id: PAWN_NONE,
+                mounted: false,
+                possessed: false,
+                pose_drop: 0.0,
+                kind: npc_kind_for_index(placed + slot),
+                post: pos,
+                rel_player: 0.0,
+                rel_group: 10.0,
+                alert: 0.0,
+                dialogue_stage: 0u64,
+                mem_kind: Vec.new<u64>(),
+                mem_who: Vec.new<u64>(),
+                mem_tick: Vec.new<u64>(),
+                mem_salience: Vec.new<f64>(),
             })
         }
         // First goal; if the spawn component has no reachable
@@ -362,17 +434,206 @@ pub fn npc_schedule_state(hour: f64) -> u64 {
     NPC_TALK
 }
 
-// What the leader wants now: needs first, then schedule.
+// What the leader wants now: needs first, then type schedule.
+// Worker: at post (idle/work) 09-17. Guard: patrols at night
+// instead of resting (energy need still wins). Social: base.
 pub fn npc_desired_state(npc: Npc, hour: f64) -> u64 {
     if npc.energy > 78.0 { return NPC_REST }
     if npc.hunger > 80.0 { return NPC_IDLE } // eat at pad
     if npc.social > 75.0 { return NPC_TALK }
+    if npc.kind == NPC_KIND_WORKER
+        && hour >= 9.0 && hour < 17.0 {
+        return NPC_IDLE // work at post
+    }
+    if npc.kind == NPC_KIND_GUARD
+        && (hour < 6.0 || hour >= 22.0) {
+        return NPC_WALK // night patrol
+    }
     npc_schedule_state(hour)
+}
+
+// ---- Memory / relationships / dialogue (depth v1) ----
+
+pub fn npc_memory_record(mut w: NpcWorld, idx: u64,
+    kind: u64, who: u64, salience: f64) {
+    if idx >= w.npcs.len() { return }
+    let npc = w.npcs[idx].clone()
+    // Refresh an existing same-kind memory instead of dupes.
+    for i in 0..npc.mem_kind.len() {
+        if npc.mem_kind[i] == kind && npc.mem_who[i] == who {
+            npc.mem_tick[i] = w.ticks
+            npc.mem_salience[i] = std.num.max(
+                npc.mem_salience[i], salience)
+            w.npcs[idx] = npc
+            return
+        }
+    }
+    if npc.mem_kind.len() >= NPC_MEM_CAP {
+        // Evict the weakest memory.
+        let weak: u64 = 0
+        let weak_s: f64 = 1000000.0
+        for i in 0..npc.mem_kind.len() {
+            if npc.mem_salience[i] < weak_s {
+                weak_s = npc.mem_salience[i]
+                weak = i
+            }
+        }
+        npc.mem_kind[weak] = kind
+        npc.mem_who[weak] = who
+        npc.mem_tick[weak] = w.ticks
+        npc.mem_salience[weak] = salience
+    } else {
+        npc.mem_kind.push(kind)
+        npc.mem_who.push(who)
+        npc.mem_tick.push(w.ticks)
+        npc.mem_salience.push(salience)
+    }
+    w.npcs[idx] = npc
+}
+
+// Effective salience now: exponential decay, half-life ~6
+// game hours (1 game hour = 60 s = 3600 ticks).
+pub fn npc_memory_salience(w: NpcWorld, idx: u64,
+    kind: u64) -> f64 {
+    if idx >= w.npcs.len() { return 0.0 }
+    let npc = w.npcs[idx]
+    let best: f64 = 0.0
+    for i in 0..npc.mem_kind.len() {
+        if npc.mem_kind[i] != kind { continue }
+        let age_s = (w.ticks - npc.mem_tick[i]).to_f64()
+            / 60.0
+        let eff = npc.mem_salience[i]
+            * (-age_s * 0.002).exp()
+        if eff > best { best = eff }
+    }
+    best
+}
+
+pub fn npc_rel_adjust(mut w: NpcWorld, idx: u64,
+    delta: f64) {
+    if idx >= w.npcs.len() { return }
+    let group = w.npcs[idx].group
+    for i in 0..w.npcs.len() {
+        let npc = w.npcs[i].clone()
+        if i == idx {
+            npc.rel_player = clampf(npc.rel_player + delta,
+                -100.0, 100.0)
+        } else if npc.group == group {
+            // Groupmates hear about it, diluted.
+            npc.rel_player = clampf(
+                npc.rel_player + delta * 0.25, -100.0, 100.0)
+            npc.rel_group = clampf(npc.rel_group + 0.5,
+                -100.0, 100.0)
+        } else {
+            continue
+        }
+        w.npcs[i] = npc
+    }
+}
+
+// Dialogue line for E-talk: type + relationship tier +
+// strongest relevant memory + needs, rotated by stage so
+// repeat talks advance instead of looping one line.
+pub fn npc_dialogue_line(w: NpcWorld, idx: u64) -> str {
+    if idx >= w.npcs.len() { return "..." }
+    let npc = w.npcs[idx]
+    if npc_memory_salience(w, idx, MEM_SAW_RUNNING) > 0.4
+        && npc.dialogue_stage % 2u64 == 0u64 {
+        return if npc.kind == NPC_KIND_GUARD {
+            "I saw you running earlier. Keep it calm."
+        } else { "You were in a hurry earlier." }
+    }
+    if npc.rel_player < -20.0 {
+        return if npc.kind == NPC_KIND_GUARD {
+            "Move along."
+        } else { "Not now." }
+    }
+    if npc.hunger > 80.0 { return "I need to eat." }
+    if npc.energy > 78.0 { return "I need rest." }
+    let stage = npc.dialogue_stage % 3u64
+    if npc.kind == NPC_KIND_WORKER {
+        if w.hour >= 9.0 && w.hour < 17.0 {
+            return match stage {
+                0u64 => "On shift until five.",
+                1u64 => "Work keeps the town running.",
+                _ => "Mind the crates, please.",
+            }
+        }
+        return match stage {
+            0u64 => "Off the clock at last.",
+            1u64 => "Long day.",
+            _ => "See you around.",
+        }
+    }
+    if npc.kind == NPC_KIND_GUARD {
+        if npc.alert > 40.0 {
+            return "Stay where I can see you."
+        }
+        return match stage {
+            0u64 => "All quiet on my watch.",
+            1u64 => "Keep to the paths.",
+            _ => "Report anything strange.",
+        }
+    }
+    if npc.rel_player > 30.0 {
+        return match stage {
+            0u64 => "Good to see you again.",
+            1u64 => "You are becoming a regular.",
+            _ => "Stay for a chat?",
+        }
+    }
+    match stage {
+        0u64 => if w.hour < 12.0 { "Morning. Nice day." }
+            else if w.hour < 18.0 { "Afternoon. Nice day." }
+            else { "Evening. Nice night." },
+        1u64 => "Nice town, this.",
+        _ => "Have we met?",
+    }
 }
 
 fn npc_bark(mut w: NpcWorld, idx: u64, line: str) {
     w.bark = "${npc_name(w.npcs[idx].name_idx)}: ${line}"
     w.barks = w.barks + 1u64
+    w.bark_idx = idx
+    w.bark_line = line.clone()
+    w.bark_until = w.ticks + 300u64 // 5 s panel
+}
+
+// Player interaction (E prompt): group greets, speaker barks.
+// Returns false for a stale index.
+pub fn npc_interact(mut w: NpcWorld, idx: u64) -> bool {
+    if idx >= w.npcs.len() { return false }
+    // Interact with the group leader's state so pairs turn.
+    let group = w.npcs[idx].group
+    let leader = idx
+    for i in 0..w.npcs.len() {
+        if w.npcs[i].group == group
+            && w.npcs[i].slot == 0u64 {
+            leader = i
+            break
+        }
+    }
+    npc_set_group_state(mut w, leader, NPC_GREET, 240u64)
+    let line = npc_dialogue_line(w, idx)
+    npc_bark(mut w, idx, line)
+    let npc = w.npcs[idx].clone()
+    npc.dialogue_stage = npc.dialogue_stage + 1u64
+    w.npcs[idx] = npc
+    npc_memory_record(mut w, idx, MEM_TALKED, 0u64, 0.8)
+    npc_rel_adjust(mut w, idx, 3.0)
+    true
+}
+
+// Order one NPC to a point (AI mounting: walk to a seat, the
+// pawn verb fires on arrival in play.blood). Same retarget the
+// group goals use; false when unreachable.
+pub fn npc_order_to(mut w: NpcWorld, i: u64, goal: V3) -> bool {
+    if i >= w.npcs.len() { return false }
+    let npc = w.npcs[i].clone()
+    npc.state = NPC_WALK
+    npc.state_until = 0u64
+    w.npcs[i] = npc
+    npc_retarget(mut w, i, goal, goal)
 }
 
 fn npc_set_group_state(mut w: NpcWorld, leader: u64,
@@ -396,10 +657,15 @@ fn npc_brain_decide(mut w: NpcWorld, li: u64) {
         } else {
             npc_set_group_state(mut w, li, NPC_IDLE, 300u64)
         }
-    } else if want == NPC_REST
-        && npc_dist_xz(w.npcs[li].pos, w.npcs[li].home) > 6.0 {
-        // Walk home first, rest on arrival.
-        let home = w.npcs[li].home
+    } else if (want == NPC_REST
+        && npc_dist_xz(w.npcs[li].pos, w.npcs[li].home) > 6.0)
+        || (want == NPC_IDLE
+        && w.npcs[li].kind == NPC_KIND_WORKER
+        && w.hour >= 9.0 && w.hour < 17.0
+        && npc_dist_xz(w.npcs[li].pos, w.npcs[li].post) > 6.0) {
+        // Walk home first, rest on arrival; worker to post.
+        let home = if want == NPC_REST {
+            w.npcs[li].home } else { w.npcs[li].post }
         let group = w.npcs[li].group
         for i in 0..w.npcs.len() {
             if w.npcs[i].group != group { continue }
@@ -433,6 +699,12 @@ fn npc_brain_tick(mut w: NpcWorld, i: u64) {
     if npc.state == NPC_IDLE && npc.hunger > 80.0 {
         npc.hunger = clampf(npc.hunger - 1.2, 0.0, 100.0)
     }
+    // Guard alert cools; talking bonds the group.
+    npc.alert = clampf(npc.alert - 0.4, 0.0, 100.0)
+    if npc.state == NPC_TALK || npc.state == NPC_GREET {
+        npc.rel_group = clampf(npc.rel_group + 0.05,
+            -100.0, 100.0)
+    }
     w.npcs[i] = npc.clone()
     if npc.slot != 0u64 { return }
     // Perception (promoted leaders only): greet / notice.
@@ -449,9 +721,22 @@ fn npc_brain_tick(mut w: NpcWorld, i: u64) {
             && w.ticks >= npc.notice_ready {
             let n2 = w.npcs[i].clone()
             n2.notice_ready = w.ticks + 1800u64
+            if n2.kind == NPC_KIND_GUARD {
+                n2.alert = clampf(n2.alert + 30.0, 0.0, 100.0)
+            }
             w.npcs[i] = n2
+            npc_memory_record(mut w, i,
+                if w.player_air { MEM_SAW_AIR }
+                else { MEM_SAW_RUNNING }, 0u64, 1.0)
+            if w.npcs[i].kind == NPC_KIND_GUARD {
+                npc_rel_adjust(mut w, i, -2.0)
+                npc_memory_record(mut w, i, MEM_WARNED,
+                    0u64, 0.9)
+            }
             npc_bark(mut w, i,
                 if w.player_air { "Whoa--" }
+                else if w.npcs[i].kind == NPC_KIND_GUARD {
+                    "Hey-- slow down." }
                 else { "In a hurry?" })
         } else if d <= 9.0 && (facing || d <= 4.0)
             && w.ticks >= npc.greet_ready
@@ -460,6 +745,8 @@ fn npc_brain_tick(mut w: NpcWorld, i: u64) {
             n2.greet_ready = w.ticks + 3600u64
             w.npcs[i] = n2
             npc_set_group_state(mut w, i, NPC_GREET, 150u64)
+            npc_memory_record(mut w, i, MEM_GREETED, 0u64, 0.6)
+            npc_rel_adjust(mut w, i, 1.0)
             npc_bark(mut w, i,
                 if w.hour < 12.0 { "Morning." }
                 else if w.hour < 18.0 { "Afternoon." }
@@ -491,6 +778,7 @@ pub fn npc_world_step(mut w: NpcWorld, tile: TerrainTile) {
     w.hour = w.hour + dt / 60.0
     if w.hour >= 24.0 { w.hour = w.hour - 24.0 }
     for i in 0..w.npcs.len() {
+        if w.npcs[i].mounted || w.npcs[i].possessed { continue }
         if w.ticks >= w.npcs[i].brain_next {
             let period = if w.npcs[i].promoted {
                 15u64 + (i * 13u64) % 46u64 } else { 240u64 }
@@ -504,6 +792,7 @@ pub fn npc_world_step(mut w: NpcWorld, tile: TerrainTile) {
     // goal pick failed at spawn) takes the group to a new goal.
     for i in 0..w.npcs.len() {
         if w.npcs[i].slot != 0u64 { continue }
+        if w.npcs[i].mounted || w.npcs[i].possessed { continue }
         let agent = w.npcs[i].agent
         // Arrived: path exhausted, or standing on the goal
         // (avoidance can orbit the final waypoint). Empty path
@@ -534,6 +823,7 @@ pub fn npc_world_step(mut w: NpcWorld, tile: TerrainTile) {
     // far off follow the leader instead of standing alone.
     for i in 0..w.npcs.len() {
         if w.npcs[i].slot == 0u64 { continue }
+        if w.npcs[i].mounted || w.npcs[i].possessed { continue }
         if w.npcs[i].state != NPC_WALK { continue }
         let agent = w.npcs[i].agent
         if !nav_agent_finished(agent) { continue }
@@ -560,6 +850,7 @@ pub fn npc_world_step(mut w: NpcWorld, tile: TerrainTile) {
     let positions = Vec.new<V3>()
     for i in 0..w.npcs.len() { positions.push(w.npcs[i].pos) }
     for i in 0..w.npcs.len() {
+        if w.npcs[i].mounted || w.npcs[i].possessed { continue }
         let npc = w.npcs[i].clone()
         let agent = npc.agent.clone()
         let walking = npc.state == NPC_WALK
@@ -611,8 +902,45 @@ pub fn npc_world_step(mut w: NpcWorld, tile: TerrainTile) {
 // Placement for the GPU crowd windows: translate(grounded pos)
 // * rot_y(yaw) * base_place (character_place at yaw 0: centred,
 // feet on y=0, 1.72 m). Phase rides in CrowdInstance.phase.
+// NPC face pose at world tick: expression cycle (seed-offset
+// per person), greet smile override, talk/greet visemes from
+// the demo phrase loop, blink/breath idle always. Pure in
+// (npc, ticks): replay expects read the same pose play draws.
+pub fn npc_face_pose(npc: Npc, ticks: u64) -> FacePose {
+    let t = ticks.to_f64() / 60.0
+    let seed = npc.name_idx + npc.group * 7u64 + 1u64
+    let expr = if npc.state == NPC_GREET {
+        let e = Vec.filled<f64>(FACE_EXPR_COUNT, 0.0)
+        let left = if npc.state_until > ticks {
+            (npc.state_until - ticks).to_f64() } else { 0.0 }
+        e[FACE_HAPPY] = clampf(left / 90.0, 0.0, 1.0)
+        e
+    } else if npc.state == NPC_REST {
+        Vec.filled<f64>(FACE_EXPR_COUNT, 0.0)
+    } else {
+        face_expr_cycle(t, seed)
+    }
+    let talking = npc.state == NPC_TALK
+        || npc.state == NPC_GREET
+    let viseme = if talking {
+        let period = viseme_demo_period()
+        let local = t + face_hash01(seed, 53u64) * period
+        let lt = local - (local / period).floor() * period
+        viseme_weights_at(viseme_demo_track(), lt)
+    } else { Vec.filled<f64>(FACE_VISEME_COUNT, 0.0) }
+    face_compose(expr, viseme, face_blink_at(t, seed),
+        face_breath_at(t, seed))
+}
+
 pub fn npc_instances(w: NpcWorld, base_place: Mat4)
     -> Vec<CrowdInstance> {
+    npc_instances_face(w, base_place, face_rig_empty())
+}
+
+// Placement + face weights per NPC (rig maps pose channels to
+// the shared asset's morph rows; empty rig = neutral faces).
+pub fn npc_instances_face(w: NpcWorld, base_place: Mat4,
+    rig: FaceRig) -> Vec<CrowdInstance> {
     let out = Vec.new<CrowdInstance>()
     for i in 0..w.npcs.len() {
         let npc_pos = w.npcs[i].pos
@@ -628,11 +956,17 @@ pub fn npc_instances(w: NpcWorld, base_place: Mat4)
         let place = mat_mul(rot, base_place.clone())
         place.m[12u64] = place.m[12u64] + npc_pos.x
         place.m[13u64] = place.m[13u64] + npc_pos.y
-            - if w.npcs[i].state == NPC_REST { 0.45 }
+            - if w.npcs[i].pose_drop > 0.0 {
+                w.npcs[i].pose_drop }
+              else if w.npcs[i].state == NPC_REST { 0.45 }
               else { 0.0 }
         place.m[14u64] = place.m[14u64] + npc_pos.z
+        let face = if rig.morph_count > 0u64 {
+            face_morph_weights(rig,
+                npc_face_pose(w.npcs[i], w.ticks))
+        } else { Vec.new<f64>() }
         out.push(CrowdInstance { place: place,
-            phase: npc_phase })
+            phase: npc_phase, face: face, joints: Vec.new<u8>() })
     }
     out
 }
@@ -841,4 +1175,102 @@ test "demoted npc still arrives, schedule rests at night" {
     for _i in 0..300u64 { npc_world_step(mut w, tile) }
     assert w.npcs[0u64].state == NPC_REST
     assert w.npcs[0u64].energy < 95.0
+}
+
+test "npc interact greets group and sets bark speaker" {
+    let grid = nav_grid_new(100u64, 100u64, 4.0, -200.0, -200.0)
+    let w = npc_world_new(move grid, 2u64, 42u64, v3(0.0, 0.0, 0.0))
+    assert npc_interact(mut w, 1u64)
+    assert w.bark_idx == 1u64
+    assert w.bark_until > w.ticks
+    assert w.npcs[0u64].state == NPC_GREET
+    assert w.npcs[1u64].state == NPC_GREET
+    assert !npc_interact(mut w, 99u64)
+}
+
+pub fn npc_depth_self_test() -> (u64, u64, str) {
+    let passed: u64 = 0
+    let failed: u64 = 0
+    let log = ""
+    let grid = nav_grid_new(100u64, 100u64, 4.0, -200.0,
+        -200.0)
+    let w = npc_world_new(move grid, 12u64, 42u64,
+        v3(0.0, 0.0, 0.0))
+    // Type mix present.
+    let kinds = Vec.filled<u64>(3u64, 0u64)
+    for npc in w.npcs { kinds[npc.kind] = kinds[npc.kind] + 1u64 }
+    if kinds[0u64] > 0u64 && kinds[1u64] > 0u64
+        && kinds[2u64] > 0u64 {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+    log = "${log}kinds social=${kinds[0u64]} worker=${kinds[1u64]} guard=${kinds[2u64]} "
+    // Type schedules: worker works midday, guard patrols night.
+    let worker = w.npcs[1u64].clone()
+    worker.hunger = 0.0
+    worker.energy = 0.0
+    worker.social = 0.0
+    let guard_idx: u64 = 0
+    for i in 0..w.npcs.len() {
+        if w.npcs[i].kind == NPC_KIND_GUARD {
+            guard_idx = i
+            break
+        }
+    }
+    let guard = w.npcs[guard_idx].clone()
+    guard.hunger = 0.0
+    guard.energy = 0.0
+    guard.social = 0.0
+    if worker.kind == NPC_KIND_WORKER
+        && npc_desired_state(worker, 12.0) == NPC_IDLE
+        && npc_desired_state(guard, 23.0) == NPC_WALK
+        && npc_desired_state(guard, 12.0) == NPC_WALK {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+    // Memory: record, salience decays with age, cap evicts.
+    npc_memory_record(mut w, 0u64, MEM_SAW_RUNNING, 0u64, 1.0)
+    let fresh = npc_memory_salience(w, 0u64, MEM_SAW_RUNNING)
+    w.ticks = w.ticks + 3600u64 * 6u64
+    let aged = npc_memory_salience(w, 0u64, MEM_SAW_RUNNING)
+    for k in 0..40u64 {
+        npc_memory_record(mut w, 0u64, 100u64 + k, k, 0.5)
+    }
+    if fresh > 0.99 && aged > 0.4 && aged < 0.6
+        && w.npcs[0u64].mem_kind.len() <= NPC_MEM_CAP {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+    log = "${log}mem fresh=${fresh} aged6h=${aged} cap=${w.npcs[0u64].mem_kind.len()} "
+    // Relationships: direct + diluted groupmate, clamped.
+    let rel0 = w.npcs[1u64].rel_player
+    npc_rel_adjust(mut w, 0u64, 20.0)
+    if w.npcs[0u64].rel_player >= 19.0
+        && w.npcs[1u64].rel_player > rel0
+        && w.npcs[1u64].rel_player < rel0 + 20.0 {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+    // Dialogue: memory line, worker line, stage advances.
+    let w2grid = nav_grid_new(100u64, 100u64, 4.0, -200.0,
+        -200.0)
+    let w2 = npc_world_new(move w2grid, 6u64, 7u64,
+        v3(0.0, 0.0, 0.0))
+    w2.hour = 12.0
+    let worker_line = npc_dialogue_line(w2, 1u64)
+    npc_memory_record(mut w2, 0u64, MEM_SAW_RUNNING, 0u64,
+        1.0)
+    let mem_line = npc_dialogue_line(w2, 0u64)
+    let stage0 = w2.npcs[0u64].dialogue_stage
+    let _ok = npc_interact(mut w2, 0u64)
+    if worker_line.contains("shift")
+        && mem_line.contains("hurry")
+        && w2.npcs[0u64].dialogue_stage == stage0 + 1u64
+        && w2.npcs[0u64].rel_player > 0.0 {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+    log = "${log}dialogue worker=\"${worker_line}\" mem=\"${mem_line}\" "
+    (passed, failed, log)
+}
+
+test "npc depth kinds memory rel dialogue" {
+    let (passed, failed, _log) = npc_depth_self_test()
+    assert failed == 0u64
+    assert passed >= 5u64
 }

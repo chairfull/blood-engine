@@ -21,6 +21,10 @@ pub struct CharacterDraw {
     // Prepared f32 SoA skinning (software backend; GPU skins in
     // the vertex shader from joint_mats).
     prep: SkinPrep
+    // Per-morph-row face weights (face.blood); empty = neutral.
+    // Software applies sparse deltas to a prep copy, GPU reads
+    // the weights uniform (gpu.blood).
+    face: Vec<f64>
 }
 
 pub struct SceneDraw {
@@ -49,6 +53,19 @@ pub struct SceneDraw {
     // after the character; they do not cast shadows yet.
     hair: Vec<Tri>
     outfit: u64 // active outfit0/1/2 material slot
+    // Sun/sky/ambient/clustered lights/shadow range
+    // (lighting.blood, docs/LIGHTING.md). sky_top/horizon
+    // above mirror lighting's sky unless a scene overrides
+    // them (studio backdrop); scene_set_lighting re-syncs.
+    lighting: Lighting
+}
+
+// Install lighting state and sync the sky colours from it.
+pub fn scene_set_lighting(mut scene: SceneDraw,
+    move lighting: Lighting) {
+    scene.sky_top = lighting.sky_top
+    scene.sky_horizon = lighting.sky_horizon
+    scene.lighting = move lighting
 }
 
 // Placement matrix: yaw about the model's centre, uniform scale to
@@ -99,10 +116,22 @@ pub fn character_draw(move model: GltfModel, t: f64, yaw: f64) -> CharacterDraw 
         joint_mats: joint_mats,
         place: place,
         prep: prep,
+        face: Vec.new<f64>(),
+    }
+}
+
+// Install face weights on a scene's character (shot-face).
+pub fn scene_set_face(mut scene: SceneDraw, move weights: Vec<f64>) {
+    if scene.character is .Some(ch) {
+        let ch2 = ch.clone()
+        ch2.face = weights
+        scene.character = .Some(ch2)
     }
 }
 
 // Hair cards for a placed character at time t (empty when off).
+// LOD tier from eye distance to the head (face.blood tiers in
+// looks.blood: cards -> wider cards -> impostor shell).
 fn character_hair(ch: CharacterDraw, t: f64, yaw: f64, eye: V3,
     hair_on: bool) -> Vec<Tri> {
     if !hair_on { return Vec.new<Tri>() }
@@ -113,7 +142,25 @@ fn character_hair(ch: CharacterDraw, t: f64, yaw: f64, eye: V3,
     for i in 0..pos.len() {
         placed.push(mat_point(ch.place.clone(), pos[i]))
     }
-    build_hair(placed, yaw, eye)
+    let head = v3(0.0, 1.55, 0.0)
+    build_hair_lod(placed, yaw, eye,
+        hair_lod_for_distance(vlen(vsub(eye, head))))
+}
+
+// Rebuild a scene's hair at an explicit LOD tier (shot-face
+// proof of each tier; auto tier is by eye distance).
+pub fn scene_set_hair_lod(mut scene: SceneDraw, yaw: f64,
+    t: f64, lod: u64) {
+    if scene.character is .Some(ch) {
+        let pos = Vec.filled<V3>(ch.prep.count, v3(0.0, 0.0, 0.0))
+        let nrm = Vec.filled<V3>(ch.prep.count, v3(0.0, 0.0, 0.0))
+        skin_fast(ch.model, ch.prep, t, mut pos, mut nrm)
+        let placed = Vec.new<V3>()
+        for i in 0..pos.len() {
+            placed.push(mat_point(ch.place.clone(), pos[i]))
+        }
+        scene.hair = build_hair_lod(placed, yaw, scene.eye, lod)
+    }
 }
 
 // Studio character shot scene: bright whiter backdrop, ground disc
@@ -158,6 +205,7 @@ pub fn studio_scene(move model: GltfModel, yaw: f64, mode: u64, t: f64,
         character: .Some(ch),
         hair: hair,
         outfit: 0u64,
+        lighting: lighting_default(),
     }
 }
 
@@ -178,6 +226,7 @@ pub fn plaza_scene(move model: GltfModel, t: f64) -> SceneDraw {
         character: .Some(character_draw(move model, t, 2.75)),
         hair: Vec.new<Tri>(),
         outfit: 0u64,
+        lighting: lighting_default(),
     }
 }
 
@@ -274,7 +323,12 @@ pub fn render_scene_sw(mut f: Frame, scene: SceneDraw, t: f64, studio: bool)
     let pos = Vec.filled<V3>(ch.prep.count, v3(0.0, 0.0, 0.0))
     let nrm = Vec.filled<V3>(ch.prep.count, v3(0.0, 0.0, 0.0))
     let t0 = std.perf.now_ns()
-    skin_fast(model, ch.prep, t, mut pos, mut nrm)
+    // Face morphs before skinning (glTF order), sparse CPU
+    // apply into a prep copy; neutral pays nothing.
+    let prep = if face_weights_any(ch.face) {
+        face_prep_morphed(model, ch.prep, ch.face)
+    } else { ch.prep }
+    skin_fast(model, prep, t, mut pos, mut nrm)
     let skin_ms = (std.perf.now_ns() - t0).to_f64() / 1000000.0
     let placed = Vec.new<V3>()
     let placed_n = Vec.new<V3>()

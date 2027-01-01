@@ -9,13 +9,35 @@
 ./bin/cannibal replay                    # headless proof, no display
 ```
 
-WASD walk (6 m/s), Shift run (18 m/s), Space jump, V toggles
+WASD walk (6 m/s), Shift run (18 m/s), Space jump, E uses the
+nearest pawn (prompt billboard: Sit/Lie/Drive a chair/bed/cart
+at the town pad, Stand/Wake/Get out while mounted, Talk to an
+NPC otherwise), F possesses the nearest pawn (NPC, cart, even a
+chair) and F again returns to your body — camera/WASD follow
+the possessed pawn, HUD shows `PAWN <name>` (docs/PAWN.md).
+Animation (docs/ANIMATION.md): body faces aim yaw, so A/D
+strafe and S backpedals through the 2D blend tree; NPCs
+look at you inside 14 m, feet plant on terrain (IK), far
+NPCs reuse quantised pose-cache buckets. Exit line adds
+`anim-evals/cache/buckets/transitions`. Systems v1:
+P profile HUD, F5 save / F9 load (`save.cannibal`), crate
+stack + cloth banner + particle emitter at the pad, audio
+mixer (ALSA or null sink, label on startup), gamepad probe,
+`--dynres` dynamic resolution (default off). Exit prints
+the profile report. See docs/SYSTEMS.md.
+NPCs occasionally sit on the spawn chair through the same
+mount verb. V toggles
 first/third person (third default, body visible, walk phase by
 distance), mouse orbit/look (pointer
 grabbed, click re-grabs), Esc/Q/window-close quit. On exit:
 frames, sim ticks, position, distance, frame-mean/p50/p95/p99/
-worst ms, present mode, adapter name. HUD top-left: frame ms
-large, fps, rolling 64-frame graph (16.6 ms guide). Capped mode
+worst ms, present mode, adapter name. HUD top-left (3D-native UI tree, docs/UI.md): frame ms
+large, fps, rolling 64-frame graph; crosshair centre, OUTFIT
+button bottom-right (clickable when mouse unlocked via Esc;
+clicking elsewhere re-grabs). World UI: town sign at the pad,
+NPC nameplate/bark billboards, E prompt (Sit/Drive/Talk/...).
+Pawn props (chairs/bed/cart) draw as dynamic triangles; the
+cart drives with WASD while mounted or possessed. Capped mode
 prefers Fifo + 16 ms pacing; --uncapped negotiates Immediate,
 else Mailbox, else FifoRelaxed, and the startup/exit lines print
 the mode actually negotiated. Simulation is the existing fixed 60 Hz accumulator;
@@ -95,6 +117,15 @@ step 3600                  # NPCs step every tick too
 expect npc-dist > 40       # npcs npc-dist npc-arrivals
 expect npc-arrivals > 0    # npc-pair-gap npc-goal-left
 expect npc-pair-gap < 12
+goto-pawn cart             # chair|bed|cart (docs/PAWN.md)
+interact                   # E: mount; again: dismount
+input W --ticks 180        # drive; rider follows
+expect vehicle-dist > 5
+expect rider-gap < 0.1
+possess                    # F: nearest pawn / return home
+save [path] / load [path]  # versioned save document
+npc-sit                    # AI mount, same verb
+expect npc-mounted ~ 1
 ```
 
 `./bin/cannibal replay` runs the built-in script (NPC spawn,

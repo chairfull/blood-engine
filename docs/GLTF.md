@@ -40,15 +40,16 @@ primitive, first skin, first clip, base-colour texture only.
   dense), driven by rig controls, not baked per-frame.
 - **Rig**: ~100+ bones, twist bones, IK, retargeting, additive
   layers, root motion. This spike samples one clip, no blending.
-- **Materials**: skin needs more than base colour — normal,
-  roughness, subsurface-ish wrap, specular. Hair is its own
-  system (cards first, strands later), not part of the body mesh.
+- **Materials**: metallic-roughness PBR with base/MR/normal/AO
+  maps into the texture bank (docs/PBR.md). Skin SSS is still
+  the wrap terminator tint; hair is its own system (cards
+  first, strands later), not part of the body mesh.
 - **Licence**: DAZ content terms govern redistribution; the
   engine stays generic, assets stay out of the public repo.
 
 ## Next renderer slices
 
 1. bgpu GPU path: skinned mesh + texture, shot parity vs software.
-2. PBR + shadows (one directional, PCF), normal/roughness maps.
+2. ~~PBR + shadows, normal/roughness maps~~ — landed (docs/PBR.md, docs/GPU.md); BC7 + per-material residency next.
 3. Baker: GLB → flat binary, drops `image` from the runtime.
 4. Hair cards + alpha; vegetation instancing after characters.

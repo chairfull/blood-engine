@@ -13,7 +13,25 @@ atrium bench-crowd asset atlas|- count frames w h shot|-
 atrium-runtime shot-baked|bench-crowd ...   # baked only, no parser/image linked
 ```
 
-## Format v2
+## Format v4 (morph names; v2/v3 still load)
+
+v4 adds a morph-names section (u32 len + bytes per morph row,
+from glTF mesh `extras.targetNames`) so expression/viseme
+mapping survives the bake (docs/FACE-HAIR.md). Directory grows
+to 24 sections. The loader accepts v2, v3 and v4; morph names
+are empty for older files.
+
+## Format v3 (PBR slots + texture bank; v2 still loads)
+
+v3 adds metallic-roughness PBR (docs/PBR.md): materials grow
+to 72 B with factors + four texture-slot indices, and two
+sections carry the texture bank (headers + RGBA8 pixels,
+format field reserves BC7). The v2 texture section is written
+empty. The loader accepts v2 and v3; shipped v2 assets stay
+valid. Bank pixels are raw RGBA8 until BC7, so fully-mapped
+assets bake large — `bake` prints map counts and bank bytes.
+
+## Format v2 (historical)
 
 Header 64 B (`ATRMASST`, version, flags, counts) + directory of
 21 sections × 24 B `{kind, pad, offset u64, length u64}`. Sections
@@ -29,22 +47,25 @@ place with no format change.
 | uvs | f32[2V] |
 | joints / weights | u16[4V] / f32[4V] |
 | indices / tri_material | u32[I] / u16[T] |
-| materials | rgb + roughness f64 + tex flag, 40 B each |
+| materials | v3: rgb/rough/metal/normal-scale/ao-strength f64 + 4 slot i32, 72 B each (v2: 40 B) |
+| texture bank | headers 32 B (w/h/channels/format, offset/len) + RGBA8 pixels; format 1=BC7 reserved |
 | material names | u32 len + bytes per material (eye looks survive bake) |
 | nodes | 240 B each: parent/mesh/skin, child range, rest TRS + matrix f64 |
 | children / skin_joints | u32[] |
 | inverse_bind | f32[16J] |
 | channel headers + data | 32 B each + f32[] (times, values) |
 | morph CSR | row_ptr u32[M+1], entry_vert u32[E], entry_dpos f32[3E], entry_dnrm i16[3E] @1/16384 |
+| morph names | v4: u32 len + bytes per morph row |
 | texture | RGBA8[w·h·4], raw |
 
 Fidelity: everything that was f32 in the GLB is bit-exact; node
 TRS/matrix and material colours (JSON f64) are stored f64. Morph
 normal deltas are the one lossy field (i16, step 6.1e-5). Morphs
 are parsed from glTF dense + sparse accessors into CSR at bake
-time; the runtime does not apply them yet. Reserved future work:
-mip chain / BC7 texture section (raw RGBA is the size cost below),
-zero-copy section views, morph application in skinning.
+time; the runtime applies them sparse, CPU and GPU
+(docs/FACE-HAIR.md). Reserved future work: mip chain / BC7
+texture section (raw RGBA is the size cost below), zero-copy
+section views.
 
 ## Parity
 

@@ -1,0 +1,1817 @@
+// Areas/triggers + quest events (docs/QUEST.md): the HL2-style
+// cinematics volumes and the root quest system from
+// docs/AAA-ROADMAP.md, one pure-CPU module.
+//
+//   volumes   sphere/box areas, enter/exit edge + 1 Hz stay,
+//             layer/mask filtering, pawn/NPC actors alike
+//   look-at   gaze cone + dwell triggers (signs, staging)
+//   bus       typed events (actor/target/place payload),
+//             priority-ordered subscribers, FIFO queue so
+//             effects that publish never recurse
+//   quests    data documents like stamps (quests/demo.quests):
+//             stages are predicates over events + flags +
+//             memory, effects are bark/spawn/unlock/schedule
+//   storylets gated micro-scenes, salience pick, cooldowns
+//   memory    who/what/where per witness, salience + decay,
+//             quest predicates query the same truth as NPCs
+//
+// Zero game code: a quest document + host-supplied actors,
+// anchors and effect draining is the whole contract. Play
+// wires the pad/sign demo; `quest-test` replays the same
+// document headless and asserts stage transitions.
+namespace atrium
+
+// ---- Event kinds ----------------------------------------------
+pub const EV_NONE: u64 = 0
+pub const EV_AREA_ENTERED: u64 = 1
+pub const EV_AREA_EXITED: u64 = 2
+pub const EV_AREA_STAY: u64 = 3
+pub const EV_LOOK_AT: u64 = 4
+pub const EV_NPC_GREETED: u64 = 5
+pub const EV_ITEM_TAKEN: u64 = 6
+pub const EV_ITEM_GIVEN: u64 = 7
+pub const EV_PAWN_MOUNTED: u64 = 8
+pub const EV_PAWN_DISMOUNTED: u64 = 9
+pub const EV_QUEST_STAGE: u64 = 10
+pub const EV_QUEST_DONE: u64 = 11
+pub const EV_STORYLET: u64 = 12
+pub const EV_CUSTOM: u64 = 13
+pub const EV_FLAG_SET: u64 = 14
+
+pub fn event_kind_name(kind: u64) -> str {
+    match kind {
+        1u64 => "area_entered", 2u64 => "area_exited",
+        3u64 => "area_stay", 4u64 => "look_at",
+        5u64 => "npc_greeted", 6u64 => "item_taken",
+        7u64 => "item_given", 8u64 => "pawn_mounted",
+        9u64 => "pawn_dismounted", 10u64 => "quest_stage",
+        11u64 => "quest_done", 12u64 => "storylet",
+        13u64 => "custom", 14u64 => "flag_set",
+        _ => "none",
+    }
+}
+
+pub fn event_kind_from_name(name: str) -> u64 {
+    if name == "area_entered" { EV_AREA_ENTERED }
+    else if name == "area_exited" { EV_AREA_EXITED }
+    else if name == "area_stay" { EV_AREA_STAY }
+    else if name == "look_at" { EV_LOOK_AT }
+    else if name == "npc_greeted" { EV_NPC_GREETED }
+    else if name == "item_taken" { EV_ITEM_TAKEN }
+    else if name == "item_given" { EV_ITEM_GIVEN }
+    else if name == "pawn_mounted" { EV_PAWN_MOUNTED }
+    else if name == "pawn_dismounted" { EV_PAWN_DISMOUNTED }
+    else if name == "quest_stage" { EV_QUEST_STAGE }
+    else if name == "quest_done" { EV_QUEST_DONE }
+    else if name == "storylet" { EV_STORYLET }
+    else if name == "custom" { EV_CUSTOM }
+    else if name == "flag_set" { EV_FLAG_SET }
+    else { EV_NONE }
+}
+
+// Actor layers (Godot Areas pattern): an area sees an actor
+// when (area.mask & actor.layer) and (actor.mask & area.layer).
+pub const LAYER_PLAYER: u64 = 1
+pub const LAYER_NPC: u64 = 2
+pub const LAYER_PROP: u64 = 4
+
+pub struct GameEvent {
+    kind: u64
+    name: str     // target/item/area/trigger/quest name
+    actor: u64    // pawn id, or PAWN_NONE
+    target: u64   // pawn id, or PAWN_NONE
+    place: str    // named place, "" if none
+    pos: V3
+    tick: u64
+    value: f64
+}
+
+pub fn event_new(kind: u64, actor: u64, name: str,
+    place: str, pos: V3, tick: u64) -> GameEvent {
+    GameEvent { kind: kind, name: name.clone(), actor: actor,
+        target: PAWN_NONE, place: place.clone(), pos: pos,
+        tick: tick, value: 0.0 }
+}
+
+// ---- Records ---------------------------------------------------
+
+@derive(Copy)
+pub struct QuestActor {
+    id: u64
+    pos: V3
+    layer: u64
+    mask: u64
+}
+
+pub struct Area {
+    name: str
+    shape: u64    // 0 sphere, 1 box
+    centre: V3
+    half: V3      // box half extents
+    radius: f64   // sphere
+    layer: u64
+    mask: u64
+    place: str
+    enabled: bool
+    enters: u64
+    exits: u64
+}
+
+pub struct LookTrigger {
+    name: str
+    pos: V3
+    radius: f64       // target size: gaze within it counts
+    cone_cos: f64     // cos(half-angle) of the gaze cone
+    dwell_ticks: u64
+    max_dist: f64
+    once: bool
+    fired: bool       // latched until gaze leaves (or forever)
+    dwell: u64
+    looking: bool
+    fires: u64
+}
+
+pub struct QuestItem {
+    name: str
+    pos: V3
+    radius: f64
+    taken: bool
+}
+
+// Effect kinds: host drains these (bark panel, spawn pawn,
+// schedule hook); unlock/set/lock also apply to flags here.
+pub const FX_BARK: u64 = 0
+pub const FX_SPAWN: u64 = 1
+pub const FX_UNLOCK: u64 = 2
+pub const FX_LOCK: u64 = 3
+pub const FX_SET: u64 = 4
+pub const FX_SCHEDULE: u64 = 5
+pub const FX_GIVE: u64 = 6
+
+pub struct Effect {
+    kind: u64
+    text: str     // bark line
+    name: str     // spawn what / flag / item
+    place: str    // spawn/schedule place
+    value: f64    // set value / schedule hour
+    tick: u64
+}
+
+pub fn effect_kind_name(kind: u64) -> str {
+    match kind {
+        0u64 => "bark", 1u64 => "spawn", 2u64 => "unlock",
+        3u64 => "lock", 4u64 => "set", 5u64 => "schedule",
+        6u64 => "give", _ => "?",
+    }
+}
+
+// Predicate over one event (+ flags), or passive over
+// flag/memory state re-evaluated every tick.
+pub const PRED_FLAG: u64 = 100
+pub const PRED_MEMORY: u64 = 101
+
+pub struct Predicate {
+    kind: u64         // event kind, PRED_FLAG or PRED_MEMORY
+    actor: str        // "" any, "player", or a pawn id
+    target: str       // event name match (target/item/area)
+    place: str
+    flag: str         // must be set (non-zero)
+    noflag: str       // must be clear
+    count: u64        // matching events needed in the stage
+    min_salience: f64 // memory predicate threshold
+    mem_kind: u64     // memory: event kind remembered
+}
+
+pub struct StageDef {
+    id: str
+    objective: str
+    pred: Predicate
+    effects: Vec<Effect>
+}
+
+pub struct QuestDef {
+    id: str
+    title: str
+    autostart: bool
+    stages: Vec<StageDef>
+}
+
+@derive(Copy)
+pub struct QuestState {
+    quest: u64    // index into QuestWorld.quests
+    stage: u64
+    count: u64    // matches banked toward pred.count
+    active: bool
+    done: bool
+    transitions: u64
+}
+
+pub struct Storylet {
+    id: str
+    salience: f64
+    cooldown_ticks: u64
+    once: bool
+    needs_flag: str  // flag that must be set, "" = none
+    forbids: str   // flag that must be clear, "" = none
+    pred: Predicate
+    effects: Vec<Effect>
+    fired: u64
+    last_tick: u64
+    has_fired: bool
+}
+
+pub struct Flag { name: str, value: f64 }
+
+pub struct Memory {
+    owner: u64    // who remembers (pawn/NPC id)
+    who: u64      // actor remembered
+    kind: u64     // what: event kind
+    name: str     // target/item name
+    place: str    // where
+    pos: V3
+    tick: u64
+    salience: f64
+    decay: f64    // per second, exponential
+}
+
+@derive(Copy)
+pub struct Witness {
+    owner: u64
+    pos: V3
+    radius: f64
+}
+
+pub struct Subscriber {
+    id: u64
+    name: str
+    priority: u64   // lower dispatches first
+    kind_mask: u64  // bit per event kind, 0 = all
+}
+
+@derive(Copy)
+pub struct Delivery {
+    sub: u64
+    kind: u64
+    tick: u64
+}
+
+@derive(Copy)
+struct Inside {
+    area: u64
+    actor: u64
+    inside: bool
+    stay_ticks: u64
+    entered_tick: u64
+}
+
+pub struct Anchor { name: str, pos: V3 }
+
+pub struct QuestWorld {
+    tick: u64
+    hour: f64
+    player_actor: u64
+    areas: Vec<Area>
+    looks: Vec<LookTrigger>
+    items: Vec<QuestItem>
+    quests: Vec<QuestDef>
+    states: Vec<QuestState>
+    storylets: Vec<Storylet>
+    flags: Vec<Flag>
+    effects: Vec<Effect>     // pending, host drains
+    effects_done: u64
+    events: Vec<GameEvent>   // dispatched log, in order
+    queue: Vec<GameEvent>
+    queue_head: u64
+    subs: Vec<Subscriber>
+    deliveries: Vec<Delivery>
+    memories: Vec<Memory>
+    witnesses: Vec<Witness>
+    inside: Vec<Inside>
+    errors: Vec<str>
+    last_bark: str
+    barks: u64
+}
+
+pub fn quest_world_new() -> QuestWorld {
+    QuestWorld {
+        tick: 0u64, hour: 10.2, player_actor: PAWN_NONE,
+        areas: Vec.new<Area>(), looks: Vec.new<LookTrigger>(),
+        items: Vec.new<QuestItem>(), quests: Vec.new<QuestDef>(),
+        states: Vec.new<QuestState>(),
+        storylets: Vec.new<Storylet>(), flags: Vec.new<Flag>(),
+        effects: Vec.new<Effect>(), effects_done: 0u64,
+        events: Vec.new<GameEvent>(), queue: Vec.new<GameEvent>(),
+        queue_head: 0u64, subs: Vec.new<Subscriber>(),
+        deliveries: Vec.new<Delivery>(),
+        memories: Vec.new<Memory>(), witnesses: Vec.new<Witness>(),
+        inside: Vec.new<Inside>(), errors: Vec.new<str>(),
+        last_bark: "", barks: 0u64 }
+}
+
+// ---- Flags -----------------------------------------------------
+
+pub fn quest_flag(w: QuestWorld, name: str) -> f64 {
+    for f in w.flags {
+        if f.name == name { return f.value }
+    }
+    0.0
+}
+
+pub fn quest_flag_set(mut w: QuestWorld, name: str,
+    value: f64) {
+    for i in 0..w.flags.len() {
+        if w.flags[i].name == name {
+            w.flags[i].value = value
+            return
+        }
+    }
+    w.flags.push(Flag { name: name.clone(), value: value })
+}
+
+// ---- Bus -------------------------------------------------------
+// Internal subscribers run in a fixed order per event:
+// deliveries (external, priority order) -> memory hook ->
+// quests -> storylets. Effects publish through the FIFO queue,
+// never recursively, so dispatch order is total and testable.
+
+pub fn quest_subscribe(mut w: QuestWorld, id: u64, name: str,
+    priority: u64, kind_mask: u64) {
+    // Insertion keeps subs sorted by (priority, registration).
+    let at = w.subs.len()
+    for i in 0..w.subs.len() {
+        if priority < w.subs[i].priority { at = i; break }
+    }
+    w.subs.push(Subscriber { id: id, name: name.clone(),
+        priority: priority, kind_mask: kind_mask })
+    let k = w.subs.len() - 1u64
+    while k > at {
+        let tmp = w.subs[k].clone()
+        w.subs[k] = w.subs[k - 1u64].clone()
+        w.subs[k - 1u64] = tmp
+        k = k - 1u64
+    }
+}
+
+pub fn quest_publish(mut w: QuestWorld, ev: GameEvent) {
+    w.queue.push(ev.clone())
+    quest_drain(mut w)
+}
+
+fn quest_enqueue(mut w: QuestWorld, ev: GameEvent) {
+    w.queue.push(ev.clone())
+}
+
+fn quest_drain(mut w: QuestWorld) {
+    let guard: u64 = 0
+    while w.queue_head < w.queue.len() && guard < 4096u64 {
+        guard = guard + 1u64
+        let ev = w.queue[w.queue_head].clone()
+        w.queue_head = w.queue_head + 1u64
+        quest_dispatch(mut w, ev)
+    }
+    if w.queue_head >= w.queue.len() {
+        w.queue = Vec.new<GameEvent>()
+        w.queue_head = 0u64
+    }
+}
+
+fn quest_dispatch(mut w: QuestWorld, ev: GameEvent) {
+    w.events.push(ev.clone())
+    for s in w.subs {
+        if s.kind_mask == 0u64
+            || (s.kind_mask & (1u64 << ev.kind)) != 0u64 {
+            w.deliveries.push(Delivery { sub: s.id,
+                kind: ev.kind, tick: ev.tick })
+        }
+    }
+    quest_memory_hook(mut w, ev.clone())
+    quest_event_quests(mut w, ev.clone())
+    quest_event_storylets(mut w, ev.clone())
+    // Flag/memory stages may have unlocked by this event.
+    quest_eval_passive(mut w)
+}
+
+// ---- Predicates ------------------------------------------------
+
+fn pred_actor_ok(w: QuestWorld, pred: Predicate,
+    actor: u64) -> bool {
+    if pred.actor == "" || pred.actor == "any" { return true }
+    if pred.actor == "player" {
+        return actor == w.player_actor
+            && w.player_actor != PAWN_NONE
+    }
+    actor == parse_u64(pred.actor)
+}
+
+fn pred_flags_ok(w: QuestWorld, pred: Predicate) -> bool {
+    if pred.flag != "" && quest_flag(w, pred.flag) == 0.0 {
+        return false
+    }
+    if pred.noflag != "" && quest_flag(w, pred.noflag) != 0.0 {
+        return false
+    }
+    true
+}
+
+fn pred_event_ok(w: QuestWorld, pred: Predicate,
+    ev: GameEvent) -> bool {
+    if pred.kind >= PRED_FLAG { return false }
+    if pred.kind != ev.kind { return false }
+    if !pred_actor_ok(w, pred, ev.actor) { return false }
+    if pred.target != "" && pred.target != ev.name {
+        return false
+    }
+    if pred.place != "" && pred.place != ev.place {
+        return false
+    }
+    pred_flags_ok(w, pred)
+}
+
+fn pred_passive_ok(w: QuestWorld, pred: Predicate) -> bool {
+    if pred.kind == PRED_FLAG {
+        return pred.flag != ""
+            && quest_flag(w, pred.flag) != 0.0
+            && pred_flags_ok(w, pred)
+    }
+    if pred.kind == PRED_MEMORY {
+        let who = if pred.actor == "player" {
+            w.player_actor
+        } else if pred.actor == "" || pred.actor == "any" {
+            PAWN_NONE
+        } else { parse_u64(pred.actor) }
+        let best = memory_query(w, PAWN_NONE, pred.mem_kind,
+            who, pred.target)
+        return best >= pred.min_salience
+            && pred_flags_ok(w, pred)
+    }
+    false
+}
+
+// ---- Effects ---------------------------------------------------
+
+fn quest_apply_effect(mut w: QuestWorld, fx: Effect) {
+    let e = fx.clone()
+    e.tick = w.tick
+    if e.kind == FX_UNLOCK || e.kind == FX_SET {
+        quest_flag_set(mut w, e.name, e.value)
+    } else if e.kind == FX_LOCK {
+        quest_flag_set(mut w, e.name, 0.0)
+    } else if e.kind == FX_BARK {
+        w.last_bark = e.text.clone()
+        w.barks = w.barks + 1u64
+    }
+    w.effects.push(e)
+    w.effects_done = w.effects_done + 1u64
+}
+
+fn quest_apply_effects(mut w: QuestWorld, effects: Vec<Effect>) {
+    for fx in effects {
+        quest_apply_effect(mut w, fx.clone())
+    }
+}
+
+// Host side: take pending effects (bark/spawn/schedule/...).
+pub fn quest_drain_effects(mut w: QuestWorld) -> Vec<Effect> {
+    let out = w.effects.clone()
+    w.effects = Vec.new<Effect>()
+    out
+}
+
+// Place centre for spawn/schedule hosts: area place/name,
+// look trigger, item, else origin.
+pub fn quest_place_pos(w: QuestWorld, place: str) -> V3 {
+    for a in w.areas {
+        if a.place == place || a.name == place {
+            return a.centre
+        }
+    }
+    for l in w.looks {
+        if l.name == place { return l.pos }
+    }
+    for it in w.items {
+        if it.name == place { return it.pos }
+    }
+    v3(0.0, 0.0, 0.0)
+}
+
+// ---- Quests ----------------------------------------------------
+
+pub fn quest_start(mut w: QuestWorld, id: str) -> bool {
+    for i in 0..w.states.len() {
+        if w.quests[w.states[i].quest].id == id
+            && !w.states[i].done {
+            w.states[i].active = true
+            return true
+        }
+    }
+    false
+}
+
+pub fn quest_state(w: QuestWorld, id: str) -> QuestState {
+    for i in 0..w.states.len() {
+        if w.quests[w.states[i].quest].id == id {
+            return w.states[i].clone()
+        }
+    }
+    QuestState { quest: 0u64, stage: 0u64, count: 0u64,
+        active: false, done: false, transitions: 0u64 }
+}
+
+pub fn quest_done_count(w: QuestWorld) -> u64 {
+    let n: u64 = 0
+    for s in w.states { if s.done { n = n + 1u64 } }
+    n
+}
+
+// Advance one quest past its current stage: completion
+// effects fire, quest_stage/quest_done events enqueue.
+fn quest_advance(mut w: QuestWorld, si: u64) {
+    let def = w.quests[w.states[si].quest].clone()
+    let stage = w.states[si].stage
+    if stage >= def.stages.len() { return }
+    let effects = def.stages[stage].effects.clone()
+    w.states[si].stage = stage + 1u64
+    w.states[si].count = 0u64
+    w.states[si].transitions
+        = w.states[si].transitions + 1u64
+    quest_apply_effects(mut w, effects)
+    if w.states[si].stage >= def.stages.len() {
+        w.states[si].done = true
+        w.states[si].active = false
+        quest_enqueue(mut w, event_new(EV_QUEST_DONE,
+            w.player_actor, def.id, "", v3(0.0, 0.0, 0.0),
+            w.tick))
+    } else {
+        let ev = event_new(EV_QUEST_STAGE, w.player_actor,
+            def.id, def.stages[w.states[si].stage].id,
+            v3(0.0, 0.0, 0.0), w.tick)
+        ev.value = w.states[si].stage.to_f64()
+        quest_enqueue(mut w, ev)
+    }
+}
+
+fn quest_event_quests(mut w: QuestWorld, ev: GameEvent) {
+    for si in 0..w.states.len() {
+        if !w.states[si].active || w.states[si].done {
+            continue
+        }
+        let def = w.quests[w.states[si].quest].clone()
+        let stage = w.states[si].stage
+        if stage >= def.stages.len() { continue }
+        let pred = def.stages[stage].pred.clone()
+        if pred_event_ok(w, pred, ev.clone()) {
+            w.states[si].count = w.states[si].count + 1u64
+            if w.states[si].count >= pred.count {
+                quest_advance(mut w, si)
+            }
+        }
+    }
+}
+
+// Flag/memory stages: evaluated after every event and tick.
+fn quest_eval_passive(mut w: QuestWorld) {
+    let guard: u64 = 0
+    let moved = true
+    while moved && guard < 64u64 {
+        guard = guard + 1u64
+        moved = false
+        for si in 0..w.states.len() {
+            if !w.states[si].active || w.states[si].done {
+                continue
+            }
+            let def = w.quests[w.states[si].quest].clone()
+            let stage = w.states[si].stage
+            if stage >= def.stages.len() { continue }
+            if pred_passive_ok(w,
+                def.stages[stage].pred.clone()) {
+                quest_advance(mut w, si)
+                moved = true
+            }
+        }
+    }
+}
+
+// ---- Storylets -------------------------------------------------
+// One fires per event: highest salience among eligible
+// (predicate + flag gates + cooldown + once), doc order ties.
+
+fn storylet_eligible(w: QuestWorld, s: Storylet,
+    ev: GameEvent) -> bool {
+    if s.once && s.has_fired { return false }
+    if s.has_fired
+        && w.tick < s.last_tick + s.cooldown_ticks {
+        return false
+    }
+    if s.needs_flag != "" && quest_flag(w, s.needs_flag) == 0.0 {
+        return false
+    }
+    if s.forbids != "" && quest_flag(w, s.forbids) != 0.0 {
+        return false
+    }
+    pred_event_ok(w, s.pred.clone(), ev)
+}
+
+fn quest_event_storylets(mut w: QuestWorld, ev: GameEvent) {
+    let best: u64 = w.storylets.len()
+    let best_sal: f64 = -1.0
+    for i in 0..w.storylets.len() {
+        let s = w.storylets[i].clone()
+        if storylet_eligible(w, s.clone(), ev.clone())
+            && s.salience > best_sal {
+            best_sal = s.salience
+            best = i
+        }
+    }
+    if best >= w.storylets.len() { return }
+    let s = w.storylets[best].clone()
+    w.storylets[best].fired = s.fired + 1u64
+    w.storylets[best].last_tick = w.tick
+    w.storylets[best].has_fired = true
+    quest_apply_effects(mut w, s.effects.clone())
+    quest_enqueue(mut w, event_new(EV_STORYLET, ev.actor,
+        s.id, ev.place, ev.pos, w.tick))
+}
+
+// Ambient pool pick (no event): best gated storylet whose
+// predicate is flag/memory-passive, for host idle beats.
+pub fn quest_storylet_pick(w: QuestWorld) -> str {
+    let best = ""
+    let best_sal: f64 = -1.0
+    for s in w.storylets {
+        if s.once && s.has_fired { continue }
+        if s.has_fired
+            && w.tick < s.last_tick + s.cooldown_ticks {
+            continue
+        }
+        if s.needs_flag != ""
+            && quest_flag(w, s.needs_flag) == 0.0 { continue }
+        if s.forbids != ""
+            && quest_flag(w, s.forbids) != 0.0 { continue }
+        if s.pred.kind < PRED_FLAG { continue }
+        if !pred_passive_ok(w, s.pred.clone()) { continue }
+        if s.salience > best_sal {
+            best_sal = s.salience
+            best = s.id.clone()
+        }
+    }
+    best
+}
+
+// ---- Memory (Echoes hook) --------------------------------------
+// Witnesses the host registers each tick (NPC pawn positions)
+// record salient events near them: who did what, where.
+// Salience decays exponentially; quest predicates and NPC
+// dialogue read the same records.
+
+fn memory_base_salience(kind: u64) -> f64 {
+    match kind {
+        6u64 => 0.9,   // item_taken
+        5u64 => 0.5,   // npc_greeted
+        4u64 => 0.4,   // look_at
+        8u64 => 0.35,  // pawn_mounted
+        1u64 => 0.3,   // area_entered
+        13u64 => 0.6,  // custom
+        _ => 0.15,
+    }
+}
+
+fn memory_decay_rate(kind: u64) -> f64 {
+    // Per second: theft remembered for minutes, passing
+    // through an area forgotten in ~a minute.
+    match kind {
+        6u64 => 0.004, 5u64 => 0.01, 4u64 => 0.012,
+        1u64 => 0.02, _ => 0.01,
+    }
+}
+
+pub fn memory_record(mut w: QuestWorld, owner: u64,
+    ev: GameEvent, salience: f64) {
+    w.memories.push(Memory {
+        owner: owner, who: ev.actor, kind: ev.kind,
+        name: ev.name.clone(), place: ev.place.clone(),
+        pos: ev.pos, tick: ev.tick,
+        salience: clampf(salience, 0.0, 1.0),
+        decay: memory_decay_rate(ev.kind) })
+}
+
+fn quest_memory_hook(mut w: QuestWorld, ev: GameEvent) {
+    if ev.actor == PAWN_NONE { return }
+    if ev.kind == EV_AREA_STAY || ev.kind == EV_QUEST_STAGE
+        || ev.kind == EV_QUEST_DONE || ev.kind == EV_STORYLET
+        || ev.kind == EV_FLAG_SET {
+        return
+    }
+    for wit in w.witnesses.clone() {
+        if wit.owner == ev.actor { continue }
+        let d = vlen(vsub(ev.pos, wit.pos))
+        if d > wit.radius { continue }
+        let falloff = 1.0 - 0.5 * d / wit.radius
+        memory_record(mut w, wit.owner, ev.clone(),
+            memory_base_salience(ev.kind) * falloff)
+    }
+}
+
+pub fn memory_salience_at(m: Memory, tick: u64) -> f64 {
+    if tick <= m.tick { return m.salience }
+    let dt = (tick - m.tick).to_f64() / 60.0
+    m.salience * (-m.decay * dt).exp()
+}
+
+// Best current salience matching owner/kind/who/name;
+// PAWN_NONE / EV_NONE / "" match anything.
+pub fn memory_query(w: QuestWorld, owner: u64, kind: u64,
+    who: u64, name: str) -> f64 {
+    let best: f64 = 0.0
+    for m in w.memories {
+        if owner != PAWN_NONE && m.owner != owner { continue }
+        if kind != EV_NONE && m.kind != kind { continue }
+        if who != PAWN_NONE && m.who != who { continue }
+        if name != "" && m.name != name { continue }
+        let s = memory_salience_at(m.clone(), w.tick)
+        if s > best { best = s }
+    }
+    best
+}
+
+pub fn memory_prune(mut w: QuestWorld, threshold: f64) {
+    let kept = Vec.new<Memory>()
+    for m in w.memories.clone() {
+        if memory_salience_at(m.clone(), w.tick) >= threshold {
+            kept.push(m.clone())
+        }
+    }
+    w.memories = kept
+}
+
+// ---- Areas -----------------------------------------------------
+
+pub fn area_contains(a: Area, pos: V3) -> bool {
+    if a.shape == 1u64 {
+        let dx = (pos.x - a.centre.x).abs()
+        let dy = (pos.y - a.centre.y).abs()
+        let dz = (pos.z - a.centre.z).abs()
+        dx <= a.half.x && dy <= a.half.y && dz <= a.half.z
+    } else {
+        vlen(vsub(pos, a.centre)) <= a.radius
+    }
+}
+
+fn area_sees(a: Area, actor: QuestActor) -> bool {
+    (a.mask & actor.layer) != 0u64
+        && (actor.mask & a.layer) != 0u64
+}
+
+fn inside_index(w: QuestWorld, area: u64, actor: u64) -> u64 {
+    for i in 0..w.inside.len() {
+        if w.inside[i].area == area
+            && w.inside[i].actor == actor {
+            return i
+        }
+    }
+    w.inside.len()
+}
+
+// One fixed step of volume tests. Enter/exit are edges
+// (exactly once per crossing); stay counts ticks and
+// publishes at 1 Hz so predicates can count dwell without
+// flooding the bus. Actors that vanish exit cleanly.
+pub fn quest_area_step(mut w: QuestWorld,
+    actors: Vec<QuestActor>) {
+    for ai in 0..w.areas.len() {
+        if !w.areas[ai].enabled { continue }
+        let area = w.areas[ai].clone()
+        for actor in actors.clone() {
+            if !area_sees(area.clone(), actor.clone()) {
+                continue
+            }
+            let ii = inside_index(w, ai, actor.id)
+            if ii >= w.inside.len() {
+                w.inside.push(Inside { area: ai,
+                    actor: actor.id, inside: false,
+                    stay_ticks: 0u64, entered_tick: 0u64 })
+            }
+            let idx = inside_index(w, ai, actor.id)
+            let now = area_contains(area.clone(), actor.pos)
+            if now && !w.inside[idx].inside {
+                w.inside[idx].inside = true
+                w.inside[idx].stay_ticks = 0u64
+                w.inside[idx].entered_tick = w.tick
+                w.areas[ai].enters = w.areas[ai].enters + 1u64
+                quest_publish(mut w, event_new(
+                    EV_AREA_ENTERED, actor.id, area.name,
+                    area.place, actor.pos, w.tick))
+            } else if !now && w.inside[idx].inside {
+                w.inside[idx].inside = false
+                w.inside[idx].stay_ticks = 0u64
+                w.areas[ai].exits = w.areas[ai].exits + 1u64
+                quest_publish(mut w, event_new(
+                    EV_AREA_EXITED, actor.id, area.name,
+                    area.place, actor.pos, w.tick))
+            } else if now {
+                w.inside[idx].stay_ticks
+                    = w.inside[idx].stay_ticks + 1u64
+                if w.inside[idx].stay_ticks % 60u64 == 0u64 {
+                    let ev = event_new(EV_AREA_STAY, actor.id,
+                        area.name, area.place, actor.pos, w.tick)
+                    ev.value = w.inside[idx].stay_ticks
+                        .to_f64() / 60.0
+                    quest_publish(mut w, ev)
+                }
+            }
+        }
+        // Vanished actors exit.
+        for ii in 0..w.inside.len() {
+            if w.inside[ii].area != ai
+                || !w.inside[ii].inside { continue }
+            let present = false
+            for actor in actors.clone() {
+                if actor.id == w.inside[ii].actor {
+                    present = true
+                }
+            }
+            if !present {
+                w.inside[ii].inside = false
+                w.inside[ii].stay_ticks = 0u64
+                w.areas[ai].exits = w.areas[ai].exits + 1u64
+                quest_publish(mut w, event_new(
+                    EV_AREA_EXITED, w.inside[ii].actor,
+                    area.name, area.place, area.centre, w.tick))
+            }
+        }
+    }
+}
+
+pub fn quest_actor_inside(w: QuestWorld, area_name: str,
+    actor: u64) -> bool {
+    for ai in 0..w.areas.len() {
+        if w.areas[ai].name != area_name { continue }
+        let ii = inside_index(w, ai, actor)
+        if ii < w.inside.len() {
+            return w.inside[ii].inside
+        }
+    }
+    false
+}
+
+// ---- Look-at triggers ------------------------------------------
+// Gaze cone + dwell: looking at the target (cone, or within
+// its radius of the gaze ray) for dwell_ticks fires once;
+// looking away resets dwell and re-arms unless `once`.
+// Player keeps control throughout (HL2 staging, no lock).
+// Returns best dwell progress 0..1 for HUD feedback.
+
+pub fn quest_look_step(mut w: QuestWorld, actor: u64,
+    eye: V3, dir: V3) -> f64 {
+    let gaze = vnorm(dir)
+    let best: f64 = 0.0
+    for li in 0..w.looks.len() {
+        let lt = w.looks[li].clone()
+        let to = vsub(lt.pos, eye)
+        let dist = vlen(to)
+        let looking = false
+        if dist > 0.001 && dist <= lt.max_dist {
+            let cosang = vdot(gaze, vscale(to, 1.0 / dist))
+            // Perpendicular distance from gaze ray to centre.
+            let along = vdot(to, gaze)
+            let perp2 = dist * dist - along * along
+            let perp = if perp2 > 0.0 { perp2.sqrt() }
+                else { 0.0 }
+            looking = along > 0.0
+                && (cosang >= lt.cone_cos || perp <= lt.radius)
+        }
+        w.looks[li].looking = looking
+        if looking {
+            w.looks[li].dwell = w.looks[li].dwell + 1u64
+            let prog = w.looks[li].dwell.to_f64()
+                / lt.dwell_ticks.to_f64()
+            if prog > best { best = clampf(prog, 0.0, 1.0) }
+            if w.looks[li].dwell >= lt.dwell_ticks
+                && !w.looks[li].fired {
+                w.looks[li].fired = true
+                w.looks[li].fires = w.looks[li].fires + 1u64
+                quest_publish(mut w, event_new(EV_LOOK_AT,
+                    actor, lt.name, lt.name, lt.pos, w.tick))
+            }
+        } else {
+            w.looks[li].dwell = 0u64
+            if !lt.once { w.looks[li].fired = false }
+        }
+    }
+    best
+}
+
+// ---- Tick ------------------------------------------------------
+// Host calls once per fixed step after area/look steps:
+// advance clock, re-evaluate passive stages, prune memory
+// occasionally (change-only, not per-tick churn).
+
+pub fn quest_tick(mut w: QuestWorld) {
+    w.tick = w.tick + 1u64
+    quest_eval_passive(mut w)
+    quest_drain(mut w)
+    if w.tick % 600u64 == 0u64 {
+        memory_prune(mut w, 0.02)
+    }
+}
+
+// ---- Tracker (HUD via UI tree) ---------------------------------
+
+pub fn quest_tracker_lines(w: QuestWorld) -> Vec<str> {
+    let lines = Vec.new<str>()
+    for si in 0..w.states.len() {
+        let def = w.quests[w.states[si].quest].clone()
+        if w.states[si].done {
+            lines.push("[x] ${def.title}")
+        } else if w.states[si].active {
+            let stage = w.states[si].stage
+            if stage < def.stages.len() {
+                let obj = def.stages[stage].objective.clone()
+                lines.push("> ${def.title}: ${obj}")
+            }
+        }
+    }
+    lines
+}
+
+// Top-right quest tracker panel, same UI tree as the HUD.
+pub fn quest_tracker_ui(w: QuestWorld, font: UiFont,
+    ptr: UiPointer, screen_w: f64, screen_h: f64)
+    -> Vec<UiPlaced> {
+    let out = Vec.new<UiPlaced>()
+    let lines = quest_tracker_lines(w)
+    if lines.is_empty() { return out }
+    let kids = Vec.new<UiNode>()
+    let head = ui_label("QUESTS", 15.0)
+    head.r = 1.0; head.g = 0.85; head.b = 0.55
+    head.weight = 1.2
+    kids.push(head)
+    for line in lines {
+        let lbl = ui_label(line, 15.0)
+        lbl.r = 0.92; lbl.g = 0.94; lbl.b = 0.96
+        kids.push(lbl)
+    }
+    if w.last_bark != "" {
+        let bark = ui_label(w.last_bark, 14.0)
+        bark.r = 1.0; bark.g = 0.88; bark.b = 0.60
+        kids.push(bark)
+    }
+    let panel = ui_panel(kids)
+    panel.pad = 10.0
+    panel.gap = 4.0
+    panel.bg_r = 0.02; panel.bg_g = 0.03; panel.bg_b = 0.04
+    panel.bg_a = 0.72
+    panel.border = 1.0
+    panel.bd_r = 0.55; panel.bd_g = 0.65; panel.bd_b = 0.75
+    let d = ui_draw_new()
+    ui_emit_root(mut d, font, panel, ptr)
+    let (ox, oy) = ui_anchor_origin(UI_ANCHOR_TR, 16.0,
+        d.root_w, d.root_h, screen_w, screen_h)
+    out.push(UiPlaced {
+        surface: ui_surface_screen(ox, oy, UI_DEPTH_TOP),
+        draw: d })
+    out
+}
+
+// ---- Document parser -------------------------------------------
+// Line format like stamps: keywords dispatch, numbers follow,
+// # comments, "quoted text" for titles/objectives/barks.
+// Coordinates may be `anchor <name>`-relative; the host
+// supplies anchor positions (pad/sign/spawn in play), so the
+// same document runs in any world. See docs/QUEST.md.
+
+fn quest_tokenize(line: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let i: u64 = 0
+    while i < line.len() {
+        let b = line.byte(i)
+        if b == 35u8 { break } // '#'
+        if b == 32u8 || b == 9u8 || b == 13u8 {
+            i = i + 1u64
+            continue
+        }
+        if b == 34u8 { // quoted
+            let start = i + 1u64
+            i = start
+            while i < line.len() && line.byte(i) != 34u8 {
+                i = i + 1u64
+            }
+            out.push(line[start..i].clone())
+            if i < line.len() { i = i + 1u64 }
+            continue
+        }
+        let start = i
+        while i < line.len() {
+            let c = line.byte(i)
+            if c == 32u8 || c == 9u8 || c == 13u8
+                || c == 35u8 { break }
+            i = i + 1u64
+        }
+        out.push(line[start..i].clone())
+    }
+    out
+}
+
+fn anchor_pos(anchors: Vec<Anchor>, name: str) -> V3 {
+    for a in anchors {
+        if a.name == name { return a.pos }
+    }
+    v3(0.0, 0.0, 0.0)
+}
+
+// key=value split: returns (key, value, has_eq).
+fn kv_split(tok: str) -> (str, str, bool) {
+    for i in 0..tok.len() {
+        if tok.byte(i) == 61u8 {
+            return (tok[0u64..i].clone(),
+                tok[i + 1u64..tok.len()].clone(), true)
+        }
+    }
+    (tok.clone(), "", false)
+}
+
+fn pred_new() -> Predicate {
+    Predicate { kind: EV_NONE, actor: "", target: "",
+        place: "", flag: "", noflag: "", count: 1u64,
+        min_salience: 0.25, mem_kind: EV_NONE }
+}
+
+// Parse predicate tokens words[at..] up to "do" or end.
+// Returns (pred, next_index, ok).
+fn parse_predicate(words: Vec<str>, at: u64)
+    -> (Predicate, u64, bool) {
+    let pred = pred_new()
+    let i = at
+    if i >= words.len() { return (pred, i, false) }
+    let head = words[i]
+    i = i + 1u64
+    if head == "flag" {
+        pred.kind = PRED_FLAG
+        if i < words.len() {
+            pred.flag = words[i].clone()
+            i = i + 1u64
+        }
+    } else if head == "memory" {
+        pred.kind = PRED_MEMORY
+    } else {
+        pred.kind = event_kind_from_name(head)
+        if pred.kind == EV_NONE { return (pred, i, false) }
+    }
+    while i < words.len() && words[i] != "do" {
+        let (key, val, has_eq) = kv_split(words[i].clone())
+        if has_eq {
+            if key == "actor" { pred.actor = val }
+            else if key == "target" || key == "item"
+                || key == "name" { pred.target = val }
+            else if key == "place" { pred.place = val }
+            else if key == "flag" { pred.flag = val }
+            else if key == "noflag" { pred.noflag = val }
+            else if key == "count" {
+                pred.count = parse_u64(val)
+                if pred.count == 0u64 { pred.count = 1u64 }
+            } else if key == "min" {
+                pred.min_salience = parse_f64(val)
+            } else if key == "kind" {
+                pred.mem_kind = event_kind_from_name(val)
+            }
+        }
+        i = i + 1u64
+    }
+    (pred, i, true)
+}
+
+// Parse effects: ("do" effect)* from words[at..].
+// Returns (effects, ok).
+fn parse_effects(words: Vec<str>, at: u64)
+    -> (Vec<Effect>, bool) {
+    let effects = Vec.new<Effect>()
+    let i = at
+    let ok = true
+    while i < words.len() {
+        if words[i] != "do" { ok = false; break }
+        i = i + 1u64
+        if i >= words.len() { ok = false; break }
+        let verb = words[i]
+        i = i + 1u64
+        let fx = Effect { kind: FX_BARK, text: "", name: "",
+            place: "", value: 0.0, tick: 0u64 }
+        if verb == "bark" {
+            fx.kind = FX_BARK
+            if i < words.len() {
+                fx.text = words[i].clone(); i = i + 1u64
+            }
+        } else if verb == "spawn" {
+            fx.kind = FX_SPAWN
+            if i < words.len() {
+                fx.name = words[i].clone(); i = i + 1u64
+            }
+            if i < words.len() && words[i] == "at" {
+                i = i + 1u64
+                if i < words.len() {
+                    fx.place = words[i].clone(); i = i + 1u64
+                }
+            }
+        } else if verb == "unlock" || verb == "lock"
+            || verb == "give" {
+            fx.kind = if verb == "unlock" { FX_UNLOCK }
+                else if verb == "lock" { FX_LOCK }
+                else { FX_GIVE }
+            fx.value = 1.0
+            if i < words.len() {
+                fx.name = words[i].clone(); i = i + 1u64
+            }
+        } else if verb == "set" {
+            fx.kind = FX_SET
+            fx.value = 1.0
+            if i < words.len() {
+                fx.name = words[i].clone(); i = i + 1u64
+            }
+            if i < words.len() && words[i] != "do" {
+                fx.value = parse_f64(words[i]); i = i + 1u64
+            }
+        } else if verb == "schedule" {
+            fx.kind = FX_SCHEDULE
+            if i < words.len() {
+                fx.place = words[i].clone(); i = i + 1u64
+            }
+            if i < words.len() {
+                fx.value = parse_f64(words[i]); i = i + 1u64
+            }
+        } else {
+            ok = false
+            break
+        }
+        effects.push(fx)
+    }
+    (effects, ok)
+}
+
+pub fn quest_doc_parse(text: str, anchors: Vec<Anchor>)
+    -> QuestWorld {
+    let w = quest_world_new()
+    let current_quest: u64 = w.quests.len() // none yet marker
+    let have_quest = false
+    for line in split_lines(text) {
+        let words = quest_tokenize(line)
+        if words.is_empty() { continue }
+        let verb = words[0u64]
+        if verb == "area" && words.len() > 3u64 {
+            // area name sphere x y z r [anchor a] [layer n]
+            // [mask n] [place p]
+            // area name box x0 y0 z0 x1 y1 z1 [...]
+            let name = words[1u64].clone()
+            let shape = if words[2u64] == "box" { 1u64 }
+                else { 0u64 }
+            let nums = if shape == 1u64 { 6u64 } else { 4u64 }
+            if words.len() < 3u64 + nums {
+                w.errors.push("area ${name}: short line")
+                continue
+            }
+            let v = Vec.new<f64>()
+            for k in 0..nums {
+                v.push(parse_f64(words[3u64 + k]))
+            }
+            let centre = v3(0.0, 0.0, 0.0)
+            let half = v3(0.0, 0.0, 0.0)
+            let radius: f64 = 0.0
+            if shape == 1u64 {
+                centre = v3((v[0u64] + v[3u64]) * 0.5,
+                    (v[1u64] + v[4u64]) * 0.5,
+                    (v[2u64] + v[5u64]) * 0.5)
+                half = v3((v[3u64] - v[0u64]).abs() * 0.5,
+                    (v[4u64] - v[1u64]).abs() * 0.5,
+                    (v[5u64] - v[2u64]).abs() * 0.5)
+            } else {
+                centre = v3(v[0u64], v[1u64], v[2u64])
+                radius = v[3u64]
+            }
+            let layer: u64 = LAYER_PLAYER
+            let mask: u64 = LAYER_PLAYER | LAYER_NPC
+            let place = name.clone()
+            let i = 3u64 + nums
+            while i + 1u64 < words.len() {
+                let key = words[i]
+                let val = words[i + 1u64].clone()
+                if key == "anchor" {
+                    centre = vadd(centre,
+                        anchor_pos(anchors, val))
+                } else if key == "layer" {
+                    layer = parse_u64(val)
+                } else if key == "mask" {
+                    mask = parse_u64(val)
+                } else if key == "place" {
+                    place = val
+                }
+                i = i + 2u64
+            }
+            w.areas.push(Area { name: name, shape: shape,
+                centre: centre, half: half, radius: radius,
+                layer: layer, mask: mask, place: place,
+                enabled: true, enters: 0u64, exits: 0u64 })
+        } else if verb == "look" && words.len() > 4u64 {
+            // look name x y z [anchor a] [radius f] [cone f]
+            // [dwell sec] [dist f] [once]
+            let name = words[1u64].clone()
+            let pos = v3(parse_f64(words[2u64]),
+                parse_f64(words[3u64]), parse_f64(words[4u64]))
+            let radius: f64 = 1.0
+            let cone: f64 = 0.94
+            let dwell_s: f64 = 0.7
+            let dist: f64 = 40.0
+            let once = false
+            let i: u64 = 5
+            while i < words.len() {
+                let key = words[i]
+                if key == "once" {
+                    once = true
+                    i = i + 1u64
+                    continue
+                }
+                if i + 1u64 >= words.len() { break }
+                let val = words[i + 1u64].clone()
+                if key == "anchor" {
+                    pos = vadd(pos, anchor_pos(anchors, val))
+                } else if key == "radius" {
+                    radius = parse_f64(val)
+                } else if key == "cone" {
+                    cone = parse_f64(val)
+                } else if key == "dwell" {
+                    dwell_s = parse_f64(val)
+                } else if key == "dist" {
+                    dist = parse_f64(val)
+                }
+                i = i + 2u64
+            }
+            let dwell_ticks = (dwell_s * 60.0).to_u64()
+            w.looks.push(LookTrigger { name: name, pos: pos,
+                radius: radius, cone_cos: cone,
+                dwell_ticks: if dwell_ticks == 0u64 { 1u64 }
+                    else { dwell_ticks },
+                max_dist: dist, once: once, fired: false,
+                dwell: 0u64, looking: false, fires: 0u64 })
+        } else if verb == "item" && words.len() > 4u64 {
+            // item name x y z [anchor a] [radius f]
+            let name = words[1u64].clone()
+            let pos = v3(parse_f64(words[2u64]),
+                parse_f64(words[3u64]), parse_f64(words[4u64]))
+            let radius: f64 = 2.5
+            let i: u64 = 5
+            while i + 1u64 < words.len() {
+                let key = words[i]
+                let val = words[i + 1u64].clone()
+                if key == "anchor" {
+                    pos = vadd(pos, anchor_pos(anchors, val))
+                } else if key == "radius" {
+                    radius = parse_f64(val)
+                }
+                i = i + 2u64
+            }
+            w.items.push(QuestItem { name: name, pos: pos,
+                radius: radius, taken: false })
+        } else if verb == "flag" && words.len() > 1u64 {
+            let value = if words.len() > 2u64 {
+                parse_f64(words[2u64]) } else { 1.0 }
+            quest_flag_set(mut w, words[1u64], value)
+        } else if verb == "quest" && words.len() > 1u64 {
+            // quest id [autostart] title "..."
+            let id = words[1u64].clone()
+            let title = id.clone()
+            let autostart = false
+            let i: u64 = 2
+            while i < words.len() {
+                if words[i] == "autostart" {
+                    autostart = true
+                    i = i + 1u64
+                } else if words[i] == "title"
+                    && i + 1u64 < words.len() {
+                    title = words[i + 1u64].clone()
+                    i = i + 2u64
+                } else {
+                    i = i + 1u64
+                }
+            }
+            w.quests.push(QuestDef { id: id, title: title,
+                autostart: autostart,
+                stages: Vec.new<StageDef>() })
+            current_quest = w.quests.len() - 1u64
+            have_quest = true
+        } else if verb == "stage" && words.len() > 1u64 {
+            // stage id objective "..." when <pred> do <fx>...
+            if !have_quest {
+                w.errors.push("stage ${words[1u64]}: no quest")
+                continue
+            }
+            let id = words[1u64].clone()
+            let objective = id.clone()
+            let i: u64 = 2
+            let pred = pred_new()
+            let ok = false
+            while i < words.len() {
+                if words[i] == "objective"
+                    && i + 1u64 < words.len() {
+                    objective = words[i + 1u64].clone()
+                    i = i + 2u64
+                } else if words[i] == "when" {
+                    let (p, ni, pok) = parse_predicate(
+                        words.clone(), i + 1u64)
+                    pred = p
+                    ok = pok
+                    i = ni
+                    break
+                } else {
+                    i = i + 1u64
+                }
+            }
+            if !ok {
+                w.errors.push("stage ${id}: bad predicate")
+                continue
+            }
+            let (effects, eok) = parse_effects(words.clone(), i)
+            if !eok {
+                w.errors.push("stage ${id}: bad effect")
+            }
+            let stages = w.quests[current_quest].stages.clone()
+            stages.push(StageDef { id: id,
+                objective: objective, pred: pred,
+                effects: effects })
+            w.quests[current_quest].stages = stages
+        } else if verb == "storylet" && words.len() > 1u64 {
+            // storylet id [salience f] [cooldown sec] [once]
+            // [requires flag] [forbids flag] when <pred>
+            // do <fx>...
+            let id = words[1u64].clone()
+            let salience: f64 = 0.5
+            let cooldown_s: f64 = 60.0
+            let once = false
+            let needs_flag = ""
+            let forbids = ""
+            let i: u64 = 2
+            let pred = pred_new()
+            let ok = false
+            while i < words.len() {
+                let key = words[i]
+                if key == "when" {
+                    let (p, ni, pok) = parse_predicate(
+                        words.clone(), i + 1u64)
+                    pred = p
+                    ok = pok
+                    i = ni
+                    break
+                } else if key == "once" {
+                    once = true
+                    i = i + 1u64
+                } else if i + 1u64 < words.len() {
+                    let val = words[i + 1u64].clone()
+                    if key == "salience" {
+                        salience = parse_f64(val)
+                    } else if key == "cooldown" {
+                        cooldown_s = parse_f64(val)
+                    } else if key == "requires" {
+                        needs_flag = val
+                    } else if key == "forbids" {
+                        forbids = val
+                    }
+                    i = i + 2u64
+                } else {
+                    i = i + 1u64
+                }
+            }
+            if !ok {
+                w.errors.push("storylet ${id}: bad predicate")
+                continue
+            }
+            let (effects, eok) = parse_effects(words.clone(), i)
+            if !eok {
+                w.errors.push("storylet ${id}: bad effect")
+            }
+            w.storylets.push(Storylet { id: id,
+                salience: salience,
+                cooldown_ticks: (cooldown_s * 60.0).to_u64(),
+                once: once, needs_flag: needs_flag,
+                forbids: forbids, pred: pred,
+                effects: effects, fired: 0u64,
+                last_tick: 0u64, has_fired: false })
+        } else {
+            w.errors.push("unknown line: ${line}")
+        }
+    }
+    for qi in 0..w.quests.len() {
+        w.states.push(QuestState { quest: qi, stage: 0u64,
+            count: 0u64, active: w.quests[qi].autostart,
+            done: w.quests[qi].stages.is_empty(),
+            transitions: 0u64 })
+    }
+    w
+}
+
+// ---- Self-test replay (quest-test verb) ------------------------
+// Deterministic actor script through the demo document:
+// pad area -> look-at sign -> take parcel (witnessed) ->
+// linger -> return to sign. Asserts stage transitions and
+// event order; no game code, only the document + actors.
+
+fn quest_check(mut passed: u64, mut failed: u64,
+    mut log: str, name: str, ok: bool) {
+    if ok { passed = passed + 1u64 }
+    else { failed = failed + 1u64 }
+    let verdict = if ok { "PASS" } else { "FAIL" }
+    log = "${log}  ${name} ${verdict}\n"
+}
+
+fn event_index(w: QuestWorld, kind: u64, name: str) -> u64 {
+    for i in 0..w.events.len() {
+        if w.events[i].kind == kind
+            && (name == "" || w.events[i].name == name) {
+            return i
+        }
+    }
+    w.events.len()
+}
+
+pub fn quest_self_test(doc_text: str) -> (u64, u64, str) {
+    let passed: u64 = 0
+    let failed: u64 = 0
+    let log = ""
+    let anchors = Vec.new<Anchor>()
+    anchors.push(Anchor { name: "pad", pos: v3(0.0, 0.0, 0.0) })
+    anchors.push(Anchor { name: "sign",
+        pos: v3(0.0, 2.3, 16.0) })
+    anchors.push(Anchor { name: "spawn",
+        pos: v3(0.0, 0.0, 70.0) })
+    let w = quest_doc_parse(doc_text, anchors)
+    w.player_actor = 1u64
+    quest_check(mut passed, mut failed, mut log,
+        "doc parses clean quests=${w.quests.len()} areas=${w.areas.len()} looks=${w.looks.len()} storylets=${w.storylets.len()} errors=${w.errors.len()}",
+        w.errors.is_empty() && w.quests.len() == 2u64
+            && w.areas.len() == 2u64 && w.looks.len() == 1u64
+            && w.storylets.len() == 3u64)
+    // Subscribers registered out of order dispatch by priority.
+    quest_subscribe(mut w, 30u64, "cinematics", 30u64, 0u64)
+    quest_subscribe(mut w, 10u64, "memory", 10u64, 0u64)
+    quest_subscribe(mut w, 20u64, "quests", 20u64, 0u64)
+    // Witness NPC near the parcel.
+    w.witnesses.push(Witness { owner: 2u64,
+        pos: v3(-8.0, 0.0, 12.0), radius: 30.0 })
+    let player = QuestActor { id: 1u64, pos: v3(0.0, 0.0, 40.0),
+        layer: LAYER_PLAYER, mask: 3u64 }
+    let npc = QuestActor { id: 2u64, pos: v3(-8.0, 0.0, 12.0),
+        layer: LAYER_NPC, mask: 3u64 }
+    let actors = Vec.new<QuestActor>()
+    actors.push(player.clone())
+    actors.push(npc.clone())
+
+    // Outside the pad: no enter edge.
+    for _i in 0..30u64 {
+        quest_area_step(mut w, actors.clone())
+        quest_tick(mut w)
+    }
+    quest_check(mut passed, mut failed, mut log,
+        "outside pad: no enter, fetch stage 0",
+        w.areas[0u64].enters == 1u64 // NPC starts inside
+            && quest_state(w, "fetch").stage == 0u64)
+
+    // Walk onto the pad: enter edge, fetch advances, gate
+    // unlocks, greeting storylet fires (requires the gate).
+    actors[0u64].pos = v3(0.0, 0.0, 10.0)
+    quest_area_step(mut w, actors.clone())
+    quest_tick(mut w)
+    let fx1 = quest_drain_effects(mut w)
+    let saw_unlock = false
+    let saw_bark = false
+    for fx in fx1 {
+        if fx.kind == FX_UNLOCK && fx.name == "pad-gate" {
+            saw_unlock = true
+        }
+        if fx.kind == FX_BARK { saw_bark = true }
+    }
+    quest_check(mut passed, mut failed, mut log,
+        "pad enter: fetch stage 1, gate unlocked, bark+unlock effects, greeting fired",
+        quest_state(w, "fetch").stage == 1u64
+            && quest_flag(w, "pad-gate") == 1.0
+            && saw_unlock && saw_bark
+            && w.storylets[0u64].fired == 1u64)
+    quest_check(mut passed, mut failed, mut log,
+        "dispatch order by priority (10,20,30)",
+        w.deliveries.len() >= 3u64
+            && w.deliveries[0u64].sub == 10u64
+            && w.deliveries[1u64].sub == 20u64
+            && w.deliveries[2u64].sub == 30u64)
+
+    // Look away, then dwell on the sign: fires once.
+    let eye = v3(0.0, 1.7, 30.0)
+    for _i in 0..30u64 {
+        quest_look_step(mut w, 1u64, eye, v3(0.0, 0.0, 1.0))
+        quest_tick(mut w)
+    }
+    let fires_before = w.looks[0u64].fires
+    let prog: f64 = 0.0
+    for _i in 0..90u64 {
+        prog = quest_look_step(mut w, 1u64, eye,
+            v3(0.0, 0.02, -1.0))
+        quest_tick(mut w)
+    }
+    quest_check(mut passed, mut failed, mut log,
+        "sign dwell: look_at once, fetch stage 2, progress ${prog}",
+        fires_before == 0u64 && w.looks[0u64].fires == 1u64
+            && quest_state(w, "fetch").stage == 2u64
+            && prog > 0.99)
+    let _ = quest_drain_effects(mut w)
+
+    // Take the parcel in view of the witness.
+    let parcel_pos = w.items[0u64].pos
+    quest_publish(mut w, event_new(EV_ITEM_TAKEN, 1u64,
+        "parcel", "town-pad", parcel_pos, w.tick))
+    quest_tick(mut w)
+    let fx2 = quest_drain_effects(mut w)
+    let saw_spawn = false
+    let saw_schedule = false
+    for fx in fx2 {
+        if fx.kind == FX_SPAWN && fx.name == "courier" {
+            saw_spawn = true
+        }
+        if fx.kind == FX_SCHEDULE && fx.value > 17.0 {
+            saw_schedule = true
+        }
+    }
+    let mem = memory_query(w, 2u64, EV_ITEM_TAKEN, 1u64,
+        "parcel")
+    quest_check(mut passed, mut failed, mut log,
+        "take parcel: fetch stage 3, spawn+schedule effects, witness memory ${mem}, witness stage 1",
+        quest_state(w, "fetch").stage == 3u64
+            && saw_spawn && saw_schedule && mem > 0.25
+            && quest_state(w, "witness").stage == 1u64
+            && w.storylets[2u64].fired == 1u64)
+
+    // Linger on the pad: stay events finish the witness quest.
+    actors[0u64].pos = v3(-11.0, 0.0, 10.0)
+    for _i in 0..180u64 {
+        quest_area_step(mut w, actors.clone())
+        quest_tick(mut w)
+    }
+    quest_check(mut passed, mut failed, mut log,
+        "linger: area_stay x2 completes witness",
+        quest_state(w, "witness").done
+            && quest_flag(w, "witness-done") == 1.0)
+
+    // Leave, return to the sign ring: fetch completes.
+    actors[0u64].pos = v3(0.0, 0.0, 34.0)
+    quest_area_step(mut w, actors.clone())
+    quest_tick(mut w)
+    actors[0u64].pos = v3(0.0, 0.0, 17.0)
+    quest_area_step(mut w, actors.clone())
+    quest_tick(mut w)
+    let lines = quest_tracker_lines(w)
+    let tracker_done = lines.len() == 2u64
+    quest_check(mut passed, mut failed, mut log,
+        "return to sign: fetch done, tracker ${lines.len()} lines, done=${quest_done_count(w)}/2",
+        quest_state(w, "fetch").done
+            && quest_flag(w, "fetch-done") == 1.0
+            && tracker_done && quest_done_count(w) == 2u64)
+
+    // Total event order across the replay.
+    let i_enter = event_index(w, EV_AREA_ENTERED, "town-pad")
+    let i_look = event_index(w, EV_LOOK_AT, "town-sign")
+    let i_take = event_index(w, EV_ITEM_TAKEN, "parcel")
+    let i_done = event_index(w, EV_QUEST_DONE, "fetch")
+    quest_check(mut passed, mut failed, mut log,
+        "event order enter<look<take<done (${i_enter}<${i_look}<${i_take}<${i_done}) events=${w.events.len()}",
+        i_enter < i_look && i_look < i_take
+            && i_take < i_done
+            && i_done < w.events.len())
+    (passed, failed, log)
+}
+
+// ---- Unit tests -------------------------------------------------
+
+test "area enter exit edge, layers, stay, vanish" {
+    let w = quest_doc_parse(
+        "area room box -5 -5 -5 5 5 5 layer 1 mask 3 place room\narea bubble sphere 20 0 0 4 layer 2 mask 2 place bubble\n",
+        Vec.new<Anchor>())
+    assert w.errors.is_empty()
+    w.player_actor = 1u64
+    let actors = Vec.new<QuestActor>()
+    actors.push(QuestActor { id: 1u64, pos: v3(0.0, 0.0, 9.0),
+        layer: LAYER_PLAYER, mask: 3u64 })
+    // Prop-layer actor inside the box: mask filters it out.
+    actors.push(QuestActor { id: 3u64, pos: v3(0.0, 0.0, 0.0),
+        layer: LAYER_PROP, mask: 3u64 })
+    quest_area_step(mut w, actors.clone())
+    assert w.areas[0u64].enters == 0u64
+    actors[0u64].pos = v3(0.0, 0.0, 0.0)
+    for _i in 0..130u64 {
+        quest_area_step(mut w, actors.clone())
+        quest_tick(mut w)
+    }
+    // One enter edge, stay at 1 Hz, still inside.
+    assert w.areas[0u64].enters == 1u64
+    assert quest_actor_inside(w, "room", 1u64)
+    assert event_index(w, EV_AREA_STAY, "room")
+        < w.events.len()
+    actors[0u64].pos = v3(0.0, 0.0, 9.0)
+    quest_area_step(mut w, actors.clone())
+    assert w.areas[0u64].exits == 1u64
+    assert !quest_actor_inside(w, "room", 1u64)
+    // Sphere + NPC layer only: player invisible to it.
+    actors[0u64].pos = v3(20.0, 0.0, 0.0)
+    quest_area_step(mut w, actors.clone())
+    assert w.areas[1u64].enters == 0u64
+    actors.push(QuestActor { id: 2u64, pos: v3(20.0, 0.0, 0.0),
+        layer: LAYER_NPC, mask: 3u64 })
+    quest_area_step(mut w, actors.clone())
+    assert w.areas[1u64].enters == 1u64
+    // Vanish: drop the NPC, exit fires.
+    let fewer = Vec.new<QuestActor>()
+    fewer.push(actors[0u64].clone())
+    quest_area_step(mut w, fewer)
+    assert w.areas[1u64].exits == 1u64
+}
+
+test "look dwell resets, once vs rearm, cone and distance" {
+    let w = quest_doc_parse(
+        "look sign 0 1.7 -10 radius 0.5 cone 0.99 dwell 0.5 dist 30\nlook bell 10 1.7 -10 radius 0.5 cone 0.99 dwell 0.5 dist 30 once\n",
+        Vec.new<Anchor>())
+    assert w.errors.is_empty()
+    let eye = v3(0.0, 1.7, 0.0)
+    // Half the dwell, look away (reset), half again: no fire.
+    for _i in 0..15u64 {
+        quest_look_step(mut w, 1u64, eye, v3(0.0, 0.0, -1.0))
+        quest_tick(mut w)
+    }
+    quest_look_step(mut w, 1u64, eye, v3(0.0, 0.0, 1.0))
+    for _i in 0..15u64 {
+        quest_look_step(mut w, 1u64, eye, v3(0.0, 0.0, -1.0))
+        quest_tick(mut w)
+    }
+    assert w.looks[0u64].fires == 0u64
+    for _i in 0..20u64 {
+        quest_look_step(mut w, 1u64, eye, v3(0.0, 0.0, -1.0))
+        quest_tick(mut w)
+    }
+    assert w.looks[0u64].fires == 1u64
+    // Rearm after look-away; bell is once-only.
+    quest_look_step(mut w, 1u64, eye, v3(0.0, 0.0, 1.0))
+    for _i in 0..40u64 {
+        quest_look_step(mut w, 1u64, eye, v3(0.0, 0.0, -1.0))
+        quest_tick(mut w)
+    }
+    assert w.looks[0u64].fires == 2u64
+    let to_bell = vnorm(v3(10.0, 0.0, -10.0))
+    for _i in 0..40u64 {
+        quest_look_step(mut w, 1u64, eye, to_bell)
+        quest_tick(mut w)
+    }
+    assert w.looks[1u64].fires == 1u64
+    quest_look_step(mut w, 1u64, eye, v3(0.0, 0.0, 1.0))
+    for _i in 0..40u64 {
+        quest_look_step(mut w, 1u64, eye, to_bell)
+        quest_tick(mut w)
+    }
+    assert w.looks[1u64].fires == 1u64
+    // Beyond max distance: no dwell.
+    let far_eye = v3(0.0, 1.7, 40.0)
+    for _i in 0..40u64 {
+        quest_look_step(mut w, 1u64, far_eye,
+            v3(0.0, 0.0, -1.0))
+        quest_tick(mut w)
+    }
+    assert w.looks[0u64].fires == 2u64
+}
+
+test "bus dispatch order and kind mask" {
+    let w = quest_world_new()
+    quest_subscribe(mut w, 3u64, "late", 30u64, 0u64)
+    quest_subscribe(mut w, 1u64, "early", 10u64,
+        1u64 << EV_ITEM_TAKEN)
+    quest_subscribe(mut w, 2u64, "mid", 20u64, 0u64)
+    quest_publish(mut w, event_new(EV_AREA_ENTERED, 1u64,
+        "pad", "pad", v3(0.0, 0.0, 0.0), 0u64))
+    // Masked subscriber skipped; order mid(20) then late(30).
+    assert w.deliveries.len() == 2u64
+    assert w.deliveries[0u64].sub == 2u64
+    assert w.deliveries[1u64].sub == 3u64
+    quest_publish(mut w, event_new(EV_ITEM_TAKEN, 1u64,
+        "parcel", "pad", v3(0.0, 0.0, 0.0), 1u64))
+    assert w.deliveries.len() == 5u64
+    assert w.deliveries[2u64].sub == 1u64
+    assert w.deliveries[3u64].sub == 2u64
+    assert w.deliveries[4u64].sub == 3u64
+    assert w.events.len() == 2u64
+}
+
+test "quest count, flag gate, effects, done event" {
+    let w = quest_doc_parse(
+        "flag gate 0\nquest q autostart title \"Q\"\nstage a objective \"two greetings\" when npc_greeted count=2 do unlock gate do bark \"open\"\nstage b objective \"enter\" when area_entered place=room flag=gate do spawn guard at room do schedule room 18 do set q-done 1\n",
+        Vec.new<Anchor>())
+    assert w.errors.is_empty()
+    w.player_actor = 1u64
+    // Enter before gate opens: predicate flag blocks banking.
+    quest_publish(mut w, event_new(EV_AREA_ENTERED, 1u64,
+        "room", "room", v3(0.0, 0.0, 0.0), w.tick))
+    quest_publish(mut w, event_new(EV_NPC_GREETED, 2u64,
+        "Ada", "room", v3(0.0, 0.0, 0.0), w.tick))
+    assert quest_state(w, "q").stage == 0u64
+    assert quest_state(w, "q").count == 1u64
+    quest_publish(mut w, event_new(EV_NPC_GREETED, 2u64,
+        "Ben", "room", v3(0.0, 0.0, 0.0), w.tick))
+    assert quest_state(w, "q").stage == 1u64
+    assert quest_flag(w, "gate") == 1.0
+    assert w.last_bark == "open"
+    quest_publish(mut w, event_new(EV_AREA_ENTERED, 1u64,
+        "room", "room", v3(0.0, 0.0, 0.0), w.tick))
+    assert quest_state(w, "q").done
+    assert quest_flag(w, "q-done") == 1.0
+    assert event_index(w, EV_QUEST_DONE, "q") < w.events.len()
+    let fx = quest_drain_effects(mut w)
+    let kinds = Vec.new<u64>()
+    for e in fx { kinds.push(e.kind) }
+    assert kinds.len() == 5u64
+    assert kinds[0u64] == FX_UNLOCK && kinds[1u64] == FX_BARK
+    assert kinds[2u64] == FX_SPAWN
+        && kinds[3u64] == FX_SCHEDULE
+        && kinds[4u64] == FX_SET
+}
+
+test "storylet gating, salience pick, cooldown, once" {
+    let w = quest_doc_parse(
+        "flag mood 0\nstorylet low salience 0.3 cooldown 10 when look_at target=sign do bark \"low\"\nstorylet high salience 0.9 cooldown 10 requires mood when look_at target=sign do bark \"high\"\nstorylet never salience 1.0 cooldown 10 forbids mood when look_at target=sign do bark \"never\"\nstorylet one salience 0.5 cooldown 0 once when custom name=ping do bark \"one\"\n",
+        Vec.new<Anchor>())
+    assert w.errors.is_empty()
+    // mood clear: never (1.0) beats low; high gated out.
+    quest_publish(mut w, event_new(EV_LOOK_AT, 1u64, "sign",
+        "sign", v3(0.0, 0.0, 0.0), w.tick))
+    assert w.storylets[2u64].fired == 1u64
+    assert w.storylets[0u64].fired == 0u64
+    // Same tick again: never on cooldown, low fires.
+    quest_publish(mut w, event_new(EV_LOOK_AT, 1u64, "sign",
+        "sign", v3(0.0, 0.0, 0.0), w.tick))
+    assert w.storylets[0u64].fired == 1u64
+    // mood set: high eligible, never forbidden, others cooling.
+    quest_flag_set(mut w, "mood", 1.0)
+    quest_publish(mut w, event_new(EV_LOOK_AT, 1u64, "sign",
+        "sign", v3(0.0, 0.0, 0.0), w.tick))
+    assert w.storylets[1u64].fired == 1u64
+    assert w.last_bark == "high"
+    // Once storylet fires exactly once.
+    quest_publish(mut w, event_new(EV_CUSTOM, 1u64, "ping",
+        "", v3(0.0, 0.0, 0.0), w.tick))
+    quest_publish(mut w, event_new(EV_CUSTOM, 1u64, "ping",
+        "", v3(0.0, 0.0, 0.0), w.tick))
+    assert w.storylets[3u64].fired == 1u64
+}
+
+test "memory salience decay, query, prune" {
+    let w = quest_world_new()
+    w.player_actor = 1u64
+    w.witnesses.push(Witness { owner: 2u64,
+        pos: v3(3.0, 0.0, 0.0), radius: 30.0 })
+    w.witnesses.push(Witness { owner: 3u64,
+        pos: v3(100.0, 0.0, 0.0), radius: 10.0 })
+    quest_publish(mut w, event_new(EV_ITEM_TAKEN, 1u64,
+        "parcel", "pad", v3(0.0, 0.0, 0.0), 0u64))
+    // Only the near witness records; salience near base 0.9.
+    assert w.memories.len() == 1u64
+    let s0 = memory_query(w, 2u64, EV_ITEM_TAKEN, 1u64,
+        "parcel")
+    assert s0 > 0.8 && s0 <= 0.9
+    assert memory_query(w, 3u64, EV_ITEM_TAKEN, 1u64, "")
+        == 0.0
+    // 250 s later: exp(-0.004*250)=0.37x.
+    w.tick = 250u64 * 60u64
+    let s1 = memory_query(w, 2u64, EV_ITEM_TAKEN, 1u64,
+        "parcel")
+    assert s1 > s0 * 0.33 && s1 < s0 * 0.41
+    // Prune below threshold after long decay.
+    w.tick = 2000u64 * 60u64
+    memory_prune(mut w, 0.02)
+    assert w.memories.is_empty()
+}
+
+test "quest doc parser errors and anchors" {
+    let anchors = Vec.new<Anchor>()
+    anchors.push(Anchor { name: "pad", pos: v3(100.0, 5.0,
+        -50.0) })
+    let w = quest_doc_parse(
+        "area a sphere 1 2 3 4 anchor pad\nstage orphan objective \"x\" when custom name=y\nbogus line here\nquest q title \"T\"\nstage s objective \"x\" when nope_kind do bark \"y\"\n",
+        anchors)
+    assert w.areas.len() == 1u64
+    assert w.areas[0u64].centre.x == 101.0
+    assert w.areas[0u64].centre.z == -47.0
+    assert w.errors.len() == 3u64
+}
+
+test "quest tracker lines and ui tree" {
+    let w = quest_doc_parse(
+        "quest q autostart title \"Fetch\"\nstage a objective \"Go there\" when custom name=go do bark \"done\"\n",
+        Vec.new<Anchor>())
+    let lines = quest_tracker_lines(w)
+    assert lines.len() == 1u64
+    assert lines[0u64] == "> Fetch: Go there"
+    let font = ui_font_new()
+    let placed = quest_tracker_ui(w, font, ui_pointer_new(),
+        1920.0, 1080.0)
+    assert placed.len() == 1u64
+    assert placed[0u64].draw.quads.len() > 10u64
+    assert placed[0u64].surface.origin.x > 1000.0
+    quest_publish(mut w, event_new(EV_CUSTOM, 1u64, "go",
+        "", v3(0.0, 0.0, 0.0), 0u64))
+    assert quest_tracker_lines(w)[0u64] == "[x] Fetch"
+}

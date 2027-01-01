@@ -1,0 +1,2949 @@
+// Animation core (docs/ANIMATION.md): blend trees (1D speed,
+// 2D direction), additive look/aim layers, root-motion
+// extraction + apply, two-bone foot IK on terrain, look-at
+// head, foot-plant transition solver (Bloodlathe technique,
+// docs/CANNIBALISE.md), ACL-style clip packing policy, and a
+// quantised pose cache reusing the joints.blood bucket idea
+// for crowd tiers.
+//
+// Everything works in pose space: local TRS per node, flat
+// arrays, caller-owned scratch, no allocation in the per-tick
+// path beyond the layer builder. Clips are flat channel data
+// (binary-searched keys, like JointPrep) sampled into a pose;
+// the blended pose feeds anim_pose_joint_bytes, which reuses
+// JointPrep topology/inverse-binds to emit GPU-ready joint
+// matrices. The single-clip assets we ship derive idle/run/
+// strafe/back variants from their one clip (mean-damped idle,
+// time-warped + amplitude-boosted run, reversed back); an
+// authored multi-clip bake replaces derivation clip-for-clip
+// through the same AnimClip shape.
+//
+// Rig detection is name-free (the bake drops node names):
+// rest-pose FK over skin joints finds head (highest), feet
+// (lowest pair, toe promoted to ankle), knees/thighs/hips by
+// parentage, spine chain by ancestry, forward from toe
+// offset. Matrix ancestors (CesiumMan Z_UP/Armature) are
+// decomposed, so model space is Y-up for both shipped rigs.
+// A rig that fails detection is valid=false and every IK/look
+// entry point no-ops; blending/root still run.
+namespace atrium
+
+// ---- quaternions (x, y, z, w), Vec<f64> of 4 ----------------
+
+pub fn anim_q_identity() -> Vec<f64> { [0.0, 0.0, 0.0, 1.0] }
+
+pub fn anim_q4(x: f64, y: f64, z: f64, w: f64) -> Vec<f64> {
+    let q = Vec.with_capacity<f64>(4u64)
+    q.push(x); q.push(y); q.push(z); q.push(w)
+    q
+}
+
+// Quaternion at node in a flat 4n array.
+pub fn anim_q_flat(flat: Vec<f64>, node: u64) -> Vec<f64> {
+    anim_q4(flat[node * 4u64], flat[node * 4u64 + 1u64],
+        flat[node * 4u64 + 2u64], flat[node * 4u64 + 3u64])
+}
+
+pub fn anim_q_norm(q: Vec<f64>) -> Vec<f64> {
+    let l = (q[0u64] * q[0u64] + q[1u64] * q[1u64]
+        + q[2u64] * q[2u64] + q[3u64] * q[3u64]).sqrt()
+    if l < 0.0000001 { return anim_q_identity() }
+    [q[0u64] / l, q[1u64] / l, q[2u64] / l, q[3u64] / l]
+}
+
+pub fn anim_q_mul(a: Vec<f64>, b: Vec<f64>) -> Vec<f64> {
+    anim_q_norm([
+        a[3u64] * b[0u64] + a[0u64] * b[3u64]
+            + a[1u64] * b[2u64] - a[2u64] * b[1u64],
+        a[3u64] * b[1u64] - a[0u64] * b[2u64]
+            + a[1u64] * b[3u64] + a[2u64] * b[0u64],
+        a[3u64] * b[2u64] + a[0u64] * b[1u64]
+            - a[1u64] * b[0u64] + a[2u64] * b[3u64],
+        a[3u64] * b[3u64] - a[0u64] * b[0u64]
+            - a[1u64] * b[1u64] - a[2u64] * b[2u64]])
+}
+
+pub fn anim_q_inv(q: Vec<f64>) -> Vec<f64> {
+    let n = anim_q_norm(q)
+    [-n[0u64], -n[1u64], -n[2u64], n[3u64]]
+}
+
+pub fn anim_q_rot(q: Vec<f64>, v: V3) -> V3 {
+    // v + 2 * cross(q.xyz, cross(q.xyz, v) + w * v)
+    let cx = q[1u64] * v.z - q[2u64] * v.y + q[3u64] * v.x
+    let cy = q[2u64] * v.x - q[0u64] * v.z + q[3u64] * v.y
+    let cz = q[0u64] * v.y - q[1u64] * v.x + q[3u64] * v.z
+    v3(v.x + 2.0 * (q[1u64] * cz - q[2u64] * cy),
+       v.y + 2.0 * (q[2u64] * cx - q[0u64] * cz),
+       v.z + 2.0 * (q[0u64] * cy - q[1u64] * cx))
+}
+
+pub fn anim_q_axis(axis: V3, angle: f64) -> Vec<f64> {
+    let a = vnorm(axis)
+    let s = (angle * 0.5).sin()
+    anim_q_norm([a.x * s, a.y * s, a.z * s,
+        (angle * 0.5).cos()])
+}
+
+// Fraction of a rotation from identity (additive weighting,
+// spine distribution). Angle scaled, axis kept.
+pub fn anim_q_frac(q: Vec<f64>, f: f64) -> Vec<f64> {
+    let n = anim_q_norm(q)
+    let w = clampf(if n[3u64] < 0.0 { -n[3u64] }
+        else { n[3u64] }, -1.0, 1.0)
+    let angle = 2.0 * w.acos()
+    let s = (angle * 0.5).sin()
+    if s < 0.000001 || angle < 0.000001 {
+        return anim_q_identity()
+    }
+    let sign = if n[3u64] < 0.0 { -1.0 } else { 1.0 }
+    let axis = v3(sign * n[0u64] / s, sign * n[1u64] / s,
+        sign * n[2u64] / s)
+    anim_q_axis(axis, angle * f)
+}
+
+// Shortest-arc rotation taking unit a to unit b.
+pub fn anim_q_from_to(a: V3, b: V3) -> Vec<f64> {
+    let ua = vnorm(a)
+    let ub = vnorm(b)
+    let d = clampf(vdot(ua, ub), -1.0, 1.0)
+    if d > 0.999999 { return anim_q_identity() }
+    if d < -0.999999 {
+        // Opposite: any perpendicular axis, half turn.
+        let axis = if ua.x.abs() < 0.9 {
+            vcross(ua, v3(1.0, 0.0, 0.0))
+        } else { vcross(ua, v3(0.0, 1.0, 0.0)) }
+        return anim_q_axis(axis, 3.14159265358979)
+    }
+    let c = vcross(ua, ub)
+    anim_q_norm([c.x, c.y, c.z, 1.0 + d])
+}
+
+pub fn anim_q_nlerp(a: Vec<f64>, b: Vec<f64>, f: f64)
+    -> Vec<f64> {
+    let dot = a[0u64] * b[0u64] + a[1u64] * b[1u64]
+        + a[2u64] * b[2u64] + a[3u64] * b[3u64]
+    let sign = if dot < 0.0 { -1.0 } else { 1.0 }
+    anim_q_norm([
+        lerpf(a[0u64], sign * b[0u64], f),
+        lerpf(a[1u64], sign * b[1u64], f),
+        lerpf(a[2u64], sign * b[2u64], f),
+        lerpf(a[3u64], sign * b[3u64], f)])
+}
+
+pub fn anim_wrap_pi(a: f64) -> f64 {
+    let r = a - (a / 6.283185307179586).floor()
+        * 6.283185307179586
+    if r > 3.14159265358979 { r - 6.283185307179586 }
+    else { r }
+}
+
+// ---- pose ----------------------------------------------------
+
+pub struct AnimPose {
+    n: u64
+    t: Vec<f64> // 3n local translations
+    q: Vec<f64> // 4n local rotations
+    s: Vec<f64> // 3n local scales
+}
+
+pub fn anim_pose_new(n: u64) -> AnimPose {
+    let pose = AnimPose {
+        n: n,
+        t: Vec.filled<f64>(n * 3u64, 0.0),
+        q: Vec.filled<f64>(n * 4u64, 0.0),
+        s: Vec.filled<f64>(n * 3u64, 1.0),
+    }
+    for i in 0..n { pose.q[i * 4u64 + 3u64] = 1.0 }
+    pose
+}
+
+pub fn anim_pose_copy(mut dst: AnimPose, src: AnimPose) {
+    let n = std.num.min(dst.n, src.n)
+    for i in 0..(n * 3u64) {
+        dst.t[i] = src.t[i]
+        dst.s[i] = src.s[i]
+    }
+    for i in 0..(n * 4u64) { dst.q[i] = src.q[i] }
+}
+
+pub fn anim_pose_q(pose: AnimPose, node: u64) -> Vec<f64> {
+    [pose.q[node * 4u64], pose.q[node * 4u64 + 1u64],
+     pose.q[node * 4u64 + 2u64], pose.q[node * 4u64 + 3u64]]
+}
+
+pub fn anim_pose_set_q(mut pose: AnimPose, node: u64,
+    q: Vec<f64>) {
+    let l = (q[0u64] * q[0u64] + q[1u64] * q[1u64]
+        + q[2u64] * q[2u64] + q[3u64] * q[3u64]).sqrt()
+    if l < 0.0000001 {
+        pose.q[node * 4u64] = 0.0
+        pose.q[node * 4u64 + 1u64] = 0.0
+        pose.q[node * 4u64 + 2u64] = 0.0
+        pose.q[node * 4u64 + 3u64] = 1.0
+        return
+    }
+    let inv = 1.0 / l
+    for c in 0..4u64 {
+        pose.q[node * 4u64 + c] = q[c] * inv
+    }
+}
+
+pub fn anim_pose_t(pose: AnimPose, node: u64) -> V3 {
+    v3(pose.t[node * 3u64], pose.t[node * 3u64 + 1u64],
+       pose.t[node * 3u64 + 2u64])
+}
+
+// Decompose a rest matrix node into TRS (orthonormal part;
+// scale = column lengths, sign folded into rotation when the
+// determinant is negative, as in glTF matrix nodes).
+fn anim_mat_trs(m: Mat4) -> (V3, Vec<f64>, V3) {
+    let sx = (m.m[0u64] * m.m[0u64] + m.m[1u64] * m.m[1u64]
+        + m.m[2u64] * m.m[2u64]).sqrt()
+    let sy = (m.m[4u64] * m.m[4u64] + m.m[5u64] * m.m[5u64]
+        + m.m[6u64] * m.m[6u64]).sqrt()
+    let sz = (m.m[8u64] * m.m[8u64] + m.m[9u64] * m.m[9u64]
+        + m.m[10u64] * m.m[10u64]).sqrt()
+    let det = m.m[0u64] * (m.m[5u64] * m.m[10u64]
+            - m.m[6u64] * m.m[9u64])
+        - m.m[4u64] * (m.m[1u64] * m.m[10u64]
+            - m.m[2u64] * m.m[9u64])
+        + m.m[8u64] * (m.m[1u64] * m.m[6u64]
+            - m.m[2u64] * m.m[5u64])
+    let flip = if det < 0.0 { -1.0 } else { 1.0 }
+    let ix = if sx > 0.000001 { flip / sx } else { 0.0 }
+    let iy = if sy > 0.000001 { 1.0 / sy } else { 0.0 }
+    let iz = if sz > 0.000001 { 1.0 / sz } else { 0.0 }
+    // Rotation entries r[row][col], column-major source.
+    let r00 = m.m[0u64] * ix; let r10 = m.m[1u64] * ix
+    let r20 = m.m[2u64] * ix
+    let r01 = m.m[4u64] * iy; let r11 = m.m[5u64] * iy
+    let r21 = m.m[6u64] * iy
+    let r02 = m.m[8u64] * iz; let r12 = m.m[9u64] * iz
+    let r22 = m.m[10u64] * iz
+    let trace = r00 + r11 + r22
+    let q = if trace > 0.0 {
+        let s = (trace + 1.0).sqrt() * 2.0
+        anim_q4((r21 - r12) / s, (r02 - r20) / s,
+            (r10 - r01) / s, 0.25 * s)
+    } else if r00 > r11 && r00 > r22 {
+        let s = (1.0 + r00 - r11 - r22).sqrt() * 2.0
+        anim_q4(0.25 * s, (r01 + r10) / s,
+            (r02 + r20) / s, (r21 - r12) / s)
+    } else if r11 > r22 {
+        let s = (1.0 + r11 - r00 - r22).sqrt() * 2.0
+        anim_q4((r01 + r10) / s, 0.25 * s,
+            (r12 + r21) / s, (r02 - r20) / s)
+    } else {
+        let s = (1.0 + r22 - r00 - r11).sqrt() * 2.0
+        anim_q4((r02 + r20) / s, (r12 + r21) / s,
+            0.25 * s, (r10 - r01) / s)
+    }
+    (v3(m.m[12u64], m.m[13u64], m.m[14u64]),
+     anim_q_norm(q),
+     v3(sx * flip, sy, sz))
+}
+
+// Rest pose of a model (matrix nodes decomposed).
+pub fn anim_rest_pose(model: GltfModel) -> AnimPose {
+    let n = model.nodes.len()
+    let pose = anim_pose_new(n)
+    for i in 0..n {
+        let node = model.nodes[i]
+        if node.has_matrix {
+            let (t, q, s) = anim_mat_trs(node.rest_matrix)
+            pose.t[i * 3u64] = t.x
+            pose.t[i * 3u64 + 1u64] = t.y
+            pose.t[i * 3u64 + 2u64] = t.z
+            anim_pose_set_q(mut pose, i, q)
+            pose.s[i * 3u64] = s.x
+            pose.s[i * 3u64 + 1u64] = s.y
+            pose.s[i * 3u64 + 2u64] = s.z
+        } else {
+            pose.t[i * 3u64] = node.rest_t.x
+            pose.t[i * 3u64 + 1u64] = node.rest_t.y
+            pose.t[i * 3u64 + 2u64] = node.rest_t.z
+            let q = Vec.filled<f64>(4u64, 0.0)
+            for c in 0..4u64 {
+                q[c] = if c < node.rest_q.len() {
+                    node.rest_q[c]
+                } else if c == 3u64 { 1.0 } else { 0.0 }
+            }
+            anim_pose_set_q(mut pose, i, q)
+            pose.s[i * 3u64] = node.rest_s.x
+            pose.s[i * 3u64 + 1u64] = node.rest_s.y
+            pose.s[i * 3u64 + 2u64] = node.rest_s.z
+        }
+    }
+    pose
+}
+
+// ---- rig -----------------------------------------------------
+
+pub struct AnimRig {
+    valid: bool
+    n: u64
+    parent: Vec<i64>
+    order: Vec<u64> // parents first
+    rest: AnimPose
+    rest_pos: Vec<V3> // model-space rest world positions
+    root: u64    // root-motion node (top skin ancestor of hips)
+    hips: u64
+    head: u64
+    neck: u64
+    spine: Vec<u64> // hips .. head, in that order
+    thigh_l: u64
+    knee_l: u64
+    ankle_l: u64
+    toe_l: u64
+    thigh_r: u64
+    knee_r: u64
+    ankle_r: u64
+    toe_r: u64
+    leg_len_l: f64
+    leg_len_r: f64
+    height: f64 // head-to-ankle rest extent, model units
+    forward: V3 // model-space facing, horizontal unit
+    right: V3
+    upper_mask: Vec<f64> // per node, additive upper-body mask
+}
+
+// Forward kinematics: model-space position + world quaternion
+// per node. Parent scale is assumed ~1 (true for both shipped
+// rigs and for glTF humanoids generally); local scale still
+// reaches the joint matrices through anim_pose_joint_bytes.
+pub fn anim_fk(rig: AnimRig, pose: AnimPose,
+    mut pos: Vec<V3>, mut wq: Vec<f64>) {
+    for i in rig.order {
+        let lx = pose.q[i * 4u64]
+        let ly = pose.q[i * 4u64 + 1u64]
+        let lz = pose.q[i * 4u64 + 2u64]
+        let lw = pose.q[i * 4u64 + 3u64]
+        let tx = pose.t[i * 3u64]
+        let ty = pose.t[i * 3u64 + 1u64]
+        let tz = pose.t[i * 3u64 + 2u64]
+        let p = rig.parent[i]
+        if p < 0i64 {
+            pos[i] = v3(tx, ty, tz)
+            let l = (lx * lx + ly * ly + lz * lz
+                + lw * lw).sqrt()
+            let inv = if l > 0.0000001 { 1.0 / l }
+                else { 0.0 }
+            wq[i * 4u64] = lx * inv
+            wq[i * 4u64 + 1u64] = ly * inv
+            wq[i * 4u64 + 2u64] = lz * inv
+            wq[i * 4u64 + 3u64] = if l > 0.0000001 {
+                lw * inv } else { 1.0 }
+        } else {
+            let pu = p.to_u64()
+            let px = wq[pu * 4u64]
+            let py = wq[pu * 4u64 + 1u64]
+            let pz = wq[pu * 4u64 + 2u64]
+            let pw = wq[pu * 4u64 + 3u64]
+            // Rotate local translation by parent world quat.
+            let cx = py * tz - pz * ty + pw * tx
+            let cy = pz * tx - px * tz + pw * ty
+            let cz = px * ty - py * tx + pw * tz
+            pos[i] = v3(
+                pos[pu].x + tx + 2.0 * (py * cz - pz * cy),
+                pos[pu].y + ty + 2.0 * (pz * cx - px * cz),
+                pos[pu].z + tz + 2.0 * (px * cy - py * cx))
+            // World quat = parent * local, normalised.
+            let qx = pw * lx + px * lw + py * lz - pz * ly
+            let qy = pw * ly - px * lz + py * lw + pz * lx
+            let qz = pw * lz + px * ly - py * lx + pz * lw
+            let qw = pw * lw - px * lx - py * ly - pz * lz
+            let l = (qx * qx + qy * qy + qz * qz
+                + qw * qw).sqrt()
+            let inv = if l > 0.0000001 { 1.0 / l }
+                else { 0.0 }
+            wq[i * 4u64] = qx * inv
+            wq[i * 4u64 + 1u64] = qy * inv
+            wq[i * 4u64 + 2u64] = qz * inv
+            wq[i * 4u64 + 3u64] = if l > 0.0000001 {
+                qw * inv } else { 1.0 }
+        }
+    }
+}
+
+pub fn anim_fk_new(rig: AnimRig, pose: AnimPose)
+    -> (Vec<V3>, Vec<f64>) {
+    let pos = Vec.filled<V3>(rig.n, v3(0.0, 0.0, 0.0))
+    let wq = Vec.filled<f64>(rig.n * 4u64, 0.0)
+    for i in 0..rig.n { wq[i * 4u64 + 3u64] = 1.0 }
+    anim_fk(rig, pose, mut pos, mut wq)
+    (pos, wq)
+}
+
+fn anim_is_ancestor(rig: AnimRig, anc: u64, node: u64) -> bool {
+    let cur = node
+    while true {
+        if cur == anc { return true }
+        let p = rig.parent[cur]
+        if p < 0i64 { return false }
+        cur = p.to_u64()
+    }
+    false
+}
+
+pub fn anim_rig_new(model: GltfModel) -> AnimRig {
+    let n = model.nodes.len()
+    let rest = anim_rest_pose(model)
+    let parent = Vec.with_capacity<i64>(n)
+    for node in model.nodes { parent.push(node.parent) }
+    // Topological order (parents first), same fixpoint as
+    // joints.blood; cycle/missing-parent nodes append last.
+    let order = Vec.new<u64>()
+    let done = Vec.filled<bool>(n, false)
+    let remaining = n
+    while remaining > 0u64 {
+        let progressed = false
+        for i in 0..n {
+            if done[i] { continue }
+            let p = parent[i]
+            if p < 0i64 || (p.to_u64() < n && done[p.to_u64()]) {
+                done[i] = true
+                order.push(i)
+                remaining = remaining - 1u64
+                progressed = true
+            }
+        }
+        if !progressed { break }
+    }
+    for i in 0..n {
+        if !done[i] { order.push(i) }
+    }
+    let rig = AnimRig {
+        valid: false, n: n, parent: parent, order: order,
+        rest: rest,
+        rest_pos: Vec.filled<V3>(n, v3(0.0, 0.0, 0.0)),
+        root: 0u64, hips: 0u64, head: 0u64, neck: 0u64,
+        spine: Vec.new<u64>(),
+        thigh_l: 0u64, knee_l: 0u64, ankle_l: 0u64,
+        toe_l: 0u64, thigh_r: 0u64, knee_r: 0u64,
+        ankle_r: 0u64, toe_r: 0u64,
+        leg_len_l: 0.0, leg_len_r: 0.0, height: 0.0,
+        forward: v3(0.0, 0.0, 1.0), right: v3(1.0, 0.0, 0.0),
+        upper_mask: Vec.filled<f64>(n, 0.0),
+    }
+    if n == 0u64 || model.skin_joints.is_empty() {
+        return rig
+    }
+    let (rest_pos, _wq) = anim_fk_new(rig, rig.rest)
+    rig.rest_pos = rest_pos
+    // Skin-joint height extent + head (highest skin joint).
+    let min_y: f64 = 1000000.0
+    let max_y: f64 = -1000000.0
+    let head: u64 = model.skin_joints[0u64]
+    for j in model.skin_joints {
+        if j >= n { continue }
+        let y = rig.rest_pos[j].y
+        if y < min_y { min_y = y }
+        if y > max_y { max_y = y; head = j }
+    }
+    let height = max_y - min_y
+    if height < 0.1 { return rig }
+    rig.height = height
+    rig.head = head
+    // Feet: lowest skin joint, then lowest on the other side
+    // of the lateral (X) centre with real separation. Origin
+    // root joints (MPFB Root at 0,0,0, a skin joint) are not
+    // feet: candidates need lateral offset from the head
+    // centre line and a parent chain (ankle/knee above).
+    let centre_x = rig.rest_pos[head].x
+    let toe_a: u64 = model.skin_joints[0u64]
+    let best_a: f64 = 1000000.0
+    for j in model.skin_joints {
+        if j >= n { continue }
+        if (rig.rest_pos[j].x - centre_x).abs()
+            < height * 0.03 { continue }
+        if rig.parent[j] < 0i64 { continue }
+        if rig.rest_pos[j].y < best_a {
+            best_a = rig.rest_pos[j].y
+            toe_a = j
+        }
+    }
+    let toe_b: u64 = toe_a
+    let best_b: f64 = 1000000.0
+    for j in model.skin_joints {
+        if j >= n || j == toe_a { continue }
+        if (rig.rest_pos[j].x - centre_x).abs()
+            < height * 0.03 { continue }
+        if rig.parent[j] < 0i64 { continue }
+        let sep = (rig.rest_pos[j].x
+            - rig.rest_pos[toe_a].x).abs()
+        if sep < height * 0.06 { continue }
+        if rig.rest_pos[j].y < best_b {
+            best_b = rig.rest_pos[j].y
+            toe_b = j
+        }
+    }
+    if toe_b == toe_a { return rig }
+    // Left = +X side in model space (both shipped rigs).
+    let (toe_l, toe_r) = if rig.rest_pos[toe_a].x
+        >= rig.rest_pos[toe_b].x {
+        (toe_a, toe_b)
+    } else { (toe_b, toe_a) }
+    rig.toe_l = toe_l
+    rig.toe_r = toe_r
+    // Ankle = toe's parent when that parent is itself low
+    // (ball/toe joint); otherwise the lowest joint is ankle.
+    let ankle_of = toe_l
+    rig.ankle_l = anim_ankle_of(rig, toe_l)
+    rig.ankle_r = anim_ankle_of(rig, toe_r)
+    let _ = ankle_of
+    if rig.parent[rig.ankle_l] < 0i64
+        || rig.parent[rig.ankle_r] < 0i64 {
+        return rig
+    }
+    rig.knee_l = rig.parent[rig.ankle_l].to_u64()
+    rig.knee_r = rig.parent[rig.ankle_r].to_u64()
+    if rig.parent[rig.knee_l] < 0i64
+        || rig.parent[rig.knee_r] < 0i64 {
+        return rig
+    }
+    rig.thigh_l = rig.parent[rig.knee_l].to_u64()
+    rig.thigh_r = rig.parent[rig.knee_r].to_u64()
+    if rig.parent[rig.thigh_l] < 0i64 {
+        return rig
+    }
+    rig.hips = rig.parent[rig.thigh_l].to_u64()
+    rig.leg_len_l = vlen(vsub(rig.rest_pos[rig.knee_l],
+            rig.rest_pos[rig.thigh_l]))
+        + vlen(vsub(rig.rest_pos[rig.ankle_l],
+            rig.rest_pos[rig.knee_l]))
+    rig.leg_len_r = vlen(vsub(rig.rest_pos[rig.knee_r],
+            rig.rest_pos[rig.thigh_r]))
+        + vlen(vsub(rig.rest_pos[rig.ankle_r],
+            rig.rest_pos[rig.knee_r]))
+    if rig.leg_len_l < height * 0.2
+        || rig.leg_len_r < height * 0.2 {
+        return rig
+    }
+    // Spine chain hips..head by ancestry; neck = head parent.
+    if !anim_is_ancestor(rig, rig.hips, rig.head) {
+        return rig
+    }
+    let chain = Vec.new<u64>()
+    let cur = rig.head
+    while true {
+        chain.push(cur)
+        if cur == rig.hips { break }
+        let p = rig.parent[cur]
+        if p < 0i64 { break }
+        cur = p.to_u64()
+    }
+    // Reverse into hips..head order.
+    let spine = Vec.new<u64>()
+    let ci = chain.len()
+    while ci > 0u64 {
+        ci = ci - 1u64
+        spine.push(chain[ci])
+    }
+    rig.spine = spine
+    rig.neck = if rig.parent[rig.head] >= 0i64 {
+        rig.parent[rig.head].to_u64()
+    } else { rig.head }
+    // Root-motion node: highest skin-joint ancestor of hips
+    // (MPFB Root above pelvis; CesiumMan hips themselves).
+    let is_skin = Vec.filled<bool>(n, false)
+    for j in model.skin_joints {
+        if j < n { is_skin[j] = true }
+    }
+    let root = rig.hips
+    let cur2 = rig.hips
+    while rig.parent[cur2] >= 0i64 {
+        let p = rig.parent[cur2].to_u64()
+        if is_skin[p] { root = p }
+        cur2 = p
+    }
+    rig.root = root
+    // Forward from toe offset (horizontal), right = up x fwd.
+    let fwd_l = vsub(rig.rest_pos[rig.toe_l],
+        rig.rest_pos[rig.ankle_l])
+    let fwd_r = vsub(rig.rest_pos[rig.toe_r],
+        rig.rest_pos[rig.ankle_r])
+    let fwd = v3(fwd_l.x + fwd_r.x, 0.0, fwd_l.z + fwd_r.z)
+    if vlen(fwd) > 0.001 {
+        rig.forward = vnorm(fwd)
+    }
+    rig.right = vnorm(vcross(v3(0.0, 1.0, 0.0), rig.forward))
+    // Upper-body mask: spine chain ramps up, head/neck full,
+    // other descendants of the chest (arms) partial, legs 0.
+    let chest = if rig.spine.len() > 2u64 {
+        rig.spine[rig.spine.len() - 3u64]
+    } else { rig.hips }
+    for i in 0..n {
+        if i == rig.thigh_l || i == rig.thigh_r
+            || anim_is_ancestor(rig, rig.thigh_l, i)
+            || anim_is_ancestor(rig, rig.thigh_r, i) {
+            rig.upper_mask[i] = 0.0
+        } else if i == rig.head {
+            rig.upper_mask[i] = 1.0
+        } else if i == rig.neck {
+            rig.upper_mask[i] = 0.85
+        } else if anim_is_ancestor(rig, chest, i) {
+            rig.upper_mask[i] = 0.55
+        }
+    }
+    for k in 0..rig.spine.len() {
+        let node = rig.spine[k]
+        if node == rig.head || node == rig.neck { continue }
+        let f = if rig.spine.len() > 1u64 {
+            k.to_f64() / (rig.spine.len() - 1u64).to_f64()
+        } else { 0.0 }
+        rig.upper_mask[node] = 0.15 + 0.45 * f
+    }
+    rig.upper_mask[rig.hips] = 0.0
+    rig.valid = true
+    rig
+}
+
+fn anim_ankle_of(rig: AnimRig, toe: u64) -> u64 {
+    let p = rig.parent[toe]
+    if p < 0i64 { return toe }
+    let pu = p.to_u64()
+    // Parent low + toe clearly below parent => toe is ball.
+    if rig.rest_pos[pu].y - rig.rest_pos[toe].y
+            > rig.height * 0.01
+        && rig.rest_pos[pu].y < rig.height * 0.18 {
+        return pu
+    }
+    toe
+}
+
+// ---- clips ---------------------------------------------------
+// Flat channels (path 0 translation, 1 rotation, 2 scale),
+// binary-searched keys. Root track is model-space positions
+// over the cycle; root_in_pose marks tracks extracted from an
+// authored root channel (pose travel is stripped on sample),
+// versus authored stride metadata on an in-place clip (pose
+// already in place, track drives actor/phase accounting).
+
+pub struct AnimClip {
+    name: str
+    duration: f64
+    speed: f64     // authored ground speed, m/s visual
+    stride: f64    // model units per cycle
+    phase_mode: u64 // 0 loco phase, 1 wall-clock (idle)
+    blend_x: f64   // 2D node: right speed m/s
+    blend_y: f64   // 2D node: forward speed m/s
+    chan_node: Vec<u64>
+    chan_path: Vec<u64>
+    chan_start: Vec<u64>
+    chan_vstart: Vec<u64>
+    chan_keys: Vec<u64>
+    chan_times: Vec<f64>
+    chan_values: Vec<f64>
+    root_times: Vec<f64>
+    root_pos: Vec<f64> // 3 per key, model space
+    root_in_pose: bool
+}
+
+pub fn anim_channels_clone(channels: Vec<GltfChannel>)
+    -> Vec<GltfChannel> {
+    let out = Vec.new<GltfChannel>()
+    for ch in channels {
+        out.push(GltfChannel {
+            node: ch.node, path: ch.path.clone(),
+            times: ch.times.clone(),
+            values: ch.values.clone(), comps: ch.comps })
+    }
+    out
+}
+
+pub fn anim_clip_build(name: str,
+    channels: Vec<GltfChannel>, duration: f64, speed: f64,
+    stride: f64, phase_mode: u64, blend_x: f64, blend_y: f64,
+    root_times: Vec<f64>, root_pos: Vec<f64>,
+    root_in_pose: bool, node_count: u64) -> AnimClip {
+    let clip = AnimClip {
+        name: name.clone(), duration: duration, speed: speed,
+        stride: stride, phase_mode: phase_mode,
+        blend_x: blend_x, blend_y: blend_y,
+        chan_node: Vec.new<u64>(), chan_path: Vec.new<u64>(),
+        chan_start: Vec.new<u64>(),
+        chan_vstart: Vec.new<u64>(),
+        chan_keys: Vec.new<u64>(),
+        chan_times: Vec.new<f64>(),
+        chan_values: Vec.new<f64>(),
+        root_times: root_times.clone(),
+        root_pos: root_pos.clone(),
+        root_in_pose: root_in_pose,
+    }
+    for ch in channels {
+        let path = if ch.path == "translation" { 0u64 }
+            else if ch.path == "rotation" { 1u64 }
+            else if ch.path == "scale" { 2u64 }
+            else { 3u64 }
+        let comps = if path == 1u64 { 4u64 } else { 3u64 }
+        if path == 3u64 || ch.node >= node_count
+            || ch.comps != comps || ch.times.is_empty()
+            || ch.values.len() < ch.times.len() * comps {
+            continue
+        }
+        clip.chan_node.push(ch.node)
+        clip.chan_path.push(path)
+        clip.chan_start.push(clip.chan_times.len())
+        clip.chan_vstart.push(clip.chan_values.len())
+        clip.chan_keys.push(ch.times.len())
+        for t in ch.times { clip.chan_times.push(t) }
+        for k in 0..(ch.times.len() * comps) {
+            clip.chan_values.push(ch.values[k])
+        }
+    }
+    clip
+}
+
+// Root track extracted from the root node's translation
+// channel, transformed to model space by the parent rest
+// rotation. Returns (times, pos, travel) where travel is the
+// horizontal start->end distance in model units.
+pub fn anim_extract_root_track(model: GltfModel, rig: AnimRig)
+    -> (Vec<f64>, Vec<f64>, f64) {
+    let times = Vec.new<f64>()
+    let pos = Vec.new<f64>()
+    let rest_root = rig.rest_pos[rig.root]
+    // Parent rest world quaternion.
+    let (_p, wq) = anim_fk_new(rig, rig.rest)
+    let parent_q = if rig.parent[rig.root] >= 0i64 {
+        let pu = rig.parent[rig.root].to_u64()
+        anim_q_flat(wq, pu)
+    } else { anim_q_identity() }
+    for ch in model.channels {
+        if ch.node != rig.root || ch.path != "translation"
+            || ch.comps != 3u64 || ch.times.is_empty() {
+            continue
+        }
+        let parent_pos = if rig.parent[rig.root] >= 0i64 {
+            rig.rest_pos[rig.parent[rig.root].to_u64()]
+        } else { v3(0.0, 0.0, 0.0) }
+        for k in 0..ch.times.len() {
+            let local = v3(ch.values[k * 3u64],
+                ch.values[k * 3u64 + 1u64],
+                ch.values[k * 3u64 + 2u64])
+            let world = vadd(parent_pos,
+                anim_q_rot(parent_q, local))
+            times.push(ch.times[k])
+            pos.push(world.x); pos.push(world.y)
+            pos.push(world.z)
+        }
+        break
+    }
+    if times.is_empty() {
+        times.push(0.0)
+        times.push(if model.duration > 0.0 {
+            model.duration } else { 1.0 })
+        pos.push(rest_root.x); pos.push(rest_root.y)
+        pos.push(rest_root.z)
+        pos.push(rest_root.x); pos.push(rest_root.y)
+        pos.push(rest_root.z)
+        return (times, pos, 0.0)
+    }
+    let last = times.len() - 1u64
+    let dx = pos[last * 3u64] - pos[0u64]
+    let dz = pos[last * 3u64 + 2u64] - pos[2u64]
+    (times, pos, (dx * dx + dz * dz).sqrt())
+}
+
+// Sample root track at cycle fraction 0..1 (lerp, clamped).
+pub fn anim_root_pos_at(clip: AnimClip, frac: f64) -> V3 {
+    let keys = clip.root_times.len()
+    if keys == 0u64 || clip.root_pos.len() < 3u64 {
+        return v3(0.0, 0.0, 0.0)
+    }
+    if keys == 1u64 {
+        return v3(clip.root_pos[0u64], clip.root_pos[1u64],
+            clip.root_pos[2u64])
+    }
+    let t = clampf(frac, 0.0, 1.0) * clip.duration
+    let i: u64 = 0
+    while i + 2u64 < keys && clip.root_times[i + 1u64] < t {
+        i = i + 1u64
+    }
+    let t0 = clip.root_times[i]
+    let t1 = clip.root_times[i + 1u64]
+    let f = if t1 > t0 {
+        clampf((t - t0) / (t1 - t0), 0.0, 1.0)
+    } else { 0.0 }
+    v3(lerpf(clip.root_pos[i * 3u64],
+            clip.root_pos[(i + 1u64) * 3u64], f),
+       lerpf(clip.root_pos[i * 3u64 + 1u64],
+            clip.root_pos[(i + 1u64) * 3u64 + 1u64], f),
+       lerpf(clip.root_pos[i * 3u64 + 2u64],
+            clip.root_pos[(i + 1u64) * 3u64 + 2u64], f))
+}
+
+// Root displacement between unwrapped cycle phases p0 -> p1,
+// loop wraps included. Model space.
+pub fn anim_root_delta(clip: AnimClip, p0: f64, p1: f64) -> V3 {
+    if clip.phase_mode == 1u64 {
+        return v3(0.0, 0.0, 0.0)
+    }
+    let cycle = vsub(anim_root_pos_at(clip, 1.0),
+        anim_root_pos_at(clip, 0.0))
+    let f0 = p0 - p0.floor()
+    let f1 = p1 - p1.floor()
+    let wraps = (p1.floor() - p0.floor())
+    let base = vsub(anim_root_pos_at(clip, f1),
+        anim_root_pos_at(clip, f0))
+    vadd(base, vscale(cycle, wraps))
+}
+
+// Apply a root delta (actor-local: x right, y up, z forward,
+// visual metres) to a world position given facing basis.
+pub fn anim_root_apply(pos: V3, forward: V3, right: V3,
+    delta: V3) -> V3 {
+    v3(pos.x + right.x * delta.x + forward.x * delta.z,
+       pos.y + delta.y,
+       pos.z + right.z * delta.x + forward.z * delta.z)
+}
+
+// ---- channel transforms for single-clip derivation ----------
+
+fn anim_chan_mean(ch: GltfChannel) -> Vec<f64> {
+    let keys = ch.times.len()
+    let mean = Vec.filled<f64>(ch.comps, 0.0)
+    if keys == 0u64 { return mean }
+    if ch.comps == 4u64 {
+        // Hemisphere-aligned average.
+        let ref_q = [ch.values[0u64], ch.values[1u64],
+            ch.values[2u64], ch.values[3u64]]
+        for k in 0..keys {
+            let dot = ref_q[0u64] * ch.values[k * 4u64]
+                + ref_q[1u64] * ch.values[k * 4u64 + 1u64]
+                + ref_q[2u64] * ch.values[k * 4u64 + 2u64]
+                + ref_q[3u64] * ch.values[k * 4u64 + 3u64]
+            let sign = if dot < 0.0 { -1.0 } else { 1.0 }
+            for c in 0..4u64 {
+                mean[c] = mean[c]
+                    + sign * ch.values[k * 4u64 + c]
+            }
+        }
+        return anim_q_norm(mean)
+    }
+    for k in 0..keys {
+        for c in 0..ch.comps {
+            mean[c] = mean[c] + ch.values[k * ch.comps + c]
+        }
+    }
+    for c in 0..ch.comps {
+        mean[c] = mean[c] / keys.to_f64()
+    }
+    mean
+}
+
+// Scale motion amplitude around each channel's cycle mean:
+// f < 1 damps toward the mean pose (idle), f > 1 boosts
+// (run). Quaternion deltas are angle-scaled, not lerped raw.
+pub fn anim_channels_amplitude(channels: Vec<GltfChannel>,
+    f: f64) -> Vec<GltfChannel> {
+    let out = anim_channels_clone(channels)
+    for ci in 0..out.len() {
+        let ch = out[ci].clone()
+        let mean = anim_chan_mean(ch)
+        let keys = ch.times.len()
+        if ch.comps == 4u64 {
+            let mean_inv = anim_q_inv(mean)
+            for k in 0..keys {
+                let q = anim_q4(ch.values[k * 4u64],
+                    ch.values[k * 4u64 + 1u64],
+                    ch.values[k * 4u64 + 2u64],
+                    ch.values[k * 4u64 + 3u64])
+                let delta = anim_q_mul(q, mean_inv)
+                let scaled = anim_q_mul(
+                    anim_q_frac(delta, f), mean)
+                for c in 0..4u64 {
+                    out[ci].values[k * 4u64 + c] = scaled[c]
+                }
+            }
+        } else {
+            for k in 0..keys {
+                for c in 0..ch.comps {
+                    let at = k * ch.comps + c
+                    out[ci].values[at] = mean[c]
+                        + (out[ci].values[at] - mean[c]) * f
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn anim_channels_timescale(channels: Vec<GltfChannel>,
+    k: f64) -> Vec<GltfChannel> {
+    let out = anim_channels_clone(channels)
+    for ci in 0..out.len() {
+        for i in 0..out[ci].times.len() {
+            out[ci].times[i] = out[ci].times[i] * k
+        }
+    }
+    out
+}
+
+// Reverse a clip in time (backwards locomotion from a
+// forward cycle: leg swing runs the other way).
+pub fn anim_channels_reverse(channels: Vec<GltfChannel>,
+    duration: f64) -> Vec<GltfChannel> {
+    let out = Vec.new<GltfChannel>()
+    for ch in channels {
+        let keys = ch.times.len()
+        let times = Vec.with_capacity<f64>(keys)
+        let values = Vec.with_capacity<f64>(
+            keys * ch.comps)
+        let k = keys
+        while k > 0u64 {
+            k = k - 1u64
+            times.push(duration - ch.times[k])
+            for c in 0..ch.comps {
+                values.push(ch.values[k * ch.comps + c])
+            }
+        }
+        out.push(GltfChannel {
+            node: ch.node, path: ch.path.clone(), times: times,
+            values: values, comps: ch.comps })
+    }
+    out
+}
+
+// Locomotion set derived from the model's single clip.
+// place_scale converts model units to visual metres (the
+// character_place scale), so authored speeds/strides match
+// what is drawn. Clip order: idle, walk, run, strafe_l,
+// strafe_r, back. Speeds are the blend-node ground speeds.
+pub const ANIM_WALK_SPEED: f64 = 1.45
+pub const ANIM_RUN_SPEED: f64 = 4.2
+pub const ANIM_STRAFE_SPEED: f64 = 1.3
+pub const ANIM_BACK_SPEED: f64 = 1.1
+
+pub fn anim_loco_clips(model: GltfModel, rig: AnimRig,
+    place_scale: f64) -> Vec<AnimClip> {
+    let clips = Vec.new<AnimClip>()
+    let n = model.nodes.len()
+    let dur = if model.duration > 0.01 {
+        model.duration } else { 1.0 }
+    let scale = if place_scale > 0.01 { place_scale }
+        else { 1.0 }
+    let rest_root = if rig.n > 0u64 {
+        rig.rest_pos[rig.root]
+    } else { v3(0.0, 0.0, 0.0) }
+    let (track_times, track_pos, travel) =
+        anim_extract_root_track(model, rig)
+    let authored_root = travel > rig.height * 0.05
+        && rig.valid
+    // Idle: mean-damped cycle stretched to a breath period.
+    let idle_dur = 2.6
+    let idle_ch = anim_channels_timescale(
+        anim_channels_amplitude(model.channels, 0.12),
+        idle_dur / dur)
+    clips.push(anim_clip_build("idle", idle_ch, idle_dur,
+        0.0, 0.0, 1u64, 0.0, 0.0,
+        [0.0f64, idle_dur],
+        [rest_root.x, rest_root.y, rest_root.z,
+         rest_root.x, rest_root.y, rest_root.z],
+        false, n))
+    // Walk: the clip as authored. Root track is the extracted
+    // channel when it travels, else authored stride metadata.
+    let walk_stride = ANIM_WALK_SPEED * dur / scale
+    let w_times = track_times
+    let w_pos = track_pos
+    let w_in_pose = authored_root
+    if !authored_root {
+        let end = vadd(rest_root,
+            vscale(rig.forward, walk_stride))
+        w_times = Vec.new<f64>()
+        w_times.push(0.0); w_times.push(dur)
+        w_pos = Vec.new<f64>()
+        w_pos.push(rest_root.x); w_pos.push(rest_root.y)
+        w_pos.push(rest_root.z)
+        w_pos.push(end.x); w_pos.push(end.y)
+        w_pos.push(end.z)
+    }
+    clips.push(anim_clip_build("walk",
+        anim_channels_clone(model.channels), dur,
+        ANIM_WALK_SPEED, walk_stride, 0u64, 0.0,
+        ANIM_WALK_SPEED, w_times, w_pos, w_in_pose, n))
+    // Run: faster cycle, boosted amplitude.
+    let run_dur = dur * 0.62
+    let run_stride = ANIM_RUN_SPEED * run_dur / scale
+    let run_end = vadd(rest_root,
+        vscale(rig.forward, run_stride))
+    clips.push(anim_clip_build("run",
+        anim_channels_timescale(
+            anim_channels_amplitude(model.channels, 1.22),
+            0.62),
+        run_dur, ANIM_RUN_SPEED, run_stride, 0u64, 0.0,
+        ANIM_RUN_SPEED, [0.0f64, run_dur],
+        [rest_root.x, rest_root.y, rest_root.z,
+         run_end.x, run_end.y, run_end.z], false, n))
+    // Strafe: same leg cycle, lateral root track; the body
+    // facing vs velocity split is what reads as strafing.
+    for side in 0..2u64 {
+        let sign = if side == 0u64 { -1.0 } else { 1.0 }
+        let stride = ANIM_STRAFE_SPEED * dur / scale
+        let end = vadd(rest_root,
+            vscale(rig.right, sign * stride))
+        clips.push(anim_clip_build(
+            if side == 0u64 { "strafe_l" } else { "strafe_r" },
+            anim_channels_clone(model.channels), dur,
+            ANIM_STRAFE_SPEED, stride, 0u64,
+            sign * ANIM_STRAFE_SPEED, 0.0, [0.0f64, dur],
+            [rest_root.x, rest_root.y, rest_root.z,
+             end.x, end.y, end.z], false, n))
+    }
+    // Back: time-reversed cycle, backward root track.
+    let back_stride = ANIM_BACK_SPEED * dur / scale
+    let back_end = vadd(rest_root,
+        vscale(rig.forward, -back_stride))
+    clips.push(anim_clip_build("back",
+        anim_channels_reverse(model.channels, dur), dur,
+        ANIM_BACK_SPEED, back_stride, 0u64, 0.0,
+        -ANIM_BACK_SPEED, [0.0f64, dur],
+        [rest_root.x, rest_root.y, rest_root.z,
+         back_end.x, back_end.y, back_end.z], false, n))
+    clips
+}
+
+// ---- blend trees ---------------------------------------------
+
+// 1D speed blend over sorted node speeds: hat weights,
+// clamped at the ends, always summing to 1.
+pub fn anim_blend1d(nodes: Vec<f64>, speed: f64) -> Vec<f64> {
+    let out = Vec.filled<f64>(nodes.len(), 0.0)
+    if nodes.is_empty() { return out }
+    if nodes.len() == 1u64 || speed <= nodes[0u64] {
+        out[0u64] = 1.0
+        return out
+    }
+    let last = nodes.len() - 1u64
+    if speed >= nodes[last] {
+        out[last] = 1.0
+        return out
+    }
+    for i in 0..last {
+        if speed >= nodes[i] && speed <= nodes[i + 1u64] {
+            let span = nodes[i + 1u64] - nodes[i]
+            let f = if span > 0.000001 {
+                (speed - nodes[i]) / span
+            } else { 0.0 }
+            out[i] = 1.0 - f
+            out[i + 1u64] = f
+            return out
+        }
+    }
+    out[last] = 1.0
+    out
+}
+
+// 2D direction blend (gradient-band interpolation): local
+// support, exact at nodes, linear between neighbours,
+// weights normalised to sum 1. x = right speed, y = forward.
+pub fn anim_blend2d(xs: Vec<f64>, ys: Vec<f64>,
+    x: f64, y: f64) -> Vec<f64> {
+    let count = std.num.min(xs.len(), ys.len())
+    let out = Vec.filled<f64>(count, 0.0)
+    if count == 0u64 { return out }
+    if count == 1u64 {
+        out[0u64] = 1.0
+        return out
+    }
+    let total: f64 = 0.0
+    for i in 0..count {
+        let w: f64 = 1.0
+        for j in 0..count {
+            if j == i { continue }
+            let dx = xs[i] - xs[j]
+            let dy = ys[i] - ys[j]
+            let denom = dx * dx + dy * dy
+            if denom < 0.000001 { continue }
+            let band = ((x - xs[j]) * dx + (y - ys[j]) * dy)
+                / denom
+            w = std.num.min(w, clampf(band, 0.0, 1.0))
+        }
+        out[i] = w
+        total = total + w
+    }
+    if total < 0.000001 {
+        // Far outside the node hull: nearest node wins.
+        let best: u64 = 0
+        let best_d: f64 = 1000000000.0
+        for i in 0..count {
+            let dx = x - xs[i]
+            let dy = y - ys[i]
+            let d = dx * dx + dy * dy
+            if d < best_d { best_d = d; best = i }
+        }
+        out[best] = 1.0
+        return out
+    }
+    for i in 0..count { out[i] = out[i] / total }
+    out
+}
+
+// Weights for the locomotion set at a local velocity
+// (right, forward) in m/s.
+pub fn anim_loco_weights(clips: Vec<AnimClip>,
+    vel_right: f64, vel_fwd: f64) -> Vec<f64> {
+    let xs = Vec.with_capacity<f64>(clips.len())
+    let ys = Vec.with_capacity<f64>(clips.len())
+    for clip in clips {
+        xs.push(clip.blend_x)
+        ys.push(clip.blend_y)
+    }
+    anim_blend2d(xs, ys, vel_right, vel_fwd)
+}
+
+// 1D speed weights over idle/walk/run (clips 0..3).
+pub fn anim_speed_weights(speed: f64) -> Vec<f64> {
+    anim_blend1d([0.0, ANIM_WALK_SPEED, ANIM_RUN_SPEED],
+        speed)
+}
+
+// ---- sampling + blending -------------------------------------
+
+fn anim_sample_channel(clip: AnimClip, ci: u64, t: f64,
+    mut pose: AnimPose) {
+    let start = clip.chan_start[ci]
+    let keys = clip.chan_keys[ci]
+    let path = clip.chan_path[ci]
+    let comps = if path == 1u64 { 4u64 } else { 3u64 }
+    let node = clip.chan_node[ci]
+    let i: u64 = 0
+    let f: f64 = 0.0
+    if t <= clip.chan_times[start] {
+        i = 0u64
+    } else if t >= clip.chan_times[start + keys - 1u64] {
+        i = keys - 1u64
+    } else {
+        let lo: u64 = 0
+        let hi = keys - 1u64
+        while hi - lo > 1u64 {
+            let mid = (lo + hi) / 2u64
+            if clip.chan_times[start + mid] <= t {
+                lo = mid
+            } else {
+                hi = mid
+            }
+        }
+        i = lo
+        let t0 = clip.chan_times[start + i]
+        let t1 = clip.chan_times[start + i + 1u64]
+        f = if t1 > t0 { (t - t0) / (t1 - t0) } else { 0.0 }
+    }
+    let ebase = clip.chan_vstart[ci]
+    if path == 1u64 {
+        let a = anim_q4(clip.chan_values[ebase + i * 4u64],
+            clip.chan_values[ebase + i * 4u64 + 1u64],
+            clip.chan_values[ebase + i * 4u64 + 2u64],
+            clip.chan_values[ebase + i * 4u64 + 3u64])
+        let q = if f > 0.0 && i + 1u64 < keys {
+            let b = anim_q4(clip.chan_values[ebase
+                    + (i + 1u64) * 4u64],
+                clip.chan_values[ebase + (i + 1u64) * 4u64
+                    + 1u64],
+                clip.chan_values[ebase + (i + 1u64) * 4u64
+                    + 2u64],
+                clip.chan_values[ebase + (i + 1u64) * 4u64
+                    + 3u64])
+            // Nlerp: keys are dense (authored or resampled),
+            // hemisphere-aligned; error vs slerp is sub-degree
+            // at these spacings and blend renormalises anyway.
+            anim_q_nlerp(a, b, f)
+        } else { anim_q_norm(a) }
+        anim_pose_set_q(mut pose, node, q)
+    } else {
+        for c in 0..comps {
+            let a = clip.chan_values[ebase + i * comps + c]
+            let v = if f > 0.0 && i + 1u64 < keys {
+                let b = clip.chan_values[ebase
+                    + (i + 1u64) * comps + c]
+                lerpf(a, b, f)
+            } else { a }
+            if path == 0u64 {
+                pose.t[node * 3u64 + c] = v
+            } else {
+                pose.s[node * 3u64 + c] = v
+            }
+        }
+    }
+}
+
+// One clip at time t (looped) into pose, starting from rest.
+pub fn anim_sample_clip(clip: AnimClip, rest: AnimPose,
+    t: f64, mut pose: AnimPose) {
+    anim_pose_copy(mut pose, rest)
+    let looped = if clip.duration > 0.0 {
+        t - (t / clip.duration).floor() * clip.duration
+    } else { 0.0 }
+    for ci in 0..clip.chan_node.len() {
+        anim_sample_channel(clip, ci, looped, mut pose)
+    }
+}
+
+// Blend clips at a shared loco phase (cycles) + idle clock.
+// Weights are renormalised; zero total weight yields rest.
+// Root travel authored into a clip (root_in_pose) is stripped
+// from the pose here: the actor owns that displacement.
+pub fn anim_blend_pose(clips: Vec<AnimClip>,
+    weights: Vec<f64>, phase: f64, idle_t: f64,
+    rig: AnimRig, mut pose: AnimPose, mut scratch: AnimPose) {
+    let total: f64 = 0.0
+    for w in weights {
+        if w > 0.0 { total = total + w }
+    }
+    if total < 0.000001 || clips.is_empty() {
+        anim_pose_copy(mut pose, rig.rest)
+        return
+    }
+    for i in 0..(pose.n * 3u64) {
+        pose.t[i] = 0.0
+        pose.s[i] = 0.0
+    }
+    for i in 0..(pose.n * 4u64) { pose.q[i] = 0.0 }
+    let frac = phase - phase.floor()
+    let strip = v3(0.0, 0.0, 0.0)
+    let strip_w: f64 = 0.0
+    for ci in 0..clips.len() {
+        let w = if ci < weights.len() { weights[ci] }
+            else { 0.0 }
+        if w <= 0.0001 { continue }
+        let clip = clips[ci]
+        let wn = w / total
+        let t = if clip.phase_mode == 1u64 {
+            idle_t
+        } else { frac * clip.duration }
+        anim_sample_clip(clip, rig.rest, t, mut scratch)
+        for i in 0..(pose.n * 3u64) {
+            pose.t[i] = pose.t[i] + wn * scratch.t[i]
+            pose.s[i] = pose.s[i] + wn * scratch.s[i]
+        }
+        for node in 0..pose.n {
+            // Hemisphere-align to rest before accumulating.
+            let dot = scratch.q[node * 4u64]
+                    * rig.rest.q[node * 4u64]
+                + scratch.q[node * 4u64 + 1u64]
+                    * rig.rest.q[node * 4u64 + 1u64]
+                + scratch.q[node * 4u64 + 2u64]
+                    * rig.rest.q[node * 4u64 + 2u64]
+                + scratch.q[node * 4u64 + 3u64]
+                    * rig.rest.q[node * 4u64 + 3u64]
+            let sign = if dot < 0.0 { -1.0 } else { 1.0 }
+            for c in 0..4u64 {
+                pose.q[node * 4u64 + c] = pose.q[node * 4u64 + c]
+                    + wn * sign * scratch.q[node * 4u64 + c]
+            }
+        }
+        if clip.root_in_pose {
+            let rp = anim_root_pos_at(clip, frac)
+            strip = vadd(strip, vscale(rp, wn))
+            strip_w = strip_w + wn
+        }
+    }
+    for node in 0..pose.n {
+        let q = anim_pose_q(pose, node)
+        let l = (q[0u64] * q[0u64] + q[1u64] * q[1u64]
+            + q[2u64] * q[2u64] + q[3u64] * q[3u64]).sqrt()
+        if l < 0.000001 {
+            anim_pose_set_q(mut pose, node,
+                anim_pose_q(rig.rest, node))
+        } else {
+            anim_pose_set_q(mut pose, node, q)
+        }
+    }
+    if strip_w > 0.0001 && rig.valid {
+        // Remove horizontal root travel relative to rest,
+        // converted into root-local space. Vertical bob and
+        // sway inside the authored channel stay in the pose.
+        let rest_root = rig.rest_pos[rig.root]
+        let delta = v3(strip.x / strip_w - rest_root.x, 0.0,
+            strip.z / strip_w - rest_root.z)
+        let (_p, wq) = anim_fk_new(rig, rig.rest)
+        let parent_q = if rig.parent[rig.root] >= 0i64 {
+            let pu = rig.parent[rig.root].to_u64()
+            anim_q_flat(wq, pu)
+        } else { anim_q_identity() }
+        let local = anim_q_rot(anim_q_inv(parent_q),
+            vscale(delta, strip_w))
+        pose.t[rig.root * 3u64] = pose.t[rig.root * 3u64]
+            - local.x
+        pose.t[rig.root * 3u64 + 1u64]
+            = pose.t[rig.root * 3u64 + 1u64] - local.y
+        pose.t[rig.root * 3u64 + 2u64]
+            = pose.t[rig.root * 3u64 + 2u64] - local.z
+    }
+}
+
+// ---- additive layers -----------------------------------------
+// A layer is per-node delta rotation/translation plus a mask.
+// Apply: q = frac(dq, weight*mask) * q, t += weight*mask*dt.
+// Weight 0 is an exact no-op; mask 0 nodes never move.
+
+pub struct AnimLayer {
+    weight: f64
+    mask: Vec<f64>
+    dq: Vec<f64> // 4n delta quaternions (local space)
+    dt: Vec<f64> // 3n delta translations (local space)
+}
+
+pub fn anim_layer_new(n: u64, weight: f64) -> AnimLayer {
+    let layer = AnimLayer {
+        weight: weight,
+        mask: Vec.filled<f64>(n, 0.0),
+        dq: Vec.filled<f64>(n * 4u64, 0.0),
+        dt: Vec.filled<f64>(n * 3u64, 0.0),
+    }
+    for i in 0..n { layer.dq[i * 4u64 + 3u64] = 1.0 }
+    layer
+}
+
+pub fn anim_apply_layer(mut pose: AnimPose, layer: AnimLayer) {
+    if layer.weight <= 0.0001 { return }
+    let n = std.num.min(pose.n, layer.mask.len())
+    for node in 0..n {
+        let w = clampf(layer.weight * layer.mask[node],
+            0.0, 1.0)
+        if w <= 0.0001 { continue }
+        let dq = anim_q_flat(layer.dq, node)
+        let scaled = anim_q_frac(dq, w)
+        anim_pose_set_q(mut pose, node,
+            anim_q_mul(scaled, anim_pose_q(pose, node)))
+        for c in 0..3u64 {
+            pose.t[node * 3u64 + c] = pose.t[node * 3u64 + c]
+                + w * layer.dt[node * 3u64 + c]
+        }
+    }
+}
+
+// Additive layer from a clip relative to a reference pose
+// (classic additive: delta = clip * reference^-1).
+pub fn anim_layer_from_clip(clip: AnimClip, rig: AnimRig,
+    reference: AnimPose, phase: f64, mask: Vec<f64>,
+    weight: f64) -> AnimLayer {
+    let layer = anim_layer_new(rig.n, weight)
+    let sampled = anim_pose_new(rig.n)
+    let frac = phase - phase.floor()
+    anim_sample_clip(clip, rig.rest, frac * clip.duration,
+        mut sampled)
+    for node in 0..rig.n {
+        layer.mask[node] = if node < mask.len() {
+            mask[node] } else { 0.0 }
+        let dq = anim_q_mul(anim_pose_q(sampled, node),
+            anim_q_inv(anim_pose_q(reference, node)))
+        for c in 0..4u64 {
+            layer.dq[node * 4u64 + c] = dq[c]
+        }
+        for c in 0..3u64 {
+            layer.dt[node * 3u64 + c]
+                = sampled.t[node * 3u64 + c]
+                - reference.t[node * 3u64 + c]
+        }
+    }
+    layer
+}
+
+// World-space delta rotation for a look/aim direction:
+// yaw about model up (positive = toward model right), pitch
+// about model right (positive = up). Clamped to human range.
+pub const ANIM_LOOK_YAW_MAX: f64 = 1.05
+pub const ANIM_LOOK_PITCH_MAX: f64 = 0.60
+
+pub fn anim_look_delta(rig: AnimRig, yaw: f64, pitch: f64)
+    -> Vec<f64> {
+    let y = clampf(yaw, -ANIM_LOOK_YAW_MAX, ANIM_LOOK_YAW_MAX)
+    let p = clampf(pitch, -ANIM_LOOK_PITCH_MAX,
+        ANIM_LOOK_PITCH_MAX)
+    anim_q_mul(anim_q_axis(v3(0.0, 1.0, 0.0), y),
+        anim_q_axis(rig.right, -p))
+}
+
+// Look/aim additive layer over the upper body. The world
+// delta is distributed by mask (spine partial, head full,
+// arms partial for aim) and converted to each node's local
+// space against the current pose, so it composes on top of
+// any base blend without knowing bone axes. Applying the
+// layer rotates the head by ~the full clamped yaw/pitch.
+pub fn anim_layer_look(rig: AnimRig, pose: AnimPose,
+    yaw: f64, pitch: f64, weight: f64) -> AnimLayer {
+    let layer = anim_layer_new(rig.n, weight)
+    if !rig.valid { return layer }
+    let delta = anim_look_delta(rig, yaw, pitch)
+    let (_pos, wq) = anim_fk_new(rig, pose)
+    // Distribution fractions sum to 1 along the head chain:
+    // spine shares 0.35, neck 0.25, head 0.40. Arms follow
+    // the chest share so aim carries the upper body.
+    let spine_share_count: u64 = 0
+    for node in rig.spine {
+        if node != rig.hips && node != rig.head
+            && node != rig.neck {
+            spine_share_count = spine_share_count + 1u64
+        }
+    }
+    for node in 0..rig.n {
+        let mask = if node == rig.head { 0.40 }
+            else if node == rig.neck { 0.25 }
+            else if anim_is_ancestor(rig, node, rig.head)
+                && node != rig.hips {
+                if spine_share_count > 0u64 {
+                    0.35 / spine_share_count.to_f64()
+                } else { 0.35 }
+            } else if rig.upper_mask[node] > 0.0001 {
+                0.35 * rig.upper_mask[node]
+            } else { 0.0 }
+        layer.mask[node] = mask
+        if mask <= 0.0001 { continue }
+        // Local form of frac(delta, mask): parent^-1 * d *
+        // parent. Apply then scales by weight*mask again via
+        // anim_apply_layer, so store the full-mask delta and
+        // set mask to 1 where the distribution already ran:
+        // simpler and exact -- distribution lives in dq.
+        let parent_q = if rig.parent[node] >= 0i64 {
+            let pu = rig.parent[node].to_u64()
+            anim_q_flat(wq, pu)
+        } else { anim_q_identity() }
+        let local = anim_q_mul(anim_q_inv(parent_q),
+            anim_q_mul(anim_q_frac(delta, mask), parent_q))
+        for c in 0..4u64 {
+            layer.dq[node * 4u64 + c] = local[c]
+        }
+        layer.mask[node] = 1.0
+    }
+    layer
+}
+
+// Head forward in model space for a pose (look proof).
+pub fn anim_head_forward(rig: AnimRig, pose: AnimPose) -> V3 {
+    let (_pos, wq) = anim_fk_new(rig, pose)
+    let hq = anim_q_flat(wq, rig.head)
+    // Rest head world orientation may not face rig.forward
+    // exactly; measure the delta from rest instead.
+    let (_rp, rwq) = anim_fk_new(rig, rig.rest)
+    let rq = anim_q_flat(rwq, rig.head)
+    let delta = anim_q_mul(hq, anim_q_inv(rq))
+    vnorm(anim_q_rot(delta, rig.forward))
+}
+
+// ---- foot IK -------------------------------------------------
+// Two-bone analytic IK per leg against terrain height deltas
+// (model units, relative to the actor origin ground plane).
+// Pelvis drops/rises by the average delta first (clamped),
+// then each leg solves hip/knee so the ankle lands on its
+// ground target, reach-clamped to leg length. Weight fades
+// the correction (airborne, mounted, far tier).
+
+pub struct AnimIkResult {
+    foot_l: V3 // model-space ankle after IK
+    foot_r: V3
+    pelvis: f64 // applied pelvis offset, model units
+    err_l: f64  // |foot y - target y| after IK
+    err_r: f64
+}
+
+fn anim_ik_leg(rig: AnimRig, mut pose: AnimPose,
+    thigh: u64, knee: u64, ankle: u64, target: V3,
+    weight: f64) {
+    let (pos, wq) = anim_fk_new(rig, pose)
+    let hip = pos[thigh]
+    let knee_pos = pos[knee]
+    let ankle_pos = pos[ankle]
+    let l1 = vlen(vsub(knee_pos, hip))
+    let l2 = vlen(vsub(ankle_pos, knee_pos))
+    if l1 < 0.001 || l2 < 0.001 { return }
+    // Reach clamp: never ask the leg to stretch or fold flat.
+    let to_target = vsub(target, hip)
+    let dist = vlen(to_target)
+    let max_reach = (l1 + l2) * 0.995
+    let min_reach = (l1 - l2).abs() + 0.02
+    let clamped = if dist > max_reach {
+        vadd(hip, vscale(to_target, max_reach / dist))
+    } else if dist < min_reach && dist > 0.0001 {
+        vadd(hip, vscale(to_target, min_reach / dist))
+    } else { target }
+    let d = clampf(vlen(vsub(clamped, hip)),
+        min_reach, max_reach)
+    let dir = vnorm(vsub(clamped, hip))
+    // Desired knee: law of cosines along hip->target, pole
+    // toward model forward (knees bend forward).
+    let a = (l1 * l1 - l2 * l2 + d * d) / (2.0 * d)
+    let h = (std.num.max(l1 * l1 - a * a, 0.0)).sqrt()
+    let pole_raw = vsub(rig.forward,
+        vscale(dir, vdot(rig.forward, dir)))
+    let pole = if vlen(pole_raw) > 0.001 {
+        vnorm(pole_raw)
+    } else { vnorm(vcross(dir, rig.right)) }
+    let knee_want = vadd(vadd(hip, vscale(dir, a)),
+        vscale(pole, h))
+    // Rotate thigh so its knee lands on knee_want.
+    let pre_thigh_q = anim_pose_q(pose, thigh)
+    let pre_knee_q = anim_pose_q(pose, knee)
+    let delta1 = anim_q_from_to(vsub(knee_pos, hip),
+        vsub(knee_want, hip))
+    let thigh_parent_q = if rig.parent[thigh] >= 0i64 {
+        let pu = rig.parent[thigh].to_u64()
+        anim_q_flat(wq, pu)
+    } else { anim_q_identity() }
+    let thigh_local = anim_q_mul(
+        anim_q_inv(thigh_parent_q),
+        anim_q_mul(delta1, thigh_parent_q))
+    anim_pose_set_q(mut pose, thigh,
+        anim_q_mul(thigh_local, pre_thigh_q))
+    // Ankle after thigh rotation, then shin to target.
+    let ankle_mid = vadd(hip,
+        anim_q_rot(delta1, vsub(ankle_pos, hip)))
+    let delta2 = anim_q_from_to(vsub(ankle_mid, knee_want),
+        vsub(clamped, knee_want))
+    // Thigh world quat after delta1, no second FK needed.
+    let knee_parent_q = anim_q_mul(delta1,
+        anim_q_flat(wq, thigh))
+    let knee_local = anim_q_mul(anim_q_inv(knee_parent_q),
+        anim_q_mul(delta2, knee_parent_q))
+    anim_pose_set_q(mut pose, knee,
+        anim_q_mul(knee_local, pre_knee_q))
+    if weight < 0.999 {
+        anim_pose_set_q(mut pose, thigh,
+            anim_q_nlerp(pre_thigh_q,
+                anim_pose_q(pose, thigh), weight))
+        anim_pose_set_q(mut pose, knee,
+            anim_q_nlerp(pre_knee_q,
+                anim_pose_q(pose, knee), weight))
+    }
+}
+
+fn anim_root_offset_y(rig: AnimRig, mut pose: AnimPose,
+    dy: f64) {
+    let (_p, wq) = anim_fk_new(rig, rig.rest)
+    let parent_q = if rig.parent[rig.root] >= 0i64 {
+        let pu = rig.parent[rig.root].to_u64()
+        anim_q_flat(wq, pu)
+    } else { anim_q_identity() }
+    let local = anim_q_rot(anim_q_inv(parent_q),
+        v3(0.0, dy, 0.0))
+    pose.t[rig.root * 3u64] = pose.t[rig.root * 3u64]
+        + local.x
+    pose.t[rig.root * 3u64 + 1u64]
+        = pose.t[rig.root * 3u64 + 1u64] + local.y
+    pose.t[rig.root * 3u64 + 2u64]
+        = pose.t[rig.root * 3u64 + 2u64] + local.z
+}
+
+pub fn anim_ik_feet(rig: AnimRig, mut pose: AnimPose,
+    ground_l: f64, ground_r: f64, weight: f64)
+    -> AnimIkResult {
+    let (pos0, _wq0) = anim_fk_new(rig, pose)
+    let result = AnimIkResult {
+        foot_l: pos0[rig.ankle_l], foot_r: pos0[rig.ankle_r],
+        pelvis: 0.0, err_l: 0.0, err_r: 0.0,
+    }
+    if !rig.valid || weight <= 0.0001 { return result }
+    let max_delta = rig.height * 0.35
+    let gl = clampf(ground_l, -max_delta, max_delta)
+    let gr = clampf(ground_r, -max_delta, max_delta)
+    // Pelvis drops to the lower foot (clamped): averaging
+    // overextends the downhill leg at stride extremes, while
+    // the uphill leg can always bend to its ledge.
+    let pelvis = clampf(std.num.min(gl, gr),
+        -rig.height * 0.18, rig.height * 0.18) * weight
+    if pelvis.abs() > 0.0001 {
+        let (_p, wq) = anim_fk_new(rig, rig.rest)
+        let parent_q = if rig.parent[rig.root] >= 0i64 {
+            let pu = rig.parent[rig.root].to_u64()
+            anim_q_flat(wq, pu)
+        } else { anim_q_identity() }
+        let local = anim_q_rot(anim_q_inv(parent_q),
+            v3(0.0, pelvis, 0.0))
+        pose.t[rig.root * 3u64] = pose.t[rig.root * 3u64]
+            + local.x
+        pose.t[rig.root * 3u64 + 1u64]
+            = pose.t[rig.root * 3u64 + 1u64] + local.y
+        pose.t[rig.root * 3u64 + 2u64]
+            = pose.t[rig.root * 3u64 + 2u64] + local.z
+    }
+    result.pelvis = pelvis
+    // Reach-deficit drop: at stride extremes a straight leg
+    // angled forward/back cannot reach its ground target
+    // unless the pelvis also drops by the geometric deficit.
+    let (pos_r, _wq_r) = anim_fk_new(rig, pose)
+    let extra_drop: f64 = 0.0
+    for side in 0..2u64 {
+        let thigh = if side == 0u64 { rig.thigh_l }
+            else { rig.thigh_r }
+        let ankle = if side == 0u64 { rig.ankle_l }
+            else { rig.ankle_r }
+        let leg = if side == 0u64 { rig.leg_len_l }
+            else { rig.leg_len_r }
+        let ground = if side == 0u64 { gl } else { gr }
+        let target_y = rig.rest_pos[ankle].y + ground
+        let dx = pos_r[ankle].x - pos_r[thigh].x
+        let dz = pos_r[ankle].z - pos_r[thigh].z
+        let horiz_sq = dx * dx + dz * dz
+        if horiz_sq < leg * leg {
+            let max_dy = (leg * leg - horiz_sq).sqrt()
+                * 0.995
+            let deficit = target_y + max_dy
+                - pos_r[thigh].y
+            if deficit < extra_drop {
+                extra_drop = deficit
+            }
+        }
+    }
+    let extra = clampf(extra_drop * weight,
+        -rig.height * 0.18 - pelvis, 0.0)
+    if extra < -0.0001 {
+        anim_root_offset_y(rig, mut pose, extra)
+        result.pelvis = pelvis + extra
+    }
+    // Targets: ankle XZ as posed, Y on its ground plane
+    // (rest ankle height above the origin plane + delta).
+    // Pelvis offsets move Y only, so the reach FK's XZ is
+    // still exact here.
+    let pos1 = pos_r
+    let target_l = v3(pos1[rig.ankle_l].x,
+        rig.rest_pos[rig.ankle_l].y + gl,
+        pos1[rig.ankle_l].z)
+    let target_r = v3(pos1[rig.ankle_r].x,
+        rig.rest_pos[rig.ankle_r].y + gr,
+        pos1[rig.ankle_r].z)
+    anim_ik_leg(rig, mut pose, rig.thigh_l, rig.knee_l,
+        rig.ankle_l, target_l, weight)
+    anim_ik_leg(rig, mut pose, rig.thigh_r, rig.knee_r,
+        rig.ankle_r, target_r, weight)
+    let (pos2, _wq2) = anim_fk_new(rig, pose)
+    result.foot_l = pos2[rig.ankle_l]
+    result.foot_r = pos2[rig.ankle_r]
+    result.err_l = (result.foot_l.y - target_l.y).abs()
+    result.err_r = (result.foot_r.y - target_r.y).abs()
+    result
+}
+
+// ---- foot-plant transition solver ----------------------------
+// Bloodlathe technique (docs/CANNIBALISE.md): a transition
+// keeps the planted foot planted. Contacts are detected from
+// the clip itself (ankle height minima over the cycle); the
+// solver searches phase offsets for the incoming clip that
+// minimise planted-foot displacement at the switch instant,
+// weighting each foot by how planted it is (low = planted).
+
+pub fn anim_clip_contacts(clip: AnimClip, rig: AnimRig)
+    -> (f64, f64) {
+    if !rig.valid { return (0.0, 0.5) }
+    let pose = anim_pose_new(rig.n)
+    let best_l: f64 = 1000000.0
+    let best_r: f64 = 1000000.0
+    let phase_l: f64 = 0.0
+    let phase_r: f64 = 0.5
+    for k in 0..48u64 {
+        let frac = k.to_f64() / 48.0
+        anim_sample_clip(clip, rig.rest,
+            frac * clip.duration, mut pose)
+        let (pos, _wq) = anim_fk_new(rig, pose)
+        if pos[rig.ankle_l].y < best_l {
+            best_l = pos[rig.ankle_l].y
+            phase_l = frac
+        }
+        if pos[rig.ankle_r].y < best_r {
+            best_r = pos[rig.ankle_r].y
+            phase_r = frac
+        }
+    }
+    (phase_l, phase_r)
+}
+
+fn anim_plant_score(rig: AnimRig, from_pos: Vec<V3>,
+    to_pos: Vec<V3>) -> f64 {
+    let score: f64 = 0.0
+    for side in 0..2u64 {
+        let ankle = if side == 0u64 { rig.ankle_l }
+            else { rig.ankle_r }
+        let rest_y = rig.rest_pos[ankle].y
+        // Planted weight: 1 at ground contact, fading as the
+        // foot lifts through swing height.
+        let lift = std.num.max(from_pos[ankle].y - rest_y,
+            0.0)
+        let w = clampf(1.0 - lift / (rig.height * 0.12),
+            0.05, 1.0)
+        let dx = from_pos[ankle].x - to_pos[ankle].x
+        let dz = from_pos[ankle].z - to_pos[ankle].z
+        let dy = from_pos[ankle].y - to_pos[ankle].y
+        score = score + w * (dx * dx + dz * dz
+            + 0.5 * dy * dy).sqrt()
+    }
+    score
+}
+
+// Returns (phase_offset, score_before, score_after): add the
+// offset to the shared loco phase when switching clips.
+pub fn anim_solve_transition(from_clip: AnimClip,
+    from_phase: f64, to_clip: AnimClip, rig: AnimRig)
+    -> (f64, f64, f64) {
+    if !rig.valid { return (0.0, 0.0, 0.0) }
+    let pose = anim_pose_new(rig.n)
+    let frac = from_phase - from_phase.floor()
+    anim_sample_clip(from_clip, rig.rest,
+        frac * from_clip.duration, mut pose)
+    let (from_pos, _fw) = anim_fk_new(rig, pose)
+    let best_offset: f64 = 0.0
+    let best_score: f64 = 1000000.0
+    let score_before: f64 = 0.0
+    for k in 0..48u64 {
+        let offset = k.to_f64() / 48.0
+        let to_frac = frac + offset
+        let wrapped = to_frac - to_frac.floor()
+        anim_sample_clip(to_clip, rig.rest,
+            wrapped * to_clip.duration, mut pose)
+        let (to_pos, _tw) = anim_fk_new(rig, pose)
+        let score = anim_plant_score(rig, from_pos, to_pos)
+        if k == 0u64 { score_before = score }
+        if score < best_score {
+            best_score = score
+            best_offset = offset
+        }
+    }
+    (best_offset, score_before, best_score)
+}
+
+// ---- joint matrices out --------------------------------------
+// Pose -> GPU-ready joint bytes through JointPrep topology,
+// inverse-binds and affine multiply (joints.blood). Matrix
+// nodes keep their rest matrix (channels never target them).
+
+pub fn anim_pose_joint_bytes(mut prep: JointPrep, rig: AnimRig,
+    pose: AnimPose, mut out: Vec<u8>) -> u64 {
+    let want = prep.joint_count * 64u64
+    if out.len() != want {
+        out = Vec.filled<u8>(want, 0u8)
+    }
+    // World matrices in prep scratch (f32, column-major).
+    for i in prep.bad {
+        for c in 0..16u64 { prep.world[i * 16u64 + c] = 0.0f32 }
+        prep.world[i * 16u64] = 1.0f32
+        prep.world[i * 16u64 + 5u64] = 1.0f32
+        prep.world[i * 16u64 + 10u64] = 1.0f32
+        prep.world[i * 16u64 + 15u64] = 1.0f32
+    }
+    for i in prep.order {
+        if prep.has_matrix[i] {
+            for c in 0..16u64 {
+                prep.local[c] = prep.rest_matrix[i * 16u64 + c]
+            }
+        } else if i < pose.n {
+            trs_f32(mut prep.local, 0u64,
+                pose.t[i * 3u64].to_f32(),
+                pose.t[i * 3u64 + 1u64].to_f32(),
+                pose.t[i * 3u64 + 2u64].to_f32(),
+                pose.q[i * 4u64].to_f32(),
+                pose.q[i * 4u64 + 1u64].to_f32(),
+                pose.q[i * 4u64 + 2u64].to_f32(),
+                pose.q[i * 4u64 + 3u64].to_f32(),
+                pose.s[i * 3u64].to_f32(),
+                pose.s[i * 3u64 + 1u64].to_f32(),
+                pose.s[i * 3u64 + 2u64].to_f32())
+        } else {
+            trs_f32(mut prep.local, 0u64,
+                prep.rest_t[i * 3u64],
+                prep.rest_t[i * 3u64 + 1u64],
+                prep.rest_t[i * 3u64 + 2u64],
+                prep.rest_q[i * 4u64],
+                prep.rest_q[i * 4u64 + 1u64],
+                prep.rest_q[i * 4u64 + 2u64],
+                prep.rest_q[i * 4u64 + 3u64],
+                prep.rest_s[i * 3u64],
+                prep.rest_s[i * 3u64 + 1u64],
+                prep.rest_s[i * 3u64 + 2u64])
+        }
+        let p = prep.parent[i]
+        if p < 0i64 {
+            for c in 0..16u64 {
+                prep.world[i * 16u64 + c] = prep.local[c]
+            }
+        } else {
+            for c in 0..16u64 {
+                prep.parent_mat[c]
+                    = prep.world[p.to_u64() * 16u64 + c]
+            }
+            mul_affine(mut prep.world, i * 16u64,
+                prep.parent_mat, 0u64, prep.local, 0u64)
+        }
+    }
+    let _ = rig
+    // Joint = world * inverse-bind, straight to LE bytes via
+    // a one-matrix scratch (prep.local reused as output).
+    for j in 0..prep.joint_count {
+        if prep.node_count == 0u64 {
+            for c in 0..16u64 {
+                prep.local[c]
+                    = prep.inverse_bind[j * 16u64 + c]
+            }
+        } else {
+            mul_affine(mut prep.local, 0u64,
+                prep.world, prep.skin_node[j] * 16u64,
+                prep.inverse_bind, j * 16u64)
+        }
+        for c in 0..16u64 {
+            let bits = prep.local[c].to_bits()
+            let at = j * 64u64 + c * 4u64
+            out[at] = (bits & 255u32).to_u8()
+            out[at + 1u64] = ((bits >> 8u32) & 255u32).to_u8()
+            out[at + 2u64]
+                = ((bits >> 16u32) & 255u32).to_u8()
+            out[at + 3u64]
+                = ((bits >> 24u32) & 255u32).to_u8()
+        }
+    }
+    want
+}
+
+// ---- ACL-style clip packing ----------------------------------
+// Policy taken from ThreeBlood/ACL (docs/CANNIBALISE.md):
+// crowd clips pack, hero/app-readable values stay exact, a
+// clip that cannot hold the error gate is not packed. This
+// is the Blood-side core of that policy: smallest-three
+// quaternion packing (32 bits/key), 16-bit-per-component
+// translation/scale over the track range, constant-track and
+// default-track elimination, and a measured error estimate
+// per clip. Full ACL adds per-track bitrate search against a
+// bone-space error metric, segmenting, and range reduction;
+// the bake format landing spot and gate are in
+// docs/ANIMATION.md. Nothing here is copied ACL code.
+
+pub fn anim_pack_quat(q: Vec<f64>) -> u64 {
+    let n = anim_q_norm(q)
+    let largest: u64 = 0
+    let best: f64 = -1.0
+    for c in 0..4u64 {
+        if n[c].abs() > best {
+            best = n[c].abs()
+            largest = c
+        }
+    }
+    let sign = if n[largest] < 0.0 { -1.0 } else { 1.0 }
+    let packed = largest
+    let shift: u64 = 2
+    for c in 0..4u64 {
+        if c == largest { continue }
+        // Smallest three live in [-1/sqrt2, 1/sqrt2].
+        let v = clampf(sign * n[c] / 0.7071067811865476,
+            -1.0, 1.0)
+        let code = ((v * 0.5 + 0.5) * 1023.0 + 0.5)
+            .floor().to_u64()
+        packed = packed | (std.num.min(code, 1023u64)
+            << shift)
+        shift = shift + 10u64
+    }
+    packed
+}
+
+pub fn anim_unpack_quat(packed: u64) -> Vec<f64> {
+    let largest = packed & 3u64
+    let q = Vec.filled<f64>(4u64, 0.0)
+    let shift: u64 = 2
+    let sum_sq: f64 = 0.0
+    for c in 0..4u64 {
+        if c == largest { continue }
+        let code = (packed >> shift) & 1023u64
+        let v = (code.to_f64() / 1023.0 * 2.0 - 1.0)
+            * 0.7071067811865476
+        q[c] = v
+        sum_sq = sum_sq + v * v
+        shift = shift + 10u64
+    }
+    q[largest] = (std.num.max(1.0 - sum_sq, 0.0)).sqrt()
+    anim_q_norm(q)
+}
+
+// 16 bits per component over [min, min+range], 48 bits total.
+pub fn anim_pack_vec3(v: V3, min: V3, range: V3) -> u64 {
+    let packed: u64 = 0
+    let comps = [v.x, v.y, v.z]
+    let mins = [min.x, min.y, min.z]
+    let ranges = [range.x, range.y, range.z]
+    for c in 0..3u64 {
+        let f = if ranges[c] > 0.000001 {
+            clampf((comps[c] - mins[c]) / ranges[c],
+                0.0, 1.0)
+        } else { 0.0 }
+        let code = (f * 65535.0 + 0.5).floor().to_u64()
+        packed = packed
+            | (std.num.min(code, 65535u64) << (c * 16u64))
+    }
+    packed
+}
+
+pub fn anim_unpack_vec3(packed: u64, min: V3, range: V3)
+    -> V3 {
+    let out = Vec.filled<f64>(3u64, 0.0)
+    let mins = [min.x, min.y, min.z]
+    let ranges = [range.x, range.y, range.z]
+    for c in 0..3u64 {
+        let code = (packed >> (c * 16u64)) & 65535u64
+        out[c] = mins[c]
+            + code.to_f64() / 65535.0 * ranges[c]
+    }
+    v3(out[0u64], out[1u64], out[2u64])
+}
+
+pub struct AnimAclEstimate {
+    raw_bytes: u64
+    packed_bytes: u64
+    tracks: u64
+    constant_tracks: u64
+    default_tracks: u64
+    max_quat_err: f64  // 1 - |dot| over all rotation keys
+    max_trans_err: f64 // model units, translation keys
+}
+
+// Measured packing estimate for one clip against rest:
+// default tracks (equal to rest) cost a header only,
+// constant tracks one key, the rest pack per key plus a
+// 2-byte delta-time (uniform resample at bake drops that).
+pub fn anim_acl_estimate(clip: AnimClip, rig: AnimRig)
+    -> AnimAclEstimate {
+    let est = AnimAclEstimate {
+        raw_bytes: 0u64, packed_bytes: 0u64, tracks: 0u64,
+        constant_tracks: 0u64, default_tracks: 0u64,
+        max_quat_err: 0.0, max_trans_err: 0.0,
+    }
+    for ci in 0..clip.chan_node.len() {
+        let path = clip.chan_path[ci]
+        let comps = if path == 1u64 { 4u64 } else { 3u64 }
+        let keys = clip.chan_keys[ci]
+        let node = clip.chan_node[ci]
+        let vstart = clip.chan_vstart[ci]
+        est.tracks = est.tracks + 1u64
+        est.raw_bytes = est.raw_bytes
+            + keys * (4u64 + comps * 4u64)
+        est.packed_bytes = est.packed_bytes + 8u64
+        // Default? Every key equals the rest component.
+        let is_default = node < rig.n
+        if is_default {
+            for k in 0..keys {
+                for c in 0..comps {
+                    let rest_v = if path == 0u64 {
+                        rig.rest.t[node * 3u64 + c]
+                    } else if path == 1u64 {
+                        rig.rest.q[node * 4u64 + c]
+                    } else {
+                        rig.rest.s[node * 3u64 + c]
+                    }
+                    let v = clip.chan_values[vstart
+                        + k * comps + c]
+                    // Quaternion sign flips are the same pose.
+                    let diff = if path == 1u64 {
+                        std.num.min((v - rest_v).abs(),
+                            (v + rest_v).abs())
+                    } else { (v - rest_v).abs() }
+                    if diff > 0.0001 { is_default = false }
+                }
+            }
+        }
+        if is_default {
+            est.default_tracks = est.default_tracks + 1u64
+            continue
+        }
+        // Constant? All keys equal the first.
+        let is_const = true
+        for k in 1..keys {
+            for c in 0..comps {
+                let v = clip.chan_values[vstart
+                    + k * comps + c]
+                let v0 = clip.chan_values[vstart + c]
+                let diff = if path == 1u64 {
+                    std.num.min((v - v0).abs(),
+                        (v + v0).abs())
+                } else { (v - v0).abs() }
+                if diff > 0.0001 { is_const = false }
+            }
+        }
+        let stored_keys = if is_const { 1u64 } else { keys }
+        if is_const {
+            est.constant_tracks = est.constant_tracks + 1u64
+        }
+        let key_bytes = if path == 1u64 { 4u64 } else { 6u64 }
+        est.packed_bytes = est.packed_bytes
+            + stored_keys * key_bytes
+            + if is_const { 0u64 } else { keys * 2u64 }
+        // Measured round-trip error over every key.
+        if path == 1u64 {
+            for k in 0..keys {
+                let q = anim_q4(
+                    clip.chan_values[vstart + k * 4u64],
+                    clip.chan_values[vstart + k * 4u64 + 1u64],
+                    clip.chan_values[vstart + k * 4u64 + 2u64],
+                    clip.chan_values[vstart + k * 4u64 + 3u64])
+                let back = anim_unpack_quat(anim_pack_quat(q))
+                let dot = (q[0u64] * back[0u64]
+                    + q[1u64] * back[1u64]
+                    + q[2u64] * back[2u64]
+                    + q[3u64] * back[3u64]).abs()
+                let err = 1.0 - clampf(dot, 0.0, 1.0)
+                if err > est.max_quat_err {
+                    est.max_quat_err = err
+                }
+            }
+        } else if path == 0u64 {
+            let mn = v3(1000000.0, 1000000.0, 1000000.0)
+            let mx = v3(-1000000.0, -1000000.0, -1000000.0)
+            for k in 0..keys {
+                let v = v3(
+                    clip.chan_values[vstart + k * 3u64],
+                    clip.chan_values[vstart + k * 3u64 + 1u64],
+                    clip.chan_values[vstart + k * 3u64 + 2u64])
+                mn = v3(std.num.min(mn.x, v.x),
+                    std.num.min(mn.y, v.y),
+                    std.num.min(mn.z, v.z))
+                mx = v3(std.num.max(mx.x, v.x),
+                    std.num.max(mx.y, v.y),
+                    std.num.max(mx.z, v.z))
+            }
+            let range = vsub(mx, mn)
+            for k in 0..keys {
+                let v = v3(
+                    clip.chan_values[vstart + k * 3u64],
+                    clip.chan_values[vstart + k * 3u64 + 1u64],
+                    clip.chan_values[vstart + k * 3u64 + 2u64])
+                let back = anim_unpack_vec3(
+                    anim_pack_vec3(v, mn, range), mn, range)
+                let err = vlen(vsub(back, v))
+                if err > est.max_trans_err {
+                    est.max_trans_err = err
+                }
+            }
+        }
+    }
+    est
+}
+
+// ---- quantised pose cache (crowd tier) -----------------------
+// Far actors share evaluated joint bytes by quantised state:
+// velocity bucket, phase bucket (1/30 cycle), look bucket.
+// Same discipline as the joints.blood phase buckets, keyed
+// on the full blend state instead of one clip's phase.
+// Near actors always evaluate exactly (IK + look).
+
+pub struct AnimPoseCache {
+    cap: u64
+    keys: Vec<u64>
+    bytes: Vec<Vec<u8>>
+    hits: u64
+    misses: u64
+    cursor: u64
+}
+
+pub fn anim_cache_new(cap: u64) -> AnimPoseCache {
+    AnimPoseCache {
+        cap: if cap == 0u64 { 1u64 } else { cap },
+        keys: Vec.new<u64>(), bytes: Vec.new<Vec<u8>>(),
+        hits: 0u64, misses: 0u64, cursor: 0u64,
+    }
+}
+
+fn anim_quantise(v: f64, step: f64, offset: f64) -> u64 {
+    let q = ((v + offset) / step).floor()
+    clampf(q, 0.0, 255.0).to_u64()
+}
+
+pub fn anim_cache_key(vel_right: f64, vel_fwd: f64,
+    phase: f64, look_yaw: f64, look_w: f64) -> u64 {
+    let frac = phase - phase.floor()
+    anim_quantise(vel_right, 0.5, 4.0)
+        | (anim_quantise(vel_fwd, 0.5, 4.0) << 8u64)
+        | ((frac * 30.0).floor().to_u64() % 30u64) << 16u64
+        | ((if look_w > 0.1 {
+            anim_quantise(look_yaw, 0.2618, 1.57)
+        } else { 0u64 }) << 24u64)
+        | (anim_quantise(look_w, 0.34, 0.0) << 32u64)
+}
+
+// Index into cache.bytes, or -1 on miss. Counts the lookup.
+pub fn anim_cache_get(mut cache: AnimPoseCache, key: u64)
+    -> i64 {
+    for i in 0..cache.keys.len() {
+        if cache.keys[i] == key {
+            cache.hits = cache.hits + 1u64
+            return i.to_i64()
+        }
+    }
+    cache.misses = cache.misses + 1u64
+    -1i64
+}
+
+pub fn anim_cache_put(mut cache: AnimPoseCache, key: u64,
+    move bytes: Vec<u8>) {
+    for i in 0..cache.keys.len() {
+        if cache.keys[i] == key {
+            cache.bytes[i] = bytes
+            return
+        }
+    }
+    if cache.keys.len() < cache.cap {
+        cache.keys.push(key)
+        cache.bytes.push(bytes)
+        return
+    }
+    // Ring eviction: crowd states churn, oldest bucket loses.
+    let at = cache.cursor % cache.cap
+    cache.keys[at] = key
+    cache.bytes[at] = bytes
+    cache.cursor = cache.cursor + 1u64
+}
+
+// ---- actor animation state -----------------------------------
+// One per animated actor. Step at sim rate with local
+// velocity + look + ground deltas; build the pose at render
+// rate. Phase advances by ground speed over blended stride
+// (foot-slide-free by construction), weights damp toward the
+// blend-tree target, dominant-clip changes run the foot-
+// plant transition solver and fold its offset into phase.
+
+pub struct AnimState {
+    phase: f64        // loco cycles, unwrapped
+    phase_offset: f64 // solver offset, cycles
+    idle_t: f64
+    weights: Vec<f64>
+    dominant: u64
+    dom_candidate: u64
+    dom_ticks: u64
+    vel_right: f64
+    vel_fwd: f64
+    speed: f64
+    look_yaw: f64
+    look_pitch: f64
+    look_w: f64
+    ground_l: f64 // model units
+    ground_r: f64
+    ik_w: f64
+    root_delta: V3 // last tick, actor-local visual metres
+    transitions: u64
+    last_score_before: f64
+    last_score_after: f64
+    allow_solver: bool
+    pose: AnimPose
+    scratch: AnimPose
+    foot_l: V3 // model-space ankles, last built pose
+    foot_r: V3
+}
+
+pub fn anim_state_new(rig: AnimRig, clip_count: u64)
+    -> AnimState {
+    let weights = Vec.filled<f64>(clip_count, 0.0)
+    if clip_count > 0u64 { weights[0u64] = 1.0 }
+    AnimState {
+        phase: 0.0, phase_offset: 0.0, idle_t: 0.0,
+        weights: weights, dominant: 0u64,
+        dom_candidate: 0u64, dom_ticks: 0u64,
+        vel_right: 0.0, vel_fwd: 0.0, speed: 0.0,
+        look_yaw: 0.0, look_pitch: 0.0, look_w: 0.0,
+        ground_l: 0.0, ground_r: 0.0, ik_w: 1.0,
+        root_delta: v3(0.0, 0.0, 0.0), transitions: 0u64,
+        last_score_before: 0.0, last_score_after: 0.0,
+        allow_solver: true,
+        pose: anim_pose_new(rig.n),
+        scratch: anim_pose_new(rig.n),
+        foot_l: if rig.valid { rig.rest_pos[rig.ankle_l] }
+            else { v3(0.0, 0.0, 0.0) },
+        foot_r: if rig.valid { rig.rest_pos[rig.ankle_r] }
+            else { v3(0.0, 0.0, 0.0) },
+    }
+}
+
+pub struct AnimInput {
+    vel_right: f64 // m/s, actor-local
+    vel_fwd: f64
+    look_yaw: f64   // rad relative facing, + = right
+    look_pitch: f64 // rad, + = up
+    look_w: f64     // 0..1
+    ground_l: f64   // model units under each foot
+    ground_r: f64
+    ik_w: f64
+    dt: f64
+}
+
+pub fn anim_state_step(mut st: AnimState,
+    clips: Vec<AnimClip>, rig: AnimRig, input: AnimInput,
+    place_scale: f64) {
+    let dt = clampf(input.dt, 0.0, 0.1)
+    st.vel_right = input.vel_right
+    st.vel_fwd = input.vel_fwd
+    st.speed = (input.vel_right * input.vel_right
+        + input.vel_fwd * input.vel_fwd).sqrt()
+    let k_ground = 1.0 - (-12.0 * dt).exp()
+    st.ground_l = st.ground_l
+        + (input.ground_l - st.ground_l) * k_ground
+    st.ground_r = st.ground_r
+        + (input.ground_r - st.ground_r) * k_ground
+    st.ik_w = clampf(input.ik_w, 0.0, 1.0)
+    // Look damp: head turns are smooth, never snap.
+    let k_look = 1.0 - (-10.0 * dt).exp()
+    st.look_yaw = st.look_yaw
+        + anim_wrap_pi(input.look_yaw - st.look_yaw) * k_look
+    st.look_pitch = st.look_pitch
+        + (input.look_pitch - st.look_pitch) * k_look
+    st.look_w = st.look_w
+        + (clampf(input.look_w, 0.0, 1.0) - st.look_w)
+        * k_look
+    // Blend weights damp toward the tree target (~8/s).
+    let target = anim_loco_weights(clips, input.vel_right,
+        input.vel_fwd)
+    let k_w = 1.0 - (-8.0 * dt).exp()
+    if st.weights.len() != clips.len() {
+        st.weights = Vec.filled<f64>(clips.len(), 0.0)
+        if !clips.is_empty() { st.weights[0u64] = 1.0 }
+    }
+    let wsum: f64 = 0.0
+    for i in 0..clips.len() {
+        st.weights[i] = st.weights[i]
+            + (target[i] - st.weights[i]) * k_w
+        if st.weights[i] < 0.0 { st.weights[i] = 0.0 }
+        wsum = wsum + st.weights[i]
+    }
+    if wsum > 0.000001 {
+        for i in 0..clips.len() {
+            st.weights[i] = st.weights[i] / wsum
+        }
+    }
+    // Dominant clip + foot-plant transition on stable change.
+    let dom: u64 = 0
+    let dom_w: f64 = -1.0
+    for i in 0..clips.len() {
+        if st.weights[i] > dom_w {
+            dom_w = st.weights[i]
+            dom = i
+        }
+    }
+    if dom == st.dom_candidate {
+        st.dom_ticks = st.dom_ticks + 1u64
+    } else {
+        st.dom_candidate = dom
+        st.dom_ticks = 0u64
+    }
+    if dom != st.dominant && dom_w > 0.55
+        && st.dom_ticks >= 12u64 {
+        if st.allow_solver && rig.valid
+            && st.dominant < clips.len() {
+            let (offset, before, after) =
+                anim_solve_transition(clips[st.dominant],
+                    st.phase + st.phase_offset, clips[dom],
+                    rig)
+            st.phase_offset = st.phase_offset + offset
+            st.last_score_before = before
+            st.last_score_after = after
+        }
+        st.dominant = dom
+        st.transitions = st.transitions + 1u64
+    }
+    // Phase advance: ground speed over blended loco stride.
+    // Stride renormalises over loco clips only, so idle weight
+    // fades amplitude without stalling or racing the cycle.
+    let loco_w: f64 = 0.0
+    let stride_blend: f64 = 0.0
+    for i in 0..clips.len() {
+        if clips[i].phase_mode == 0u64
+            && clips[i].stride > 0.001 {
+            loco_w = loco_w + st.weights[i]
+            stride_blend = stride_blend
+                + st.weights[i] * clips[i].stride
+        }
+    }
+    let phase_prev = st.phase
+    if loco_w > 0.001 && st.speed > 0.001 {
+        let stride_model = stride_blend / loco_w
+        let stride_visual = stride_model
+            * if place_scale > 0.01 { place_scale }
+              else { 1.0 }
+        if stride_visual > 0.001 {
+            st.phase = st.phase
+                + st.speed * dt / stride_visual
+        }
+    }
+    st.idle_t = st.idle_t + dt
+    // Root displacement this tick from the blended tracks,
+    // decomposed into actor-local visual metres. Controller-
+    // authoritative actors use this for phase accounting;
+    // root-authoritative actors feed it to anim_root_apply.
+    // Renormalised over loco clips (like stride): idle
+    // weight fades pose amplitude, it does not eat travel.
+    let delta_model = v3(0.0, 0.0, 0.0)
+    if loco_w > 0.001 {
+        for i in 0..clips.len() {
+            if st.weights[i] <= 0.0001
+                || clips[i].phase_mode != 0u64 {
+                continue
+            }
+            let d = anim_root_delta(clips[i],
+                phase_prev + st.phase_offset,
+                st.phase + st.phase_offset)
+            delta_model = vadd(delta_model,
+                vscale(d, st.weights[i] / loco_w))
+        }
+    }
+    let scale = if place_scale > 0.01 { place_scale }
+        else { 1.0 }
+    st.root_delta = v3(
+        vdot(delta_model, rig.right) * scale,
+        delta_model.y * scale,
+        vdot(delta_model, rig.forward) * scale)
+}
+
+// Build the current pose: blend -> additive look/aim ->
+// foot IK. Stores ankle positions for ground sampling.
+pub fn anim_state_pose(mut st: AnimState,
+    clips: Vec<AnimClip>, rig: AnimRig) {
+    anim_blend_pose(clips, st.weights,
+        st.phase + st.phase_offset, st.idle_t, rig,
+        mut st.pose, mut st.scratch)
+    if rig.valid && st.look_w > 0.001 {
+        let layer = anim_layer_look(rig, st.pose,
+            st.look_yaw, st.look_pitch, st.look_w)
+        anim_apply_layer(mut st.pose, layer)
+    }
+    if rig.valid {
+        let ik = anim_ik_feet(rig, mut st.pose,
+            st.ground_l, st.ground_r, st.ik_w)
+        st.foot_l = ik.foot_l
+        st.foot_r = ik.foot_r
+    }
+}
+
+// ---- synthetic demo rig + self-test --------------------------
+// Y-up, forward +Z humanoid with a procedural walk cycle:
+// legs/arms swing opposite, knees bend in swing, pelvis bobs.
+// The anim-test oracle; also the derivation input, so idle/
+// run/strafe/back all come from this one clip as in play.
+
+fn anim_demo_node(parent: i64, t: V3) -> GltfNode {
+    GltfNode {
+        parent: parent, children: Vec.new<u64>(),
+        rest_t: t, rest_q: [0.0, 0.0, 0.0, 1.0],
+        rest_s: v3(1.0, 1.0, 1.0),
+        rest_matrix: mat_identity(), has_matrix: false,
+        mesh: -1i64, skin: -1i64,
+    }
+}
+
+fn anim_demo_swing(node: u64, amp: f64, phase: f64,
+    bend: f64) -> GltfChannel {
+    // Rotation about X; forward swing is negative angle for
+    // a downward limb facing +Z. bend adds knee-style fold.
+    let times = Vec.new<f64>()
+    let values = Vec.new<f64>()
+    for k in 0..=8u64 {
+        let f = k.to_f64() / 8.0
+        let swing = (f * 6.283185307179586 + phase).sin()
+        let fold = bend
+            * std.num.max(-swing, 0.0)
+        let angle = -amp * swing + fold
+        let q = anim_q_axis(v3(1.0, 0.0, 0.0), angle)
+        times.push(f)
+        for c in 0..4u64 { values.push(q[c]) }
+    }
+    GltfChannel { node: node, path: "rotation",
+        times: times, values: values, comps: 4u64 }
+}
+
+pub fn anim_demo_model() -> GltfModel {
+    let model = model_empty()
+    model.duration = 1.0
+    // 0 hips, 1 spine, 2 neck, 3 head,
+    // 4 thigh_l 5 knee_l 6 ankle_l 7 toe_l,
+    // 8 thigh_r 9 knee_r 10 ankle_r 11 toe_r,
+    // 12 upperarm_l 13 forearm_l 14 upperarm_r 15 forearm_r
+    model.nodes.push(anim_demo_node(-1i64, v3(0.0, 0.95, 0.0)))
+    model.nodes.push(anim_demo_node(0i64, v3(0.0, 0.25, 0.0)))
+    model.nodes.push(anim_demo_node(1i64, v3(0.0, 0.30, 0.0)))
+    model.nodes.push(anim_demo_node(2i64, v3(0.0, 0.18, 0.0)))
+    model.nodes.push(anim_demo_node(0i64, v3(0.10, -0.05, 0.0)))
+    model.nodes.push(anim_demo_node(4i64, v3(0.0, -0.42, 0.0)))
+    model.nodes.push(anim_demo_node(5i64, v3(0.0, -0.42, 0.0)))
+    model.nodes.push(anim_demo_node(6i64, v3(0.0, -0.06, 0.14)))
+    model.nodes.push(anim_demo_node(0i64, v3(-0.10, -0.05, 0.0)))
+    model.nodes.push(anim_demo_node(8i64, v3(0.0, -0.42, 0.0)))
+    model.nodes.push(anim_demo_node(9i64, v3(0.0, -0.42, 0.0)))
+    model.nodes.push(anim_demo_node(10i64,
+        v3(0.0, -0.06, 0.14)))
+    model.nodes.push(anim_demo_node(1i64, v3(0.22, 0.22, 0.0)))
+    model.nodes.push(anim_demo_node(12i64, v3(0.26, -0.05, 0.0)))
+    model.nodes.push(anim_demo_node(1i64, v3(-0.22, 0.22, 0.0)))
+    model.nodes.push(anim_demo_node(14i64,
+        v3(-0.26, -0.05, 0.0)))
+    for i in 0..16u64 {
+        model.skin_joints.push(i)
+        model.inverse_bind.push(mat_identity())
+    }
+    // Legs opposite, arms opposite to same-side leg.
+    model.channels.push(anim_demo_swing(4u64, 0.55, 0.0, 0.0))
+    model.channels.push(anim_demo_swing(5u64, 0.0, 0.0, 0.7))
+    model.channels.push(anim_demo_swing(8u64, 0.55,
+        3.14159265358979, 0.0))
+    model.channels.push(anim_demo_swing(9u64, 0.0,
+        3.14159265358979, 0.7))
+    model.channels.push(anim_demo_swing(12u64, 0.40,
+        3.14159265358979, 0.0))
+    model.channels.push(anim_demo_swing(14u64, 0.40, 0.0, 0.0))
+    // Pelvis bob + sway, spine counter-rotation.
+    let hip_times = Vec.new<f64>()
+    let hip_values = Vec.new<f64>()
+    for k in 0..=8u64 {
+        let f = k.to_f64() / 8.0
+        hip_times.push(f)
+        hip_values.push(0.02
+            * (f * 6.283185307179586).sin())
+        hip_values.push(0.95 + 0.03
+            * (f * 12.566370614359172).sin())
+        hip_values.push(0.0)
+    }
+    model.channels.push(GltfChannel {
+        node: 0u64, path: "translation", times: hip_times,
+        values: hip_values, comps: 3u64 })
+    let spine_times = Vec.new<f64>()
+    let spine_values = Vec.new<f64>()
+    for k in 0..=8u64 {
+        let f = k.to_f64() / 8.0
+        let q = anim_q_axis(v3(0.0, 1.0, 0.0),
+            0.08 * (f * 6.283185307179586).sin())
+        spine_times.push(f)
+        for c in 0..4u64 { spine_values.push(q[c]) }
+    }
+    model.channels.push(GltfChannel {
+        node: 1u64, path: "rotation", times: spine_times,
+        values: spine_values, comps: 4u64 })
+    model
+}
+
+fn anim_check(mut passed: u64, mut failed: u64, ok: bool) {
+    if ok { passed = passed + 1u64 }
+    else { failed = failed + 1u64 }
+}
+
+// Headless proof (anim-test verb): blend weights, root
+// displacement, IK reach/clamp, look clamp, additive mask,
+// transition phase match, ACL packing, pose-cache reuse,
+// state speed/strafe blend, joint bytes.
+pub fn anim_self_test() -> (u64, u64, str) {
+    let passed: u64 = 0
+    let failed: u64 = 0
+    let log = ""
+    let model = anim_demo_model()
+    let rig = anim_rig_new(model)
+    let clips = anim_loco_clips(model, rig, 1.0)
+    let rig_ok = rig.valid && rig.head == 3u64
+        && rig.ankle_l == 6u64 && rig.ankle_r == 10u64
+        && rig.hips == 0u64 && clips.len() == 6u64
+    anim_check(mut passed, mut failed, rig_ok)
+    log = "${log}rig valid=${rig.valid} head=${rig.head} ankle_l=${rig.ankle_l} ankle_r=${rig.ankle_r} hips=${rig.hips} height=${rig.height} leg_l=${rig.leg_len_l} fwd=(${rig.forward.x},${rig.forward.z})\n"
+
+    // 1D blend: sums, exact nodes, midpoint split.
+    let blend_ok = true
+    for speed in [0.0f64, 0.4, 1.45, 2.8, 4.2, 9.0] {
+        let w = anim_speed_weights(speed)
+        let sum = w[0u64] + w[1u64] + w[2u64]
+        if (sum - 1.0).abs() > 0.000001 { blend_ok = false }
+    }
+    let w_walk = anim_speed_weights(ANIM_WALK_SPEED)
+    let w_mid = anim_speed_weights(
+        (ANIM_WALK_SPEED + ANIM_RUN_SPEED) * 0.5)
+    if w_walk[1u64] < 0.999 || w_mid[1u64] < 0.49
+        || w_mid[1u64] > 0.51 || w_mid[2u64] < 0.49 {
+        blend_ok = false
+    }
+    anim_check(mut passed, mut failed, blend_ok)
+    log = "${log}blend1d walk=${w_walk[1u64]} mid walk/run=${w_mid[1u64]}/${w_mid[2u64]}\n"
+
+    // 2D blend: strafe/back/fwd dominants, sums everywhere.
+    let blend2_ok = true
+    let w_strafe = anim_loco_weights(clips,
+        ANIM_STRAFE_SPEED, 0.0)
+    let w_back = anim_loco_weights(clips, 0.0,
+        -ANIM_BACK_SPEED)
+    let w_fwd = anim_loco_weights(clips, 0.0,
+        ANIM_WALK_SPEED)
+    let w_idle = anim_loco_weights(clips, 0.0, 0.0)
+    if w_strafe[4u64] < 0.9 || w_back[5u64] < 0.9
+        || w_fwd[1u64] < 0.9 || w_idle[0u64] < 0.9 {
+        blend2_ok = false
+    }
+    for vx in [-2.0f64, -0.7, 0.0, 0.7, 2.0] {
+        for vy in [-1.5f64, 0.0, 1.0, 3.0, 6.0] {
+            let w = anim_loco_weights(clips, vx, vy)
+            let sum: f64 = 0.0
+            for x in w { sum = sum + x }
+            if (sum - 1.0).abs() > 0.000001 {
+                blend2_ok = false
+            }
+        }
+    }
+    anim_check(mut passed, mut failed, blend2_ok)
+    log = "${log}blend2d strafe_r=${w_strafe[4u64]} back=${w_back[5u64]} walk=${w_fwd[1u64]} idle=${w_idle[0u64]}\n"
+
+    // Root motion: walk 2 s at authored speed through the
+    // state, applying root delta to a world position.
+    let st = anim_state_new(rig, clips.len())
+    let pos = v3(0.0, 0.0, 0.0)
+    let root_total: f64 = 0.0
+    for _i in 0..240u64 {
+        anim_state_step(mut st, clips, rig, AnimInput {
+            vel_right: 0.0, vel_fwd: ANIM_WALK_SPEED,
+            look_yaw: 0.0, look_pitch: 0.0, look_w: 0.0,
+            ground_l: 0.0, ground_r: 0.0, ik_w: 1.0,
+            dt: 1.0 / 120.0 }, 1.0)
+        pos = anim_root_apply(pos, v3(0.0, 0.0, 1.0),
+            v3(1.0, 0.0, 0.0), st.root_delta)
+        root_total = root_total + st.root_delta.z
+    }
+    let root_want = ANIM_WALK_SPEED * 2.0
+    let root_ok = (pos.z - root_want).abs()
+            < root_want * 0.03
+        && pos.x.abs() < 0.05
+        && st.weights[1u64] > 0.9
+    anim_check(mut passed, mut failed, root_ok)
+    log = "${log}root walk2s disp=${pos.z} want=${root_want} phase=${st.phase} walk_w=${st.weights[1u64]}\n"
+
+    // Root extraction: authored travelling root channel is
+    // stripped from the pose, delta carries the travel.
+    let travel_model = anim_demo_model()
+    let root_times = Vec.new<f64>()
+    let root_values = Vec.new<f64>()
+    for k in 0..=4u64 {
+        let f = k.to_f64() / 4.0
+        root_times.push(f)
+        root_values.push(0.0)
+        root_values.push(0.95)
+        root_values.push(f * 1.45)
+    }
+    // Replace hips translation channel with travelling root.
+    let kept = Vec.new<GltfChannel>()
+    for ch in travel_model.channels {
+        if ch.node == 0u64 && ch.path == "translation" {
+            continue
+        }
+        kept.push(ch.clone())
+    }
+    kept.push(GltfChannel {
+        node: 0u64, path: "translation", times: root_times,
+        values: root_values, comps: 3u64 })
+    travel_model.channels = kept
+    let travel_rig = anim_rig_new(travel_model)
+    let travel_clips = anim_loco_clips(travel_model,
+        travel_rig, 1.0)
+    let travel_pose = anim_pose_new(travel_rig.n)
+    let travel_scratch = anim_pose_new(travel_rig.n)
+    anim_blend_pose(travel_clips,
+        [0.0, 1.0, 0.0, 0.0, 0.0, 0.0], 0.5, 0.0,
+        travel_rig, mut travel_pose, mut travel_scratch)
+    let (travel_pos, _tw) = anim_fk_new(travel_rig,
+        travel_pose)
+    let travel_delta = anim_root_delta(travel_clips[1u64],
+        0.0, 1.0)
+    let extract_ok = travel_clips[1u64].root_in_pose
+        && travel_pos[travel_rig.hips].z.abs() < 0.05
+        && (travel_delta.z - 1.45).abs() < 0.01
+    anim_check(mut passed, mut failed,
+        extract_ok)
+    log = "${log}root-extract in_pose=${travel_clips[1u64].root_in_pose} hips_z@0.5=${travel_pos[travel_rig.hips].z} cycle_delta=${travel_delta.z}\n"
+
+    // Foot IK: split ground, feet land on targets; extreme
+    // delta clamps inside leg reach, no NaN.
+    let pose = anim_pose_new(rig.n)
+    let scratch = anim_pose_new(rig.n)
+    anim_blend_pose(clips, [0.0, 1.0, 0.0, 0.0, 0.0, 0.0],
+        0.25, 0.0, rig, mut pose, mut scratch)
+    let ik = anim_ik_feet(rig, mut pose, 0.08, -0.06, 1.0)
+    let ik_ok = ik.err_l < 0.02 && ik.err_r < 0.02
+    anim_check(mut passed, mut failed, ik_ok)
+    log = "${log}ik ground +0.08/-0.06 err_l=${ik.err_l} err_r=${ik.err_r} pelvis=${ik.pelvis} foot_l_y=${ik.foot_l.y} foot_r_y=${ik.foot_r.y}\n"
+    anim_blend_pose(clips, [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        0.0, 0.0, rig, mut pose, mut scratch)
+    let ik_far = anim_ik_feet(rig, mut pose, 2.0, -2.0, 1.0)
+    let (far_pos, _fw) = anim_fk_new(rig, pose)
+    let reach_l = vlen(vsub(far_pos[rig.ankle_l],
+        far_pos[rig.thigh_l]))
+    let clamp_ok = reach_l <= rig.leg_len_l * 1.001
+        && ik_far.foot_l.y == ik_far.foot_l.y
+        && ik_far.pelvis.abs() <= rig.height * 0.18 + 0.001
+    anim_check(mut passed, mut failed, clamp_ok)
+    log = "${log}ik clamp reach=${reach_l} leg=${rig.leg_len_l} pelvis=${ik_far.pelvis}\n"
+
+    // Look-at: head turns to target, clamp holds, legs still.
+    anim_blend_pose(clips, [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        0.0, 0.0, rig, mut pose, mut scratch)
+    let leg_q_before = anim_pose_q(pose, rig.thigh_l)
+    let layer = anim_layer_look(rig, pose, 0.6, 0.3, 1.0)
+    anim_apply_layer(mut pose, layer)
+    let head_fwd = anim_head_forward(rig, pose)
+    let want_fwd = anim_q_rot(
+        anim_look_delta(rig, 0.6, 0.3), rig.forward)
+    let look_dot = vdot(head_fwd, want_fwd)
+    let leg_q_after = anim_pose_q(pose, rig.thigh_l)
+    let leg_still = (leg_q_before[0u64]
+        - leg_q_after[0u64]).abs() < 0.000001
+    anim_blend_pose(clips, [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        0.0, 0.0, rig, mut pose, mut scratch)
+    let layer_clamp = anim_layer_look(rig, pose, 2.5, 0.0,
+        1.0)
+    anim_apply_layer(mut pose, layer_clamp)
+    let clamped_fwd = anim_head_forward(rig, pose)
+    let clamped_yaw = clamped_fwd.x.atan2(clamped_fwd.z)
+    let look_ok = look_dot > 0.98 && leg_still
+        && clamped_yaw <= ANIM_LOOK_YAW_MAX + 0.02
+        && clamped_yaw > 0.9
+    anim_check(mut passed, mut failed, look_ok)
+    log = "${log}look dot=${look_dot} clamped_yaw=${clamped_yaw} leg_still=${leg_still}\n"
+
+    // Additive weight 0 is exact; clip layer moves upper body.
+    anim_blend_pose(clips, [0.0, 1.0, 0.0, 0.0, 0.0, 0.0],
+        0.3, 0.0, rig, mut pose, mut scratch)
+    let before = anim_pose_q(pose, rig.head)
+    let zero_layer = anim_layer_look(rig, pose, 0.8, 0.2,
+        0.0)
+    anim_apply_layer(mut pose, zero_layer)
+    let after = anim_pose_q(pose, rig.head)
+    let zero_ok = before[0u64] == after[0u64]
+        && before[3u64] == after[3u64]
+    anim_check(mut passed, mut failed, zero_ok)
+    log = "${log}additive weight0 exact=${zero_ok}\n"
+
+    // Transition solver: incoming clip is the walk cycle
+    // phase-shifted by 0.375; solver must recover a planted
+    // alignment with a much lower score than naive offset 0.
+    let shifted_channels = Vec.new<GltfChannel>()
+    for ch in model.channels {
+        let times = Vec.new<f64>()
+        for t in ch.times {
+            let shifted = t + 0.375
+            times.push(shifted - shifted.floor())
+        }
+        // Re-sort keys by shifted time (insertion, tiny n).
+        let order = Vec.new<u64>()
+        for i in 0..times.len() { order.push(i) }
+        for i in 1..times.len() {
+            let j = i
+            while j > 0u64
+                && times[order[j - 1u64]] > times[order[j]] {
+                let tmp = order[j - 1u64]
+                order[j - 1u64] = order[j]
+                order[j] = tmp
+                j = j - 1u64
+            }
+        }
+        let sorted_times = Vec.new<f64>()
+        let sorted_values = Vec.new<f64>()
+        for idx in order {
+            sorted_times.push(times[idx])
+            for c in 0..ch.comps {
+                sorted_values.push(
+                    ch.values[idx * ch.comps + c])
+            }
+        }
+        shifted_channels.push(GltfChannel {
+            node: ch.node, path: ch.path.clone(),
+            times: sorted_times, values: sorted_values,
+            comps: ch.comps })
+    }
+    let shifted_clip = anim_clip_build("shifted",
+        shifted_channels, 1.0, ANIM_WALK_SPEED,
+        clips[1u64].stride, 0u64, 0.0, ANIM_WALK_SPEED,
+        clips[1u64].root_times.clone(),
+        clips[1u64].root_pos.clone(), false, rig.n)
+    let (offset, score_before, score_after) =
+        anim_solve_transition(clips[1u64], 0.1,
+            shifted_clip, rig)
+    let (contact_l, contact_r) = anim_clip_contacts(
+        clips[1u64], rig)
+    let transition_ok = score_after < score_before * 0.5
+        && score_after < 0.08
+    anim_check(mut passed, mut failed,
+        transition_ok)
+    log = "${log}transition offset=${offset} score ${score_before} -> ${score_after} contacts l=${contact_l} r=${contact_r}\n"
+
+    // ACL packing: round-trip error + estimate ratio.
+    let acl = anim_acl_estimate(clips[1u64], rig)
+    let acl_ok = acl.max_quat_err < 0.001
+        && acl.max_trans_err < 0.001
+        && acl.packed_bytes < acl.raw_bytes
+    anim_check(mut passed, mut failed, acl_ok)
+    log = "${log}acl walk raw=${acl.raw_bytes} packed=${acl.packed_bytes} tracks=${acl.tracks} const=${acl.constant_tracks} default=${acl.default_tracks} quat_err=${acl.max_quat_err} trans_err=${acl.max_trans_err}\n"
+
+    // Pose cache: 500 crowd states quantise to far fewer
+    // buckets; second sweep is all hits.
+    let cache = anim_cache_new(256u64)
+    for i in 0..500u64 {
+        let f = i.to_f64()
+        let key = anim_cache_key(
+            (f * 0.37) % 0.6 - 0.3, 1.25 + (f * 0.11) % 0.5,
+            f * 0.6180339887, (f * 0.23) % 0.5 - 0.25, 0.8)
+        if anim_cache_get(mut cache, key) < 0i64 {
+            anim_cache_put(mut cache, key,
+                move Vec.filled<u8>(64u64, 1u8))
+        }
+    }
+    let unique = cache.keys.len()
+    let hits_before = cache.hits
+    for i in 0..500u64 {
+        let f = i.to_f64()
+        let key = anim_cache_key(
+            (f * 0.37) % 0.6 - 0.3, 1.25 + (f * 0.11) % 0.5,
+            f * 0.6180339887, (f * 0.23) % 0.5 - 0.25, 0.8)
+        let _ = anim_cache_get(mut cache, key)
+    }
+    let cache_ok = unique < 250u64
+        && cache.hits - hits_before == 500u64
+    anim_check(mut passed, mut failed, cache_ok)
+    log = "${log}pose-cache 500 states -> ${unique} buckets, resweep hits=${cache.hits - hits_before}\n"
+
+    // State: strafe velocity picks strafe clip; run speed
+    // picks run; dominant transitions counted.
+    let st2 = anim_state_new(rig, clips.len())
+    for _i in 0..180u64 {
+        anim_state_step(mut st2, clips, rig, AnimInput {
+            vel_right: ANIM_STRAFE_SPEED, vel_fwd: 0.0,
+            look_yaw: 0.5, look_pitch: 0.1, look_w: 1.0,
+            ground_l: 0.05, ground_r: -0.05, ik_w: 1.0,
+            dt: 1.0 / 60.0 }, 1.0)
+    }
+    let strafe_ok = st2.weights[4u64] > 0.85
+        && st2.dominant == 4u64 && st2.transitions >= 1u64
+    for _i in 0..180u64 {
+        anim_state_step(mut st2, clips, rig, AnimInput {
+            vel_right: 0.0, vel_fwd: ANIM_RUN_SPEED,
+            look_yaw: 0.0, look_pitch: 0.0, look_w: 0.0,
+            ground_l: 0.0, ground_r: 0.0, ik_w: 1.0,
+            dt: 1.0 / 60.0 }, 1.0)
+    }
+    let run_ok = st2.weights[2u64] > 0.85
+        && st2.dominant == 2u64
+    anim_check(mut passed, mut failed,
+        strafe_ok && run_ok)
+    log = "${log}state strafe_w=${st2.weights[4u64]} run_w=${st2.weights[2u64]} transitions=${st2.transitions} score ${st2.last_score_before} -> ${st2.last_score_after}\n"
+
+    // Joint bytes: right size, idle != walk, finite.
+    let prep = joint_prep(model)
+    anim_state_pose(mut st2, clips, rig)
+    let bytes_run = Vec.new<u8>()
+    let _run_len = anim_pose_joint_bytes(mut prep, rig,
+        st2.pose, mut bytes_run)
+    let st3 = anim_state_new(rig, clips.len())
+    anim_state_pose(mut st3, clips, rig)
+    let bytes_idle = Vec.new<u8>()
+    let _idle_len = anim_pose_joint_bytes(mut prep, rig,
+        st3.pose, mut bytes_idle)
+    let bytes_differ = false
+    for i in 0..bytes_run.len() {
+        if bytes_run[i] != bytes_idle[i] {
+            bytes_differ = true
+        }
+    }
+    let bytes_ok = bytes_run.len()
+            == prep.joint_count * 64u64
+        && bytes_differ
+    anim_check(mut passed, mut failed, bytes_ok)
+    log = "${log}joint-bytes len=${bytes_run.len()} joints=${prep.joint_count} differ=${bytes_differ}\n"
+    (passed, failed, log)
+}
+
+// Real-asset report (anim-test [asset]): rig detection,
+// derived clips, contacts, ACL estimate, IK/look on the
+// shipped skeleton, pose-eval timing. No render.
+pub fn anim_asset_report(model: GltfModel, place_scale: f64)
+    -> (u64, u64, str) {
+    let passed: u64 = 0
+    let failed: u64 = 0
+    let log = ""
+    let rig = anim_rig_new(model)
+    let clips = anim_loco_clips(model, rig, place_scale)
+    anim_check(mut passed, mut failed, rig.valid)
+    log = "${log}asset rig valid=${rig.valid} nodes=${rig.n} joints=${model.skin_joints.len()} head=${rig.head} hips=${rig.hips} root=${rig.root} ankle_l=${rig.ankle_l} ankle_r=${rig.ankle_r} height=${rig.height} leg=${rig.leg_len_l}/${rig.leg_len_r} fwd=(${rig.forward.x},${rig.forward.z})\n"
+    for clip in clips {
+        log = "${log}clip ${clip.name} dur=${clip.duration} speed=${clip.speed} stride=${clip.stride} channels=${clip.chan_node.len()} root_in_pose=${clip.root_in_pose}\n"
+    }
+    let (contact_l, contact_r) = anim_clip_contacts(
+        clips[1u64], rig)
+    log = "${log}walk contacts l=${contact_l} r=${contact_r}\n"
+    let acl = anim_acl_estimate(clips[1u64], rig)
+    let ratio = if acl.raw_bytes > 0u64 {
+        acl.packed_bytes.to_f64() / acl.raw_bytes.to_f64()
+    } else { 0.0 }
+    anim_check(mut passed, mut failed,
+        acl.packed_bytes < acl.raw_bytes
+            && acl.max_quat_err < 0.001)
+    log = "${log}acl walk raw=${acl.raw_bytes} packed=${acl.packed_bytes} ratio=${ratio} tracks=${acl.tracks} const=${acl.constant_tracks} default=${acl.default_tracks} quat_err=${acl.max_quat_err} trans_err=${acl.max_trans_err}\n"
+    // IK + look on the real skeleton.
+    let st = anim_state_new(rig, clips.len())
+    for _i in 0..120u64 {
+        anim_state_step(mut st, clips, rig, AnimInput {
+            vel_right: 0.0, vel_fwd: ANIM_WALK_SPEED,
+            look_yaw: 0.5, look_pitch: 0.15, look_w: 1.0,
+            ground_l: rig.height * 0.06,
+            ground_r: -rig.height * 0.04, ik_w: 1.0,
+            dt: 1.0 / 60.0 }, place_scale)
+    }
+    anim_state_pose(mut st, clips, rig)
+    let head_fwd = anim_head_forward(rig, st.pose)
+    let head_yaw = head_fwd.x.atan2(head_fwd.z)
+        * if rig.forward.z < 0.0 { -1.0 } else { 1.0 }
+    anim_check(mut passed, mut failed,
+        rig.valid && head_fwd.y == head_fwd.y)
+    log = "${log}state walk_w=${st.weights[1u64]} phase=${st.phase} head_fwd=(${head_fwd.x},${head_fwd.y},${head_fwd.z}) head_yaw~${head_yaw} foot_l=${st.foot_l.y} foot_r=${st.foot_r.y}\n"
+    // Pose eval timing: blend + look + IK + joint bytes.
+    let prep = joint_prep(model)
+    let bytes = Vec.new<u8>()
+    let t0 = std.perf.now_ns()
+    let reps: u64 = 200
+    for _i in 0..reps {
+        anim_state_pose(mut st, clips, rig)
+        let _written = anim_pose_joint_bytes(mut prep, rig,
+            st.pose, mut bytes)
+    }
+    let us = (std.perf.now_ns() - t0).to_f64()
+        / reps.to_f64() / 1000.0
+    log = "${log}pose-eval ${us} us/eval (${reps} reps, blend+look+ik+bytes, VM CPU)\n"
+    (passed, failed, log)
+}
+
+test "anim blend weights sum to one" {
+    let model = anim_demo_model()
+    let rig = anim_rig_new(model)
+    let clips = anim_loco_clips(model, rig, 1.0)
+    for speed in [0.0f64, 0.7, 1.45, 3.0, 4.2, 12.0] {
+        let w = anim_speed_weights(speed)
+        assert (w[0u64] + w[1u64] + w[2u64] - 1.0).abs()
+            < 0.000001
+    }
+    for vx in [-3.0f64, -1.3, 0.0, 1.3, 3.0] {
+        for vy in [-2.0f64, -1.1, 0.0, 1.45, 4.2, 9.0] {
+            let w = anim_loco_weights(clips, vx, vy)
+            let sum: f64 = 0.0
+            for x in w { sum = sum + x }
+            assert (sum - 1.0).abs() < 0.000001
+            for x in w { assert x >= 0.0 && x <= 1.0 }
+        }
+    }
+    assert anim_loco_weights(clips, 1.3, 0.0)[4u64] > 0.9
+    assert anim_loco_weights(clips, 0.0, -1.1)[5u64] > 0.9
+}
+
+test "anim root displacement matches ground speed" {
+    let model = anim_demo_model()
+    let rig = anim_rig_new(model)
+    let clips = anim_loco_clips(model, rig, 1.0)
+    for speed in [0.8f64, 1.45, 2.8, 4.2] {
+        let st = anim_state_new(rig, clips.len())
+        let pos = v3(0.0, 0.0, 0.0)
+        // Settle weights first, then measure 2 s of travel.
+        for _i in 0..120u64 {
+            anim_state_step(mut st, clips, rig, AnimInput {
+                vel_right: 0.0, vel_fwd: speed,
+                look_yaw: 0.0, look_pitch: 0.0, look_w: 0.0,
+                ground_l: 0.0, ground_r: 0.0, ik_w: 1.0,
+                dt: 1.0 / 60.0 }, 1.0)
+        }
+        for _i in 0..240u64 {
+            anim_state_step(mut st, clips, rig, AnimInput {
+                vel_right: 0.0, vel_fwd: speed,
+                look_yaw: 0.0, look_pitch: 0.0, look_w: 0.0,
+                ground_l: 0.0, ground_r: 0.0, ik_w: 1.0,
+                dt: 1.0 / 120.0 }, 1.0)
+            pos = anim_root_apply(pos, v3(0.0, 0.0, 1.0),
+                v3(1.0, 0.0, 0.0), st.root_delta)
+        }
+        // No foot-slide: root travel == ground travel.
+        assert (pos.z - speed * 2.0).abs() < speed * 0.04
+        assert pos.x.abs() < 0.05
+    }
+}
+
+test "anim ik reach and clamp" {
+    let model = anim_demo_model()
+    let rig = anim_rig_new(model)
+    let clips = anim_loco_clips(model, rig, 1.0)
+    let pose = anim_pose_new(rig.n)
+    let scratch = anim_pose_new(rig.n)
+    anim_blend_pose(clips, [0.0, 1.0, 0.0, 0.0, 0.0, 0.0],
+        0.25, 0.0, rig, mut pose, mut scratch)
+    let ik = anim_ik_feet(rig, mut pose, 0.08, -0.06, 1.0)
+    assert ik.err_l < 0.02
+    assert ik.err_r < 0.02
+    // Impossible ground: reach clamps, pelvis clamps, finite.
+    anim_blend_pose(clips, [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        0.0, 0.0, rig, mut pose, mut scratch)
+    let far = anim_ik_feet(rig, mut pose, 5.0, -5.0, 1.0)
+    let (pos, _wq) = anim_fk_new(rig, pose)
+    assert vlen(vsub(pos[rig.ankle_l],
+        pos[rig.thigh_l])) <= rig.leg_len_l * 1.001
+    assert far.pelvis.abs() <= rig.height * 0.18 + 0.001
+    assert far.foot_l.y == far.foot_l.y
+    // Weight 0 leaves the pose untouched.
+    anim_blend_pose(clips, [0.0, 1.0, 0.0, 0.0, 0.0, 0.0],
+        0.25, 0.0, rig, mut pose, mut scratch)
+    let before = anim_pose_q(pose, rig.thigh_l)
+    let _ = anim_ik_feet(rig, mut pose, 0.2, 0.2, 0.0)
+    let after = anim_pose_q(pose, rig.thigh_l)
+    assert before[0u64] == after[0u64]
+}
+
+test "anim transition solver matches planted phase" {
+    let model = anim_demo_model()
+    let rig = anim_rig_new(model)
+    let clips = anim_loco_clips(model, rig, 1.0)
+    // Idle -> walk and walk -> run both improve plant score.
+    for pair in [[0u64, 1u64], [1u64, 2u64], [1u64, 4u64]] {
+        let (offset, before, after) =
+            anim_solve_transition(clips[pair[0u64]], 0.1,
+                clips[pair[1u64]], rig)
+        assert offset >= 0.0 && offset < 1.0
+        assert after <= before + 0.000001
+    }
+    // Contacts are half a cycle apart for a walk.
+    let (cl, cr) = anim_clip_contacts(clips[1u64], rig)
+    let apart = (cl - cr).abs()
+    assert apart > 0.3 && apart < 0.7
+}
+
+test "anim look clamp and additive mask" {
+    let model = anim_demo_model()
+    let rig = anim_rig_new(model)
+    let clips = anim_loco_clips(model, rig, 1.0)
+    let pose = anim_pose_new(rig.n)
+    let scratch = anim_pose_new(rig.n)
+    anim_blend_pose(clips, [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        0.0, 0.0, rig, mut pose, mut scratch)
+    let leg_before = anim_pose_q(pose, rig.thigh_r)
+    let layer = anim_layer_look(rig, pose, 3.0, 2.0, 1.0)
+    anim_apply_layer(mut pose, layer)
+    let fwd = anim_head_forward(rig, pose)
+    let yaw = fwd.x.atan2(fwd.z)
+    assert yaw <= ANIM_LOOK_YAW_MAX + 0.02
+    assert fwd.y <= (ANIM_LOOK_PITCH_MAX).sin() + 0.05
+    let leg_after = anim_pose_q(pose, rig.thigh_r)
+    assert leg_before[0u64] == leg_after[0u64]
+    assert leg_before[3u64] == leg_after[3u64]
+}
+
+test "anim acl pack round trip" {
+    let quats = Vec.new<Vec<f64>>()
+    quats.push([0.0, 0.0, 0.0, 1.0])
+    quats.push([0.5, 0.5, 0.5, 0.5])
+    quats.push([-0.2, 0.3, -0.1, 0.9273618495495703])
+    for q in quats {
+        let back = anim_unpack_quat(anim_pack_quat(q))
+        let dot = (q[0u64] * back[0u64]
+            + q[1u64] * back[1u64] + q[2u64] * back[2u64]
+            + q[3u64] * back[3u64]).abs()
+        assert 1.0 - dot < 0.001
+    }
+    let v = v3(0.3, -1.2, 1.5)
+    let back = anim_unpack_vec3(
+        anim_pack_vec3(v, v3(-2.0, -2.0, -2.0),
+            v3(4.0, 4.0, 4.0)),
+        v3(-2.0, -2.0, -2.0), v3(4.0, 4.0, 4.0))
+    assert vlen(vsub(back, v)) < 0.001
+}
+
+test "anim rig ignores origin root joint" {
+    // MPFB shape: a skin-joint Root at the origin must not
+    // be detected as a foot.
+    let model = anim_demo_model()
+    model.nodes.push(anim_demo_node(-1i64, v3(0.0, 0.0, 0.0)))
+    model.skin_joints.push(16u64)
+    model.inverse_bind.push(mat_identity())
+    let rig = anim_rig_new(model)
+    assert rig.valid
+    assert rig.ankle_l == 6u64
+    assert rig.ankle_r == 10u64
+}
