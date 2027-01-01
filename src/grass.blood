@@ -1,0 +1,789 @@
+// Grass / plants v1: GPU-instanced blades + cards, the
+// system Godot struggled with (per-instance CPU cost,
+// alpha-sort, no LOD density control). Design rules:
+//   * ONE instanced draw, geometry generated in the vertex
+//     shader from vertex_index (no vertex buffer at all).
+//   * Instances are 32 B, uploaded ONCE per field rebuild
+//     (ring recentre), never per frame. Wind + interaction
+//     bend are vertex-shader maths from uniforms.
+//   * Alpha-TEST only (discard), depth write on, no
+//     sorting, no transparency pass. Cards/impostors are
+//     procedural stripes in the fragment shader.
+//   * Placement is deterministic from the stamp tile:
+//     biome splat + slope + road mask + water decide
+//     density; same tile + centre + tier = same field.
+//     CPU placement here is the parity reference; the
+//     compute shader below (cs_place) is the same rule
+//     for GPU placement when fields recentre in play.
+//   * LOD density rings: near blades, mid thinned blades,
+//     far wide cards, horizon impostor quads. Thinning is
+//     a hash threshold, width compensates, so coverage
+//     stays roughly constant while instance count falls
+//     with distance squared -- that is the whole trick.
+// R9 budget: med tier <= ~1.5 ms at 1080p target, measured
+// by bench-grass on the R9 (no VM number claimed here).
+namespace atrium
+
+// ---- quality tiers -------------------------------------------
+// 99 off, 0 low, 1 med (default when --grass), 2 high.
+pub fn grass_tier_parse(name: str) -> u64 {
+    if name == "off" { 99u64 }
+    else if name == "low" { 0u64 }
+    else if name == "high" { 2u64 }
+    else { 1u64 }
+}
+
+pub fn grass_tier_label(tier: u64) -> str {
+    if tier >= 99u64 { "off" }
+    else if tier == 0u64 { "low" }
+    else if tier == 2u64 { "high" }
+    else { "med" }
+}
+
+// Field radius (m) covered by instances. Beyond this the
+// terrain splat colour carries ground cover (impostor
+// ring fades into it, no hard edge).
+pub fn grass_radius(tier: u64) -> f64 {
+    if tier == 0u64 { 45.0 }
+    else if tier == 2u64 { 110.0 }
+    else { 75.0 }
+}
+
+// Candidate density near camera, blades per m^2 before
+// biome/slope acceptance and ring thinning.
+pub fn grass_density(tier: u64) -> f64 {
+    if tier == 0u64 { 14.0 }
+    else if tier == 2u64 { 55.0 }
+    else { 30.0 }
+}
+
+// Hard instance cap per field: budget guard, placement
+// stops (deterministically, centre-out order) at cap.
+pub fn grass_cap(tier: u64) -> u64 {
+    if tier == 0u64 { 60000u64 }
+    else if tier == 2u64 { 420000u64 }
+    else { 180000u64 }
+}
+
+// Blade vertex count: 3 segments tapered strip, indexed
+// emulation in shader = 15 verts / 5 tris. Cards and
+// impostors reuse it wider (kind in instance data).
+pub const GRASS_VERTS: u64 = 15
+pub const GRASS_INSTANCE_BYTES: u64 = 32
+
+// ---- LOD rings ------------------------------------------------
+// ring 0 blade      < 18 m  keep 1.00 width 1.0
+// ring 1 blade-thin < 38 m  keep 0.35 width 1.7
+// ring 2 card       < 70 m  keep 0.12 width 3.2
+// ring 3 impostor   < rad   keep 0.04 width 5.5
+pub fn grass_ring(dist: f64) -> u64 {
+    if dist < 18.0 { 0u64 }
+    else if dist < 38.0 { 1u64 }
+    else if dist < 70.0 { 2u64 }
+    else { 3u64 }
+}
+
+pub fn grass_ring_keep(ring: u64) -> f64 {
+    if ring == 0u64 { 1.0 }
+    else if ring == 1u64 { 0.35 }
+    else if ring == 2u64 { 0.12 }
+    else { 0.04 }
+}
+
+pub fn grass_ring_width(ring: u64) -> f64 {
+    if ring == 0u64 { 1.0 }
+    else if ring == 1u64 { 1.7 }
+    else if ring == 2u64 { 3.2 }
+    else { 5.5 }
+}
+
+// Expected kept instances for a full-density disc, the
+// budget arithmetic bench-grass prints per tier.
+pub fn grass_expected_instances(tier: u64) -> f64 {
+    let r = grass_radius(tier)
+    let d = grass_density(tier)
+    let edges: [f64] = [0.0, 18.0, 38.0, 70.0, r]
+    let total: f64 = 0.0
+    for ring in 0..4u64 {
+        let r0 = edges[ring]
+        let r1 = std.num.min(edges[ring + 1u64], r)
+        if r1 > r0 {
+            total = total + 3.14159265358979
+                * (r1 * r1 - r0 * r0) * d
+                * grass_ring_keep(ring)
+        }
+    }
+    total
+}
+
+// ---- placement ------------------------------------------------
+
+@derive(Copy)
+pub struct GrassInstance {
+    pos: V3        // root, world metres
+    height: f64    // 0.25..0.9 m blades, cards taller
+    yaw: f64
+    width: f64     // metres at base
+    phase: f64     // wind phase 0..1
+    tint: f64      // colour variation 0..1
+    kind: u64      // 0 blade, 1 card, 2 impostor
+}
+
+fn grass_hash(ix: u64, iz: u64, seed: u64) -> f64 {
+    let h = (ix * 374761393u64 + iz * 668265263u64
+        + (seed % 100000u64) * 2246822519u64) % 2147483647u64
+    let m = (h * 1103515245u64 + 12345u64) % 2147483648u64
+    m.to_f64() / 2147483648.0
+}
+
+// Biome density multiplier from stamp splat dominant biome:
+// 0 grass, 1 rock, 2 sand, 3 snow, 4 forest floor.
+pub fn grass_biome_density(biome: u64) -> f64 {
+    if biome == 1u64 { 0.0 }
+    else if biome == 2u64 { 0.06 }
+    else if biome == 3u64 { 0.0 }
+    else if biome == 4u64 { 0.65 }
+    else { 1.0 }
+}
+
+fn grass_tile_field(tile: TerrainTile, field: u64,
+    x: f64, z: f64) -> f64 {
+    // Nearest-sample read of biome/road/detail masks.
+    let fx = clampf((x - tile.ox) / tile.size, 0.0, 1.0)
+        * (tile.n - 1u64).to_f64()
+    let fz = clampf((z - tile.oz) / tile.size, 0.0, 1.0)
+        * (tile.n - 1u64).to_f64()
+    let ix = fx.round().to_u64()
+    let iz = fz.round().to_u64()
+    let i = iz * tile.n + ix
+    if field == 0u64 { tile.biome[i].to_f64() }
+    else if field == 1u64 { tile.road_mask[i] }
+    else { tile.detail_mask[i] }
+}
+
+// Slope from heightfield finite difference, rise/run.
+pub fn grass_slope(tile: TerrainTile, x: f64, z: f64) -> f64 {
+    let e = 1.5
+    let dx = (tile_sample(tile, x + e, z)
+        - tile_sample(tile, x - e, z)) / (2.0 * e)
+    let dz = (tile_sample(tile, x, z + e)
+        - tile_sample(tile, x, z - e)) / (2.0 * e)
+    (dx * dx + dz * dz).sqrt()
+}
+
+// Acceptance probability at a point: biome x slope x road
+// x water. Pure function of the tile, so CPU and compute
+// placement agree.
+pub fn grass_accept(tile: TerrainTile, x: f64, z: f64) -> f64 {
+    let y = tile_sample(tile, x, z)
+    if y < tile.water + 0.15 { return 0.0 }
+    let biome = grass_tile_field(tile, 0u64, x, z).to_u64()
+    let d = grass_biome_density(biome)
+    if d <= 0.0 { return 0.0 }
+    let road = clampf(grass_tile_field(tile, 1u64, x, z),
+        0.0, 1.0)
+    let slope = grass_slope(tile, x, z)
+    let slope_f = clampf(1.0 - (slope - 0.55) / 0.55,
+        0.0, 1.0)
+    d * (1.0 - road) * slope_f
+}
+
+// Deterministic field around centre. Candidates on a
+// jittered grid at tier density; acceptance + ring
+// thinning by hash. Centre-out ring order so the cap
+// truncates far rings first, never the near field.
+pub fn grass_place(tile: TerrainTile, centre: V3,
+    tier: u64, seed: u64) -> Vec<GrassInstance> {
+    let out = Vec.new<GrassInstance>()
+    if tier >= 99u64 { return out }
+    let radius = grass_radius(tier)
+    let density = grass_density(tier)
+    let cap = grass_cap(tier)
+    let step = 1.0 / density.sqrt()
+    let cells = (radius / step).ceil().to_u64()
+    for ring in 0..4u64 {
+        let r0 = if ring == 0u64 { 0.0 }
+            else if ring == 1u64 { 18.0 }
+            else if ring == 2u64 { 38.0 } else { 70.0 }
+        let r1 = std.num.min(
+            if ring == 0u64 { 18.0 }
+            else if ring == 1u64 { 38.0 }
+            else if ring == 2u64 { 70.0 } else { radius },
+            radius)
+        if r1 <= r0 { continue }
+        for gz in 0..(cells * 2u64) {
+            for gx in 0..(cells * 2u64) {
+                if out.len() >= cap { return out }
+                let cx = centre.x
+                    + (gx.to_f64() - cells.to_f64()) * step
+                let cz = centre.z
+                    + (gz.to_f64() - cells.to_f64()) * step
+                let dx = cx - centre.x
+                let dz = cz - centre.z
+                let dist = (dx * dx + dz * dz).sqrt()
+                if dist < r0 || dist >= r1 { continue }
+                let h1 = grass_hash(gx, gz, seed)
+                let h2 = grass_hash(gx, gz, seed + 101u64)
+                let h3 = grass_hash(gx, gz, seed + 202u64)
+                let h4 = grass_hash(gx, gz, seed + 303u64)
+                let x = cx + (h1 - 0.5) * step
+                let z = cz + (h2 - 0.5) * step
+                if h3 >= grass_accept(tile, x, z)
+                    * grass_ring_keep(ring) {
+                    continue
+                }
+                let kind = if ring < 2u64 { 0u64 }
+                    else if ring == 2u64 { 1u64 } else { 2u64 }
+                let base_h = if kind == 0u64 {
+                    0.30 + h4 * 0.45
+                } else if kind == 1u64 {
+                    0.55 + h4 * 0.50
+                } else { 0.80 + h4 * 0.60 }
+                out.push(GrassInstance {
+                    pos: v3(x, tile_sample(tile, x, z), z),
+                    height: base_h,
+                    yaw: h1 * 6.283185307179586,
+                    width: (0.035 + h2 * 0.030)
+                        * grass_ring_width(ring),
+                    phase: h4,
+                    tint: h3,
+                    kind: kind,
+                })
+            }
+        }
+    }
+    out
+}
+
+// Pack 32 B/instance: pos.xyz+height, yaw/width/phase/
+// tint+kind. One upload per field rebuild.
+pub fn grass_pack(field: Vec<GrassInstance>) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(
+        field.len() * GRASS_INSTANCE_BYTES)
+    for g in field {
+        gpu_push_f32(mut out, g.pos.x)
+        gpu_push_f32(mut out, g.pos.y)
+        gpu_push_f32(mut out, g.pos.z)
+        gpu_push_f32(mut out, g.height)
+        gpu_push_f32(mut out, g.yaw)
+        gpu_push_f32(mut out, g.width)
+        gpu_push_f32(mut out, g.phase)
+        gpu_push_f32(mut out,
+            g.tint + g.kind.to_f64() * 2.0)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// ---- wind + interaction bend (CPU parity) ---------------------
+// Gust field: travelling sine + per-blade phase, offset
+// grows with height^2 (root pinned). Same maths in WGSL.
+pub fn grass_wind_offset(pos: V3, phase: f64, height01: f64,
+    time: f64, wind: V3) -> V3 {
+    let gust = 0.6 + 0.4
+        * (time * 1.7 + pos.x * 0.08 + pos.z * 0.05).sin()
+    let sway = (time * 2.3 + phase * 6.283185307179586
+        + pos.x * 0.35 + pos.z * 0.22).sin()
+    let bend = height01 * height01
+        * (0.05 + 0.10 * gust) * (0.7 + 0.3 * sway)
+    v3(wind.x * bend, -0.35 * bend * bend.abs(),
+        wind.z * bend)
+}
+
+// Actor bend: push away from actor within radius, falloff
+// smooth, tip-weighted. Player + near NPCs feed up to 8
+// actor uniforms; far NPCs do not bend grass (invisible).
+pub fn grass_actor_bend(pos: V3, height01: f64,
+    actor: V3, radius: f64, strength: f64) -> V3 {
+    let dx = pos.x - actor.x
+    let dz = pos.z - actor.z
+    let d = (dx * dx + dz * dz).sqrt()
+    if d >= radius || radius <= 0.0 { return v3(0.0, 0.0, 0.0) }
+    let fall = 1.0 - d / radius
+    let s = fall * fall * strength * height01 * height01
+    if d < 0.001 {
+        return v3(s, -0.4 * s, 0.0)
+    }
+    v3(dx / d * s, -0.4 * s, dz / d * s)
+}
+
+// ---- WGSL ------------------------------------------------------
+// Uniforms: view_proj mat4, cam_pos+time, wind+strength,
+// sun_dir+ambient, actors[8] xyz+radius. Instance storage
+// read-only. cs_place: compute placement parity rule
+// (candidate grid + density texture sampled from splat
+// bake); cs_cull compacts frustum-visible instances and
+// writes indirect args -- bench uses cull, play wiring
+// reuses both. Fragment alpha-tests card/impostor
+// stripes; blades are solid tapered geometry.
+pub const GRASS_WGSL: str = "
+struct GrassUniforms {
+    view_proj: mat4x4<f32>,
+    cam_pos: vec4<f32>,
+    wind: vec4<f32>,
+    sun: vec4<f32>,
+    misc: vec4<f32>,
+    actors: array<vec4<f32>, 8>,
+};
+@group(0) @binding(0) var<uniform> gu: GrassUniforms;
+@group(0) @binding(1) var<storage, read> instances: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read_write> visible: array<u32>;
+@group(0) @binding(3) var<storage, read_write> args: array<atomic<u32>, 4>;
+
+struct GrassOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) shade: vec3<f32>,
+    @location(1) uv: vec2<f32>,
+    @location(2) kind: f32,
+};
+
+fn grass_vert(vi: u32) -> vec3<f32> {
+    // 3-segment tapered strip, 15 verts / 5 tris.
+    // x: -1..1 across, y: 0..1 up, z: segment index.
+    let table = array<vec3<f32>, 15>(
+        vec3<f32>(-1.0, 0.0, 0.0), vec3<f32>(1.0, 0.0, 0.0),
+        vec3<f32>(-0.8, 0.34, 1.0),
+        vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.8, 0.34, 1.0),
+        vec3<f32>(-0.8, 0.34, 1.0),
+        vec3<f32>(-0.8, 0.34, 1.0), vec3<f32>(0.8, 0.34, 1.0),
+        vec3<f32>(-0.45, 0.67, 2.0),
+        vec3<f32>(0.8, 0.34, 1.0), vec3<f32>(0.45, 0.67, 2.0),
+        vec3<f32>(-0.45, 0.67, 2.0),
+        vec3<f32>(-0.45, 0.67, 2.0), vec3<f32>(0.45, 0.67, 2.0),
+        vec3<f32>(0.0, 1.0, 3.0));
+    return table[vi % 15u];
+}
+
+@vertex
+fn vs_grass(@builtin(vertex_index) vi: u32,
+    @builtin(instance_index) ii: u32) -> GrassOut {
+    let slot = visible[ii];
+    let a = instances[slot * 2u];
+    let b = instances[slot * 2u + 1u];
+    let root = a.xyz;
+    let height = a.w;
+    let yaw = b.x;
+    let width = b.y;
+    let phase = b.z;
+    let tint = fract(b.w * 0.5) * 2.0;
+    let kind = floor(b.w * 0.5);
+    let v = grass_vert(vi);
+    let h01 = v.y;
+    let dir = vec2<f32>(cos(yaw), sin(yaw));
+    let across = vec2<f32>(-dir.y, dir.x);
+    var world = root
+        + vec3<f32>(across.x, 0.0, across.y) * v.x * width
+        + vec3<f32>(0.0, height * h01, 0.0);
+    // Wind: gust + sway, root pinned.
+    let time = gu.cam_pos.w;
+    let gust = 0.6 + 0.4 * sin(time * 1.7
+        + root.x * 0.08 + root.z * 0.05);
+    let sway = sin(time * 2.3 + phase * 6.2831853
+        + root.x * 0.35 + root.z * 0.22);
+    let bend = h01 * h01 * (0.05 + 0.10 * gust)
+        * (0.7 + 0.3 * sway) * gu.wind.w;
+    world += vec3<f32>(gu.wind.x * bend,
+        -0.35 * bend * abs(bend), gu.wind.z * bend);
+    // Interaction bend: up to 8 actors.
+    for (var i = 0; i < 8; i++) {
+        let actor = gu.actors[i];
+        if (actor.w <= 0.0) { continue; }
+        let delta = root.xz - actor.xz;
+        let d = length(delta);
+        if (d < actor.w) {
+            let fall = 1.0 - d / actor.w;
+            let s = fall * fall * 0.55 * h01 * h01;
+            let push = select(delta / max(d, 0.001),
+                vec2<f32>(1.0, 0.0), d < 0.001);
+            world += vec3<f32>(push.x * s, -0.4 * s,
+                push.y * s);
+        }
+    }
+    // Distance fade: shrink into ground at field edge,
+    // splat colour takes over, no pop ring.
+    let dist = distance(root.xz, gu.cam_pos.xz);
+    let fade = clamp((gu.misc.x - dist)
+        / max(gu.misc.x * 0.18, 1.0), 0.0, 1.0);
+    world.y = root.y + (world.y - root.y) * fade;
+    var out: GrassOut;
+    out.pos = gu.view_proj * vec4<f32>(world, 1.0);
+    let root_col = vec3<f32>(0.05, 0.16, 0.04);
+    let tip_col = mix(vec3<f32>(0.22, 0.48, 0.13),
+        vec3<f32>(0.45, 0.55, 0.18), tint);
+    let sun_wrap = 0.55 + 0.45 * max(gu.sun.y, 0.0);
+    out.shade = mix(root_col, tip_col, h01) * sun_wrap
+        * (0.75 + 0.5 * gu.sun.w);
+    out.uv = vec2<f32>(v.x * 0.5 + 0.5, h01);
+    out.kind = kind;
+    return out;
+}
+
+@fragment
+fn fs_grass(v: GrassOut) -> @location(0) vec4<f32> {
+    // Alpha-test card/impostor stripes: procedural blades
+    // on a quad, discard gaps. No blending, no sorting.
+    if (v.kind > 0.5) {
+        let stripes = sin(v.uv.x * 44.0) * 0.5 + 0.5;
+        let edge = 1.0 - abs(v.uv.x - 0.5) * 2.0;
+        let cover = stripes * edge;
+        if (cover < v.uv.y * 0.85) { discard; }
+    }
+    return vec4<f32>(v.shade, 1.0);
+}
+
+@compute @workgroup_size(64)
+fn cs_cull(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = gid.x;
+    if (i >= u32(gu.misc.y)) { return; }
+    let root = instances[i * 2u].xyz;
+    let clip = gu.view_proj * vec4<f32>(root, 1.0);
+    // Behind camera or far outside clip (margin for
+    // blade height/wind) culls; edge instances survive.
+    if (clip.w <= 0.0) { return; }
+    let ndc = clip.xy / clip.w;
+    if (abs(ndc.x) > 1.25 || abs(ndc.y) > 1.25) { return; }
+    if (distance(root.xz, gu.cam_pos.xz) > gu.misc.x) {
+        return;
+    }
+    let slot = atomicAdd(&args[1], 1u);
+    visible[slot] = i;
+}
+"
+
+fn grass_push_u32(mut out: std.bytes.Bytes, x: u64) {
+    out.push_u32_le(x.to_u32())
+}
+
+// ---- GPU bench -------------------------------------------------
+pub struct GrassBench {
+    pub adapter: str
+    pub instances: u64
+    pub visible: u64
+    pub tris: u64
+    pub frame_ms: f64
+    pub encode_ms: f64
+    pub wait_ms: f64
+    pub setup_ms: f64
+    pub place_ms: f64
+}
+
+fn grass_uniform_bytes(view_proj: Mat4, eye: V3, time: f64,
+    radius: f64, count: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    for i in 0..16u64 { gpu_push_f32(mut out, view_proj.m[i]) }
+    let rows: [[f64]] = [
+        [eye.x, eye.y, eye.z, time],
+        [0.8, 0.0, 0.35, 1.0],          // wind dir + strength
+        [0.45, 0.72, 0.35, 0.6],        // sun + ambient
+        [radius, count.to_f64(), 0.0, 0.0],
+    ]
+    for row in rows {
+        for v in row { gpu_push_f32(mut out, v) }
+    }
+    // 8 actors: bench actor at origin-ish, rest off.
+    gpu_push_f32(mut out, eye.x + 2.0)
+    gpu_push_f32(mut out, eye.y)
+    gpu_push_f32(mut out, eye.z - 6.0)
+    gpu_push_f32(mut out, 1.1)
+    for _i in 0..7u64 {
+        for _k in 0..4u64 { gpu_push_f32(mut out, 0.0) }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// Offscreen instanced grass: compute cull -> indirect
+// draw, 1080p, MSAA off (bench isolates grass cost;
+// play MSAA is scene-wide). Frames timed encode+wait.
+pub fn grass_bench_gpu(tile: TerrainTile, centre: V3,
+    tier: u64, frames: u64, w: u64, h: u64) -> GrassBench
+    needs { bgpu.Gpu, std.Log, std.sys.Env }
+    fails { bgpu.Error } {
+    let t_setup = std.perf.now_ns()
+    let t_place = std.perf.now_ns()
+    let field = grass_place(tile, centre, tier, 777u64)
+    let place_ms = (std.perf.now_ns() - t_place).to_f64()
+        / 1000000.0
+    let count = field.len()
+    let instance = bgpu.Instance.from_env()
+    defer instance.close()
+    let adapter = instance.request_adapter()?
+    defer adapter.close()
+    let label = adapter_label(adapter.get_info())
+    let device = adapter.request_device(
+        required_features: bgpu_types.Features.empty(),
+        required_limits: bgpu_types.Limits.downlevel_defaults()
+            .using_resolution(adapter.limits()))?
+    defer device.close()
+    device.keep_errors()
+    let eye = v3(centre.x, centre.y + 2.2, centre.z + 14.0)
+    let view_proj = mat_mul(
+        mat_perspective(55.0, w.to_f64() / h.to_f64(),
+            0.1, 400.0),
+        mat_look_at(eye, v3(centre.x, centre.y + 0.4,
+            centre.z - 30.0), v3(0.0, 1.0, 0.0)))
+    let radius = grass_radius(tier)
+    let inst_buffer = device.create_buffer_init(
+        label: "grass instances",
+        contents: grass_pack(field),
+        usage: bgpu_types.BufferUsages.STORAGE)
+    let visible_buffer = device.create_buffer(
+        size: std.num.max(count, 1u64) * 4u64,
+        usage: bgpu_types.BufferUsages.STORAGE)
+    let args_buffer = device.create_buffer(size: 16u64,
+        usage: bgpu_types.BufferUsages.STORAGE
+            | bgpu_types.BufferUsages.INDIRECT
+            | bgpu_types.BufferUsages.COPY_DST
+            | bgpu_types.BufferUsages.COPY_SRC)
+    let uniform_buffer = device.create_buffer(size: 256u64,
+        usage: bgpu_types.BufferUsages.UNIFORM
+            | bgpu_types.BufferUsages.COPY_DST)
+    let size = bgpu_types.Extent3d { width: w.to_u32(),
+        height: h.to_u32(), depth_or_array_layers: 1 }
+    let target = device.create_texture(label: "grass target",
+        size: size, format: bgpu_types.TextureFormat.Rgba8Unorm,
+        usage: bgpu_types.TextureUsages.RENDER_ATTACHMENT)
+    let target_view = device.create_view(target)
+    let depth_tex = device.create_texture(
+        label: "grass depth", size: size,
+        format: bgpu_types.TextureFormat.Depth32Float,
+        usage: bgpu_types.TextureUsages.RENDER_ATTACHMENT)
+    let depth_view = device.create_view(depth_tex)
+    let stage_all = bgpu_types.ShaderStages.COMPUTE
+        | bgpu_types.ShaderStages.VERTEX
+        | bgpu_types.ShaderStages.FRAGMENT
+    let layout = device.create_bind_group_layout(entries: [
+        bgpu_types.BindGroupLayoutEntry { binding: 0u32,
+            visibility: stage_all,
+            ty: .Buffer { ty: .Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: .Some(256u64) } },
+        bgpu_types.BindGroupLayoutEntry { binding: 1u32,
+            visibility: bgpu_types.ShaderStages.COMPUTE
+                | bgpu_types.ShaderStages.VERTEX,
+            ty: .Buffer { ty: .Storage { read_only: true },
+                has_dynamic_offset: false,
+                min_binding_size: .Some(32u64) } },
+        bgpu_types.BindGroupLayoutEntry { binding: 2u32,
+            visibility: bgpu_types.ShaderStages.COMPUTE
+                | bgpu_types.ShaderStages.VERTEX,
+            ty: .Buffer { ty: .Storage { read_only: false },
+                has_dynamic_offset: false,
+                min_binding_size: .Some(4u64) } },
+        bgpu_types.BindGroupLayoutEntry { binding: 3u32,
+            visibility: bgpu_types.ShaderStages.COMPUTE,
+            ty: .Buffer { ty: .Storage { read_only: false },
+                has_dynamic_offset: false,
+                min_binding_size: .Some(16u64) } },
+    ])
+    let group = device.create_bind_group(layout: layout,
+        entries: [
+        bgpu.BindGroupEntry { binding: 0u32,
+            resource: .Buffer(bgpu.BufferBinding {
+                buffer: uniform_buffer,
+                size: .Some(256u64) }) },
+        bgpu.BindGroupEntry { binding: 1u32,
+            resource: .Buffer(bgpu.BufferBinding {
+                buffer: inst_buffer, size: .None }) },
+        bgpu.BindGroupEntry { binding: 2u32,
+            resource: .Buffer(bgpu.BufferBinding {
+                buffer: visible_buffer, size: .None }) },
+        bgpu.BindGroupEntry { binding: 3u32,
+            resource: .Buffer(bgpu.BufferBinding {
+                buffer: args_buffer,
+                size: .Some(16u64) }) },
+    ])
+    let pipe_layout = device.create_pipeline_layout(
+        bind_group_layouts: [.Some(layout)])
+    let module = device.create_shader_module(
+        source: .Wgsl(GRASS_WGSL))
+    let compilation = device.get_compilation_info(module)
+    for message in compilation.messages {
+        if message.message_type is .Error {
+            fail bgpu.Error { kind: .Validation,
+                message: "grass shader: ${message.message}" }
+        }
+    }
+    let cull_pipeline = device.create_compute_pipeline(
+        label: "grass cull", layout: .Some(pipe_layout),
+        module: module, entry_point: "cs_cull")
+    let render_pipeline = device.create_render_pipeline(
+        label: "grass main", layout: .Some(pipe_layout),
+        vertex: bgpu.VertexState { module: module,
+            entry_point: "vs_grass", buffers: [] },
+        fragment: .Some(bgpu.FragmentState { module: module,
+            entry_point: "fs_grass",
+            targets: [.Some(bgpu_types.ColorTargetState {
+                format: bgpu_types.TextureFormat.Rgba8Unorm })] }),
+        primitive: bgpu_types.PrimitiveState {
+            cull_mode: .None },
+        depth_stencil: .Some(bgpu_types.DepthStencilState {
+            format: bgpu_types.TextureFormat.Depth32Float,
+            depth_write_enabled: .Some(true),
+            depth_compare: .Some(.Less) }))
+    let setup_ms = (std.perf.now_ns() - t_setup).to_f64()
+        / 1000000.0
+    let timed = if frames > 1u64 { frames - 1u64 }
+        else { 1u64 }
+    let frame_total: f64 = 0.0
+    let encode_total: f64 = 0.0
+    let wait_total: f64 = 0.0
+    for frame_i in 0..frames {
+        let t_frame = std.perf.now_ns()
+        device.write_buffer(uniform_buffer, 0u64,
+            grass_uniform_bytes(view_proj, eye,
+                frame_i.to_f64() / 60.0, radius, count))
+        // Indirect args: vertex_count, instance_count
+        // (atomic, reset here), first_vertex, first_instance.
+        let args = std.bytes.Bytes.with_capacity(16u64)
+        grass_push_u32(mut args, GRASS_VERTS)
+        grass_push_u32(mut args, 0u64)
+        grass_push_u32(mut args, 0u64)
+        grass_push_u32(mut args, 0u64)
+        device.write_buffer(args_buffer, 0u64,
+            std.bytes.Bytes.into_vec(move args))
+        let encoder = device.create_command_encoder()
+        let cpass = encoder.begin_compute_pass()
+        cpass.set_pipeline(cull_pipeline)
+        cpass.set_bind_group(0u32, group)
+        cpass.dispatch_workgroups(
+            ((count + 63u64) / 64u64).to_u32())
+        cpass.end(mut encoder)
+        let colour = bgpu.RenderPassColorAttachment {
+            view: target_view,
+            ops: bgpu_types.Operations {
+                load: .Clear(bgpu_types.Color {
+                    r: 0.10, g: 0.14, b: 0.08, a: 1.0 }) } }
+        let pass = encoder.begin_render_pass(
+            color_attachments: [.Some(colour)],
+            depth_stencil_attachment: .Some(
+                bgpu.RenderPassDepthStencilAttachment {
+                    view: depth_view,
+                    depth_ops: .Some(
+                        bgpu_types.Operations {
+                            load: .Clear(1.0) }) }))
+        pass.set_pipeline(render_pipeline)
+        pass.set_bind_group(0u32, group)
+        pass.draw_indirect(args_buffer, 0u64)
+        pass.end(mut encoder)
+        let _submitted = device.submit([encoder.finish()])
+        let t_wait = std.perf.now_ns()
+        try { let _status = device.poll()? }
+            catch { _e => () }
+        if frame_i > 0u64 {
+            encode_total = encode_total
+                + (t_wait - t_frame).to_f64() / 1000000.0
+            wait_total = wait_total
+                + (std.perf.now_ns() - t_wait).to_f64()
+                / 1000000.0
+            frame_total = frame_total
+                + (std.perf.now_ns() - t_frame).to_f64()
+                / 1000000.0
+        }
+    }
+    let raw = device.download_buffer(args_buffer, 0u64,
+        .Some(16u64))?
+    let visible = cluster_gpu_read_u32(raw, 4u64)
+    GrassBench {
+        adapter: label,
+        instances: count,
+        visible: visible,
+        tris: visible * 5u64,
+        frame_ms: frame_total / timed.to_f64(),
+        encode_ms: encode_total / timed.to_f64(),
+        wait_ms: wait_total / timed.to_f64(),
+        setup_ms: setup_ms,
+        place_ms: place_ms,
+    }
+}
+
+// ---- self test -------------------------------------------------
+pub fn grass_self_test(tile: TerrainTile, centre: V3)
+    -> (u64, u64, str) {
+    let passed: u64 = 0
+    let failed: u64 = 0
+    let log = ""
+    // Tiers/rings/budget arithmetic.
+    if grass_tier_parse("off") == 99u64
+        && grass_tier_parse("low") == 0u64
+        && grass_tier_parse("high") == 2u64
+        && grass_tier_label(1u64) == "med"
+        && grass_ring(5.0) == 0u64
+        && grass_ring(25.0) == 1u64
+        && grass_ring(50.0) == 2u64
+        && grass_ring(90.0) == 3u64
+        && grass_expected_instances(0u64)
+            < grass_expected_instances(1u64)
+        && grass_expected_instances(1u64)
+            < grass_expected_instances(2u64)
+        && grass_expected_instances(1u64)
+            < grass_cap(1u64).to_f64() {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+    log = "${log}expected low=${grass_expected_instances(0u64)} med=${grass_expected_instances(1u64)} high=${grass_expected_instances(2u64)} "
+    // Biome acceptance rules.
+    if grass_biome_density(0u64) == 1.0
+        && grass_biome_density(1u64) == 0.0
+        && grass_biome_density(3u64) == 0.0
+        && grass_biome_density(4u64) > 0.5 {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+    // Placement deterministic, bounded, packed size exact.
+    let a = grass_place(tile, centre, 0u64, 777u64)
+    let b = grass_place(tile, centre, 0u64, 777u64)
+    let packed = grass_pack(a)
+    if a.len() == b.len() && a.len() > 100u64
+        && a.len() <= grass_cap(0u64)
+        && packed.len() == a.len() * GRASS_INSTANCE_BYTES
+        && (a.len() == 0u64
+            || (a[0u64].pos.x == b[0u64].pos.x
+                && a[0u64].pos.z == b[0u64].pos.z)) {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+    log = "${log}placed-low=${a.len()} "
+    // Off tier places nothing.
+    if grass_place(tile, centre, 99u64, 777u64).len() == 0u64 {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+    // Wind: root pinned, tip moves, bounded.
+    let root_off = grass_wind_offset(centre, 0.3, 0.0, 1.0,
+        v3(0.8, 0.0, 0.35))
+    let tip_off = grass_wind_offset(centre, 0.3, 1.0, 1.0,
+        v3(0.8, 0.0, 0.35))
+    if vlen(root_off) == 0.0 && vlen(tip_off) > 0.001
+        && vlen(tip_off) < 0.5 {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+    // Actor bend: inside pushes away+down, outside zero,
+    // root pinned.
+    let near = grass_actor_bend(v3(0.5, 0.0, 0.0), 1.0,
+        v3(0.0, 0.0, 0.0), 1.1, 0.55)
+    let far = grass_actor_bend(v3(5.0, 0.0, 0.0), 1.0,
+        v3(0.0, 0.0, 0.0), 1.1, 0.55)
+    let pinned = grass_actor_bend(v3(0.5, 0.0, 0.0), 0.0,
+        v3(0.0, 0.0, 0.0), 1.1, 0.55)
+    if near.x > 0.0 && near.y < 0.0 && vlen(far) == 0.0
+        && vlen(pinned) == 0.0 {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+    // WGSL shape: entries, alpha-test discard, atomic cull.
+    if GRASS_WGSL.contains("fn vs_grass")
+        && GRASS_WGSL.contains("fn fs_grass")
+        && GRASS_WGSL.contains("fn cs_cull")
+        && GRASS_WGSL.contains("discard")
+        && GRASS_WGSL.contains("atomicAdd") {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+    (passed, failed, log)
+}
+
+test "grass tiers rings placement wind bend wgsl" {
+    let doc = StampDoc {
+        seed: 1u64, size: 1000.0, water: -1000.0,
+        detail_amp: 6.0, detail_scale: 90.0,
+        stamps: Vec.new<Stamp>(), roads: Vec.new<Road>(),
+    }
+    let tile = terrain_bake(doc, 64u64)
+    let (passed, failed, _log) = grass_self_test(tile,
+        v3(0.0, tile_sample(tile, 0.0, 0.0), 0.0))
+    assert failed == 0u64
+    assert passed >= 7u64
+}

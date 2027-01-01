@@ -30,7 +30,6 @@ pub extern service WlLib {
     fn dlsym(lib: u64, name: std.ffi.CStr) -> u64 = "dlsym"
     @indirect fn display_connect(fp: u64, name: u64) -> u64
     @indirect fn display_disconnect(fp: u64, dpy: u64)
-    @indirect fn display_get_registry(fp: u64, dpy: u64) -> u64
     @indirect fn display_roundtrip(fp: u64, dpy: u64) -> i32
     @indirect fn display_dispatch_pending(fp: u64, dpy: u64) -> i32
     @indirect fn display_flush(fp: u64, dpy: u64) -> i32
@@ -82,15 +81,14 @@ pub extern service WlLib {
 // fp table indices.
 const WL_CONNECT: u64 = 0
 const WL_DISCONNECT: u64 = 1
-const WL_GET_REGISTRY: u64 = 2
-const WL_ROUNDTRIP: u64 = 3
-const WL_DISPATCH: u64 = 4
-const WL_FLUSH: u64 = 5
-const WL_ADD_LISTENER: u64 = 6
-const WL_MARSHAL: u64 = 7
-const WL_PROXY_DESTROY: u64 = 8
-const WL_MALLOC: u64 = 9
-const WL_CLOSE_FD: u64 = 10
+const WL_ROUNDTRIP: u64 = 2
+const WL_DISPATCH: u64 = 3
+const WL_FLUSH: u64 = 4
+const WL_ADD_LISTENER: u64 = 5
+const WL_MARSHAL: u64 = 6
+const WL_PROXY_DESTROY: u64 = 7
+const WL_MALLOC: u64 = 8
+const WL_CLOSE_FD: u64 = 9
 
 // Held-key bits in WlShared.held (evdev-mapped).
 pub const WL_HELD_W: u64 = 0
@@ -743,8 +741,8 @@ fn wl_sym(lib: u64, name: str) -> u64 needs { WlLib } {
             WlLib.dlsym(lib, c"wl_display_connect"),
         "wl_display_disconnect" =>
             WlLib.dlsym(lib, c"wl_display_disconnect"),
-        "wl_display_get_registry" =>
-            WlLib.dlsym(lib, c"wl_display_get_registry"),
+        "wl_registry_interface" =>
+            WlLib.dlsym(lib, c"wl_registry_interface"),
         "wl_display_roundtrip" =>
             WlLib.dlsym(lib, c"wl_display_roundtrip"),
         "wl_display_dispatch_pending" =>
@@ -856,8 +854,14 @@ pub fn wayland_open(w: u64, h: u64, title: str)
     }
     let libc = WlLib.dlopen(c_bytes("libc.so.6"), 2i32)
     if libc == 0u64 { return (.None, "libc.so.6 not loadable") }
+    // wl_display_get_registry / wl_display_sync are
+    // header-inline in wayland-client-protocol.h (marshal
+    // wrappers), NOT exported symbols: dlsym fails on them.
+    // Audited against libwayland-client.so.0 exports: every
+    // name below + *_interface data symbol is a real export.
+    // get_registry is issued as wl_display opcode 1 below.
     let names = ["wl_display_connect", "wl_display_disconnect",
-        "wl_display_get_registry", "wl_display_roundtrip",
+        "wl_display_roundtrip",
         "wl_display_dispatch_pending", "wl_display_flush",
         "wl_proxy_add_listener", "wl_proxy_marshal_array",
         "wl_proxy_destroy"]
@@ -874,6 +878,7 @@ pub fn wayland_open(w: u64, h: u64, title: str)
     if fp[WL_MALLOC] == 0u64 || fp[WL_CLOSE_FD] == 0u64 {
         return (.None, "libc missing malloc/close")
     }
+    let registry_iface = wl_sym(lib, "wl_registry_interface")
     let comp_iface = wl_sym(lib, "wl_compositor_interface")
     let surface_iface = wl_sym(lib, "wl_surface_interface")
     let seat_iface = wl_sym(lib, "wl_seat_interface")
@@ -881,7 +886,8 @@ pub fn wayland_open(w: u64, h: u64, title: str)
     let keyboard_iface = wl_sym(lib, "wl_keyboard_interface")
     let region_iface = wl_sym(lib, "wl_region_interface")
     let output_iface = wl_sym(lib, "wl_output_interface")
-    if comp_iface == 0u64 || surface_iface == 0u64
+    if registry_iface == 0u64 || comp_iface == 0u64
+        || surface_iface == 0u64
         || seat_iface == 0u64 || pointer_iface == 0u64
         || keyboard_iface == 0u64 {
         return (.None, "libwayland missing core interfaces")
@@ -897,11 +903,12 @@ pub fn wayland_open(w: u64, h: u64, title: str)
     wl.pointer_iface = pointer_iface
     wl.keyboard_iface = keyboard_iface
     wl.state = std.hot.box_new(wl_shared_new())
-    wl.registry = WlLib.display_get_registry(
-        wl.fp[WL_GET_REGISTRY], display)
+    // wl_display.get_registry: opcode 1, "n" (sync is 0).
+    wl.registry = wl_marshal(wl, display, 1u32,
+        registry_iface, 1u32, [0u64])
     if wl.registry == 0u64 {
         wayland_close(move wl)
-        return (.None, "wl_display_get_registry failed")
+        return (.None, "wl_display get_registry failed")
     }
     wl_listen(mut wl, wl.registry,
         [WlLib.cb_registry_global().raw(),

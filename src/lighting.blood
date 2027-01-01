@@ -33,6 +33,91 @@ pub const CLUSTER_NEAR: f64 = 0.5
 pub const CLUSTER_FAR: f64 = 256.0
 pub const CASCADE_COUNT: u64 = 3
 pub const SHADOW_MAP_SIZE: u64 = 2048
+// Shadow quality tiers (docs/LIGHTING.md): far coverage,
+// cascade blend band, far fade start, PCF radius (texels),
+// contact-shadow strength, NPCs cast into the far cascade.
+// Map size stays 2048^2 x3 on every tier (50 MB array);
+// tiers trade coverage/softness, not VRAM. Default play
+// tier is HIGH: shadows used to end at 140 m with NPC
+// shadows gone past the ~39 m mid split -- a hard cut the
+// user could see close by. HIGH covers 320 m, blends
+// across 30% of each split, fades the last 28% to lit.
+pub const SHADOW_TIER_LOW: u64 = 0
+pub const SHADOW_TIER_MED: u64 = 1
+pub const SHADOW_TIER_HIGH: u64 = 2
+pub const SHADOW_TIER_ULTRA: u64 = 3
+pub const SHADOW_TIER_DEFAULT: u64 = 2 // HIGH
+
+pub struct ShadowQuality {
+    tier: u64
+    far: f64 // cascade far split, metres view depth
+    blend_frac: f64 // blend band as fraction of split
+    fade_start: f64 // far fade begins at far*fade_start
+    pcf_radius: f64 // PCF kernel radius, shadow texels
+    contact: f64 // contact-shadow strength 0..1 (near)
+    npc_far: bool // NPCs cast into far cascade too
+}
+
+pub fn shadow_quality(tier: u64) -> ShadowQuality {
+    if tier == SHADOW_TIER_LOW {
+        ShadowQuality { tier: tier, far: 140.0,
+            blend_frac: 0.18, fade_start: 0.80,
+            pcf_radius: 1.0, contact: 0.0, npc_far: false }
+    } else if tier == SHADOW_TIER_MED {
+        ShadowQuality { tier: tier, far: 220.0,
+            blend_frac: 0.25, fade_start: 0.78,
+            pcf_radius: 1.5, contact: 0.25, npc_far: true }
+    } else if tier == SHADOW_TIER_ULTRA {
+        ShadowQuality { tier: tier, far: 480.0,
+            blend_frac: 0.35, fade_start: 0.68,
+            pcf_radius: 2.5, contact: 0.5, npc_far: true }
+    } else {
+        ShadowQuality { tier: SHADOW_TIER_HIGH, far: 320.0,
+            blend_frac: 0.30, fade_start: 0.72,
+            pcf_radius: 2.0, contact: 0.4, npc_far: true }
+    }
+}
+
+pub fn shadow_tier_parse(name: str) -> u64 {
+    if name == "low" { SHADOW_TIER_LOW }
+    else if name == "med" || name == "medium" {
+        SHADOW_TIER_MED
+    } else if name == "ultra" { SHADOW_TIER_ULTRA }
+    else { SHADOW_TIER_HIGH }
+}
+
+pub fn shadow_tier_label(tier: u64) -> str {
+    if tier == SHADOW_TIER_LOW { "low" }
+    else if tier == SHADOW_TIER_MED { "med" }
+    else if tier == SHADOW_TIER_ULTRA { "ultra" }
+    else { "high" }
+}
+
+// CPU mirrors of the WGSL shadow_factor fades (gpu.blood),
+// so the no-hard-cut contract is testable headless.
+pub fn shadow_blend_weight(view_z: f64, split: f64,
+    blend_frac: f64) -> f64 {
+    let start = split * (1.0 - blend_frac)
+    let t = clampf((view_z - start)
+        / std.num.max(split - start, 0.000001), 0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+pub fn shadow_far_fade(view_z: f64, far: f64,
+    fade_start: f64) -> f64 {
+    // 0 = full shadow, 1 = fully faded to lit.
+    shadow_blend_weight(view_z, far, 1.0 - fade_start)
+}
+
+pub fn shadow_edge_fade(u: f64, v: f64) -> f64 {
+    // 0 at cascade UV border, 1 inside: no hard box edge
+    // where a cascade's ortho box ends laterally.
+    let e = std.num.min(std.num.min(u, 1.0 - u),
+        std.num.min(v, 1.0 - v))
+    let t = clampf(e / 0.03, 0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
 // GPU packing contract (gpu.blood): one light = 4 vec4,
 // cluster data = per cluster [count, indices...cap] u32s.
 pub const LIGHT_PACK_BYTES: u64 = 64
@@ -104,6 +189,7 @@ pub struct Lighting {
     day_factor: f64 // 0 night .. 1 full day
     lights: Vec<Light>
     shadow_far: f64
+    shadow_tier: u64 // SHADOW_TIER_*; far/blend/PCF tier
     static_sig: u64 // static caster signature (set tris)
 }
 
@@ -120,10 +206,18 @@ pub fn lighting_at_hour(hour: f64, move lights: Vec<Light>,
         sky_horizon: col(0.0, 0.0, 0.0),
         ambient: col(0.0, 0.0, 0.0), day_factor: 0.0,
         lights: lights, shadow_far: shadow_far,
+        shadow_tier: SHADOW_TIER_DEFAULT,
         static_sig: 0u64,
     }
     lighting_set_hour(mut l, hour)
     l
+}
+
+// Apply a quality tier: far coverage follows the tier.
+pub fn lighting_set_shadow_tier(mut l: Lighting, tier: u64) {
+    let q = shadow_quality(tier)
+    l.shadow_tier = q.tier
+    l.shadow_far = q.far
 }
 
 // Sun/sky from the hour. Sun path: elevation peaks ~53deg at
@@ -178,16 +272,19 @@ pub fn lighting_set_hour(mut l: Lighting, hour: f64) {
 
 // ---- cascades --------------------------------------------------
 
-// Practical split scheme (uniform/log blend, lambda 0.75
-// toward log: near cascade stays tight, 140 m far splits
-// at ~14/41/140 m). splits[i] is cascade i's far depth.
+// Practical split scheme (uniform/log blend, lambda 0.9
+// toward log: near cascade stays tight even when far
+// coverage stretches -- 320 m far splits at ~15/55/320 m,
+// near texel unchanged from the old 140 m setup, the extra
+// range lands in mid/far where texels are coarse anyway
+// and the fade hides it). splits[i] is cascade i's far.
 pub fn cascade_splits(near: f64, far: f64) -> Vec<f64> {
     let out = Vec.new<f64>()
     for i in 1..=CASCADE_COUNT {
         let f = i.to_f64() / CASCADE_COUNT.to_f64()
         let uniform = near + (far - near) * f
         let log = near * ((far / near).ln() * f).exp()
-        out.push(lerpf(uniform, log, 0.75))
+        out.push(lerpf(uniform, log, 0.9))
     }
     out
 }
@@ -765,7 +862,7 @@ test "cascade splits are practical and monotonic" {
     // (47 m), far split is the shadow far plane.
     assert splits[0u64] < 20.0
     let studio = cascade_splits(0.5, 12.0)
-    assert studio[0u64] > 2.0 && studio[0u64] < 4.0
+    assert studio[0u64] > 1.5 && studio[0u64] < 4.0
     // Fitted cascades: radius/texel grow with split, VP maps
     // the snapped centre inside the ortho box.
     let eye = v3(0.0, 2.0, 30.0)
@@ -1003,9 +1100,9 @@ test "shadow cache redraws bounded over 240 frames" {
     let total = cache3.redraws[0u64] + cache3.redraws[1u64]
         + cache3.redraws[2u64]
     assert cache3.redraws[2u64] <= 2u64
-    assert cache3.redraws[1u64] <= 5u64
-    assert cache3.redraws[0u64] <= 12u64
-    assert total <= 19u64
+    assert cache3.redraws[1u64] <= 6u64
+    assert cache3.redraws[0u64] <= 18u64
+    assert total <= 26u64
     assert cache3.skips == 720u64 - total
     // Teleport: drift far past tolerance redraws at once.
     let far_away = cascade_fit(v3(200.0, 2.0, 30.0),
@@ -1102,4 +1199,60 @@ test "spot area and attenuation mirrors" {
     assert cluster_count() * (1u64 + CLUSTER_PER_MAX)
         == CLUSTER_DATA_U32
     assert CLUSTER_DATA_U32 * 4u64 == CLUSTER_BUFFER_BYTES
+}
+
+test "shadow quality tiers cover far and fade, no hard cut" {
+    // Tier table: coverage grows, blend/fade widen, parse
+    // round-trips, unknown falls back to high.
+    let low = shadow_quality(SHADOW_TIER_LOW)
+    let med = shadow_quality(SHADOW_TIER_MED)
+    let high = shadow_quality(SHADOW_TIER_HIGH)
+    let ultra = shadow_quality(SHADOW_TIER_ULTRA)
+    assert low.far == 140.0 && high.far == 320.0
+    assert low.far < med.far && med.far < high.far
+    assert high.far < ultra.far
+    assert !low.npc_far && med.npc_far && high.npc_far
+    assert high.blend_frac > low.blend_frac
+    assert high.fade_start < low.fade_start
+    assert shadow_tier_parse("low") == SHADOW_TIER_LOW
+    assert shadow_tier_parse("ultra") == SHADOW_TIER_ULTRA
+    assert shadow_tier_parse("bogus") == SHADOW_TIER_HIGH
+    assert shadow_tier_label(SHADOW_TIER_MED) == "med"
+    // Lambda 0.9 splits at HIGH far: near stays tight
+    // (~15 m, as the old 140 m setup), mid reaches ~55 m
+    // (NPC shadows readable well past the old 39 m cut),
+    // far covers 320 m.
+    let splits = cascade_splits(0.5, high.far)
+    assert splits[0u64] > 12.0 && splits[0u64] < 18.0
+    assert splits[1u64] > 48.0 && splits[1u64] < 62.0
+    assert splits[2u64] > 319.9 && splits[2u64] < 320.1
+    // Blend weight: 0 before the band, 0.5 mid-band, 1 at
+    // the split, monotonic -- no step at the boundary.
+    let split = splits[1u64]
+    assert shadow_blend_weight(split * 0.5, split,
+        high.blend_frac) == 0.0
+    let mid = shadow_blend_weight(
+        split * (1.0 - high.blend_frac * 0.5), split,
+        high.blend_frac)
+    assert mid > 0.45 && mid < 0.55
+    assert shadow_blend_weight(split, split,
+        high.blend_frac) == 1.0
+    // Far fade: full shadow to 72% of far, half at 86%,
+    // fully lit at far -- gradual over ~90 m at HIGH.
+    assert shadow_far_fade(high.far * 0.72, high.far,
+        high.fade_start) == 0.0
+    let ff = shadow_far_fade(high.far * 0.86, high.far,
+        high.fade_start)
+    assert ff > 0.45 && ff < 0.55
+    assert shadow_far_fade(high.far, high.far,
+        high.fade_start) == 1.0
+    // Edge fade: 0 on the cascade border, 1 inside.
+    assert shadow_edge_fade(0.0, 0.5) == 0.0
+    assert shadow_edge_fade(0.5, 1.0) == 0.0
+    assert shadow_edge_fade(0.5, 0.5) == 1.0
+    // Tier setter drives Lighting far coverage.
+    let l = lighting_at_hour(10.2, Vec.new<Light>(), 140.0)
+    lighting_set_shadow_tier(mut l, SHADOW_TIER_HIGH)
+    assert l.shadow_far == 320.0
+    assert l.shadow_tier == SHADOW_TIER_HIGH
 }

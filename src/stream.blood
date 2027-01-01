@@ -1166,7 +1166,7 @@ pub fn stream_self_test(doc: StampDoc) -> (u64, u64, str) {
 pub fn stream_play_loop(doc: StampDoc, w: u64, h: u64,
     max_frames: u64, uncapped: bool, move model: GltfModel,
     light_count: u64, hour: f64, cycle: bool,
-    cloud_tier: u64, move win: Window)
+    cloud_tier: u64, msaa_want: u64, shadow_tier: u64, move win: Window)
     needs { std.sys.Stdio, std.sys.Env, X11Lib, WlLib,
         std.Unsafe, bgpu.Gpu,
         std.Log }
@@ -1242,14 +1242,17 @@ pub fn stream_play_loop(doc: StampDoc, w: u64, h: u64,
             lp.z)
     }
     let fixture_tris = lighting_demo_tris(demo_lights)
-    scene_set_lighting(mut scene,
-        lighting_at_hour(hour, demo_lights, 140.0))
+    let stream_lighting = lighting_at_hour(hour,
+        demo_lights, 140.0)
+    lighting_set_shadow_tier(mut stream_lighting,
+        shadow_tier)
+    scene_set_lighting(mut scene, move stream_lighting)
     let tris0 = scene.set.len()
     window_loading(mut win, 0.93, "Opening GPU")
     let opened_gpu = try {
         gpu_play_open(move scene, win.dpy, win.win,
             win.backend, win.w, win.h, uncapped, 32u64,
-            cloud_tier)?
+            cloud_tier, msaa_want)?
     } catch {
         e => {
             out("play --stream gpu unavailable: ${e.message}\n")?
@@ -1421,8 +1424,9 @@ pub fn stream_play_loop(doc: StampDoc, w: u64, h: u64,
             draw: cd })
         let dyn = stream_portal_tris(world)
         for t in fixture_tris { dyn.push(t) }
+        let dyn_n_all = dyn.len()
         gpu_play_frame(mut gpu, eye, target, placed, instances,
-            dyn)
+            dyn, dyn_n_all)
         input.toggle_view = false
         frames = frames + 1u64
         let frame_ms = (std.perf.now_ns() - frame_t0).to_f64()

@@ -252,3 +252,16 @@ should be unchanged within noise. If joints-cpu is still
 multi-ms at 500, the remaining cost is `write_buffer` itself
 (500 calls) and the next slice is one assembled upload or a
 joint storage buffer, not evaluation.
+
+## Upload budget (perf3, Jan 1 R9: 1.05 MB/frame)
+
+Per-stream counters in the play exit line (`up-globals`,
+`up-joints`, `up-morph`, `up-dyn`, `up-ui`, `up-cloud`,
+`up-lights`). Cuts: UI local-space compact indexed quads
+(52 B x 4, slot-cached by content hash, surface transforms
+in storage ~64 B/surface); dyn tris compact 40 B vertex,
+static segment hash-cached, animated segment only per frame,
+static index patterns uploaded once; globals dirty-slot runs.
+Target <100 KB/frame at 50 NPCs, R9 verdict owed.
+Quality defaults for the R9 floor: MSAA2 (`--msaa 4` to
+restore), cloud low marches alternate frames.

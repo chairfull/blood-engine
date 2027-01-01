@@ -52,10 +52,12 @@ pub const UI_DEPTH_TOP: u64 = 1    // always on top (HUD, prompts)
 // GPU contract (gpu.blood builds exactly this; regression-asserted
 // in both files after the 272 B Globals drift lesson):
 //   uniform UiGlobals { view_proj: mat4, params: vec4 } = 80 B
-//   vertex: pos3 a2 b2 col4 border4 misc4 = 19 f32 = 76 B
+//   vertex (gpu.blood UI_VERT_SIZE): local2 a2 b2 col
+//   unorm8x4 border unorm8x4 misc4 surf u32 = 52 B indexed,
+//   surface transforms in a storage buffer (perf3).
 pub const UI_UNIFORM_SIZE: u64 = 80
-pub const UI_VERTEX_SIZE: u64 = 76
-pub const UI_QUAD_FLOATS: u64 = 19
+pub const UI_VERTEX_SIZE: u64 = 52
+pub const UI_QUAD_FLOATS: u64 = 13
 
 // ---- Font -----------------------------------------------------
 //

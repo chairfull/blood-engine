@@ -45,15 +45,44 @@ tint now from the cycle). Baked env probes replace both
 later (PBR roadmap).
 
 **Cascades.** 3 cascades, 2048² depth array, practical
-(uniform/log, λ=0.5) splits over 0.5 m..shadow_far
-(play 140 m → splits ≈12/40/140 m; studio 12 m). Each
-cascade ortho-fits its frustum slice's bounding sphere
-and **texel-snaps** its centre in light space, so
+(uniform/log, λ=0.9) splits over 0.5 m..shadow_far.
+Each cascade ortho-fits its frustum slice's bounding
+sphere and **texel-snaps** its centre in light space, so
 sub-texel camera motion leaves the map bit-identical.
-Fragment selects by view depth, blends across the last
-10% before each split, fades beyond the far split, PCF
-3×3, normal offset ~1.5 texels. Set/terrain, dynamic
-props and characters all cast (hair still does not).
+Fragment selects by view depth, blends across the tier
+blend band before each split, fades to lit over the far
+fade range, edge-fades at the cascade UV border (no hard
+box line), 12-tap rotated Poisson PCF with PCSS-lite
+radius growth per cascade layer, contact-shadow taps in
+the near cascade, normal offset ~1.5 texels.
+Set/terrain, dynamic props and characters all cast
+(hair still does not).
+
+**Shadow tiers** (`play --shadows low|med|high|ultra`,
+default **high**; bench-lights prints the sweep). Map
+size is 2048²×3 on every tier — tiers trade coverage and
+softness, not VRAM. λ=0.9 keeps the near split tight
+(~15 m) even as far stretches, so extra range lands in
+mid/far where texels are coarse and the fade hides it:
+
+| tier | far | splits m | blend | fade from | PCF r | NPC far |
+|---|---|---|---|---|---|---|
+| low | 140 m | ~8/29/140 | 18% | 112 m | 1.0 | no |
+| med | 220 m | ~11/41/220 | 25% | 172 m | 1.5 | yes |
+| high | 320 m | ~15/55/320 | 30% | 230 m | 2.0 | yes |
+| ultra | 480 m | ~21/76/480 | 35% | 326 m | 2.5 | yes |
+
+Before this, play ended shadows at 140 m and NPC shadows
+at the ~39 m mid split — a visible hard cut close by.
+Now NPCs cast into the far cascade on med+ (stagger +
+dynamic budget keep redraws bounded; a coarse blob at
+100 m beats a cut), and every boundary fades. Static far
+shadows are cache hits until sun/drift, so the 320 m
+coverage is near-free per frame; fragment cost is
+≤36 compare taps in the near blend band
+(2 cascades + contact), 12 elsewhere. A baked static far-shadow/lightmap layer is
+the next step if far texels (~32 cm at high) read too
+coarse — not built; the fade covers it for now.
 
 **Static cache + stagger.** Per-cascade cache state
 (sun direction, snapped centre, radius, static caster
@@ -173,11 +202,11 @@ cloud/smoke below is CPU reference + standalone WGSL,
 not wired, no R9 number yet.
 
 Draw distances: camera far plane 2500 m (play), shadow
-cascades 0.5 m..140 m in play (12 m studio), clustered
+cascades 0.5 m..320 m in play at high tier (12 m studio), clustered
 lights assigned over 0.5..256 m, cloud march clamped at
 2200 m with distance fade over the last 25% so the slab
-never pops at the far plane. Beyond 140 m there are no
-shadows; beyond 256 m no clustered lights; the sky/cloud
+never pops at the far plane. Beyond the tier far (320 m high) shadows
+are fully faded; beyond 256 m no clustered lights; the sky/cloud
 layer is the only thing meant to read at kilometre range.
 
 ## Volumetric cloud / smoke v1 (design, not wired)

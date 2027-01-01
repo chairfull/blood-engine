@@ -1409,7 +1409,10 @@ fn play_ui_hud(font: UiFont, ptr: UiPointer, hud_ms: f64,
         bar.pad = 0.0
         bar.radius = 1.0
         bar.w = 4.0
-        bar.h = clampf(t / 33.0, 0.04, 1.0) * 44.0
+        // Quantised bar height: HUD quad hash hits
+        // between graph changes (perf3).
+        bar.h = (clampf(t / 33.0, 0.04, 1.0) * 22.0)
+            .floor() * 2.0
         if t > 16.6 {
             bar.bg_r = 0.95; bar.bg_g = 0.55; bar.bg_b = 0.30
         } else {
@@ -1473,7 +1476,8 @@ fn play_ui_sign(font: UiFont, ptr: UiPointer, centre: V3,
     let sub = ui_label(
         "NPCS ${npc_count}   HOUR ${ui_fmt_fixed(hour, 1u64)}",
         20.0)
-    let day = ui_progress(hour / 24.0, 300.0, 14.0)
+    let day = ui_progress((hour / 24.0 * 64.0).floor()
+        / 64.0, 300.0, 14.0)
     day.r = 0.95; day.g = 0.75; day.b = 0.35
     let hint = ui_label("E USE - F POSSESS - WASD MOVE", 16.0)
     hint.r = 0.70; hint.g = 0.78; hint.b = 0.85
@@ -1555,7 +1559,10 @@ fn play_ui_build(font: UiFont, ptr: UiPointer, player: Player,
         let npc = world.npcs[i]
         // Screen-constant at true distance (clamp only
         // extremes), fading out 25-45 m.
-        let fade = clampf((45.0 - best_d) / 20.0, 0.12, 1.0)
+        // Quantised fade: continuous alpha re-uploaded
+        // every nameplate every frame (perf3).
+        let fade = clampf(((45.0 - best_d) / 20.0 * 16.0)
+            .floor() / 16.0, 0.12, 1.0)
         let name = ui_label(npc_name(npc.name_idx), 15.0)
         name.weight = 1.15
         name.a = fade
@@ -2069,7 +2076,7 @@ pub fn play_loop(doc: StampDoc, tile: TerrainTile, w: u64,
     h: u64, max_frames: u64, uncapped: bool,
     npc_count: u64, move model: GltfModel,
     light_count: u64, hour: f64, cycle: bool, dynres_on: bool,
-    cloud_tier: u64, move win: Window)
+    cloud_tier: u64, msaa_want: u64, shadow_tier: u64, grass_tier: u64, move win: Window)
     needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, X11Lib, WlLib, PadLib, std.Unsafe, AudioLib, bgpu.Gpu, std.Log }
     fails { std.sys.IoError } {
     let hour = hour // owned copy; --cycle advances it
@@ -2081,6 +2088,13 @@ pub fn play_loop(doc: StampDoc, tile: TerrainTile, w: u64,
     }
     window_loading(mut win, 0.58, "Building world")
     let player = play_spawn(doc)
+    // Grass field (docs/GRASS.md): deterministic placement
+    // from stamp biome/splat around the player; recentred
+    // as the player moves (gpu draw hook in gpu.blood).
+    let grass_centre = v3(player.x,
+        tile_sample(tile, player.x, player.z), player.z)
+    let grass_field = grass_place(tile, grass_centre,
+        grass_tier, 777u64)
     // NPC base placement (centred, feet y=0) computed before
     // the model moves into the scene. World grid from the play
     // tile (256); anchor is the player spawn.
@@ -2115,8 +2129,10 @@ pub fn play_loop(doc: StampDoc, tile: TerrainTile, w: u64,
     for t in lighting_demo_tris(demo_lights) {
         scene.set.push(t)
     }
-    scene_set_lighting(mut scene,
-        lighting_at_hour(hour, demo_lights, 140.0))
+    let play_lighting = lighting_at_hour(hour, demo_lights,
+        140.0)
+    lighting_set_shadow_tier(mut play_lighting, shadow_tier)
+    scene_set_lighting(mut scene, move play_lighting)
     let boxes = phys_town_boxes(pad_x, pad_y, pad_z)
     let pawns = pawn_demo_world(player, tile)
     pawn_sync_npcs(mut pawns, mut world)
@@ -2171,7 +2187,7 @@ pub fn play_loop(doc: StampDoc, tile: TerrainTile, w: u64,
     let tris = scene.set.len()
     window_loading(mut win, 0.90, "Opening GPU")
     let opened_gpu = try {
-        gpu_play_open(move scene, win.dpy, win.win, win.backend, win.w, win.h, uncapped, npc_count + 1u64, cloud_tier)?
+        gpu_play_open(move scene, win.dpy, win.win, win.backend, win.w, win.h, uncapped, npc_count + 1u64, cloud_tier, msaa_want)?
     } catch {
         e => {
             out("play gpu unavailable: ${e.message}\n")?
@@ -2180,10 +2196,11 @@ pub fn play_loop(doc: StampDoc, tile: TerrainTile, w: u64,
         }
     }
     let gpu = opened_gpu
+    gpu_play_set_grass(mut gpu, grass_field, grass_tier)
     window_loading(mut win, 1.0, "Ready")
     window_loading_done(mut win)
     errdefer gpu_play_close(move gpu)
-    out("play ${win.w}x${win.h} adapter=\"${gpu.adapter_label}\" msaa=${gpu.msaa_count} present=${gpu.present_label} tris=${tris} npcs=${world.npcs.len()} quests=${quests.quests.len()} quest-errors=${quests.errors.len()} lights=${light_count} clouds=${cloud_tier_label(cloud_tier)} time=${hour} cycle=${cycle} audio=${audio_out.label} pad=${if pad.present { pad.path } else { "none" }} dynres=${dynres_on} crates=${phys.crates.len()} WASD + mouse, Shift run, Space jump, E use (sit/drive/talk), F possess, V view, O outfit, P profile, F5 save, F9 load, Esc mouse lock, Q quit\n")?
+    out("play ${win.w}x${win.h} adapter=\"${gpu.adapter_label}\" msaa=${gpu.msaa_count} present=${gpu.present_label} tris=${tris} npcs=${world.npcs.len()} quests=${quests.quests.len()} quest-errors=${quests.errors.len()} lights=${light_count} clouds=${cloud_tier_label(cloud_tier)} shadows=${shadow_tier_label(shadow_tier)} grass=${grass_tier_label(grass_tier)} grass-instances=${grass_field.len()} time=${hour} cycle=${cycle} audio=${audio_out.label} pad=${if pad.present { pad.path } else { "none" }} dynres=${dynres_on} crates=${phys.crates.len()} WASD + mouse, Shift run, Space jump, E use (sit/drive/talk), F possess, V view, O outfit, P profile, F5 save, F9 load, Esc mouse lock, Q quit\n")?
     let input = win_input_new()
     let sim = sim_new()
     let frames: u64 = 0
@@ -2478,6 +2495,7 @@ pub fn play_loop(doc: StampDoc, tile: TerrainTile, w: u64,
         for t in phys_crate_tris(phys, col(0.72, 0.52, 0.32)) {
             dyn_tris.push(t)
         }
+        let dyn_static_n = dyn_tris.len()
         for t in cloth_tris(cloth, col(0.75, 0.25, 0.25)) {
             dyn_tris.push(t)
         }
@@ -2489,9 +2507,26 @@ pub fn play_loop(doc: StampDoc, tile: TerrainTile, w: u64,
         let gpu_t0 = std.perf.now_ns()
         let gpu_ms_before = [gpu.ms_upload, gpu.ms_shadow,
             gpu.ms_cloud, gpu.ms_main, gpu.ms_ui, gpu.ms_wait]
+        // Grass recentring: rebuild field when the player
+        // leaves the inner ring (upload once per rebuild).
+        if grass_tier < 99u64 {
+            let gdx = player.x - grass_centre.x
+            let gdz = player.z - grass_centre.z
+            let glim = grass_radius(grass_tier) * 0.35
+            if gdx * gdx + gdz * gdz > glim * glim {
+                grass_centre = v3(player.x,
+                    tile_sample(tile, player.x, player.z),
+                    player.z)
+                grass_field = grass_place(tile, grass_centre,
+                    grass_tier, 777u64)
+                gpu_play_set_grass(mut gpu, grass_field,
+                    grass_tier)
+            }
+        }
         prof_begin(mut prof, ZONE_GPU_SUBMIT)
         gpu_play_frame(mut gpu, eye, target,
-            placed.clone(), instances, dyn_tris)
+            placed.clone(), instances, dyn_tris,
+            dyn_static_n)
         prof_end(mut prof, ZONE_GPU_SUBMIT)
         prof_record(mut prof, ZONE_GPU_UPLOAD,
             ((gpu.ms_upload - gpu_ms_before[0u64])

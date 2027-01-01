@@ -22,6 +22,7 @@
 //   atrium bench-cluster [asset] [n]  Nanite-lite clusters/LOD
 //                               CPU select (docs/NANITE.md)
 //   atrium bench-cluster-gpu [asset] [n] [frames] [dist] [hiz]
+//   atrium bench-grass [tier] [frames] [doc]  GPU instanced grass
 //                               compute cull + indirect arms
 //   atrium shot-cluster [path] [asset] [dist]  selected clusters,
 //                               debug colours, software render
@@ -731,6 +732,9 @@ pub fn main() fails { std.sys.IoError } {
             let npc_asset = "assets/CesiumMan.glb"
             let light_count: u64 = 0
             let cloud_tier: u64 = 0 // low; --clouds off|low|med
+            let msaa_want: u64 = 2 // R9 floor; --msaa 1|2|4
+            let shadow_tier = SHADOW_TIER_DEFAULT
+            let grass_tier: u64 = 99 // off; --grass[=low|med|high]
             let hour: f64 = 10.2
             let world_name = "normal"
             let pargs = Vec.new<str>()
@@ -749,6 +753,18 @@ pub fn main() fails { std.sys.IoError } {
                     cloud_tier = cloud_tier_parse(
                         args[ai + 1u64])
                     ai = ai + 2u64
+                } else if a == "--msaa"
+                    && ai + 1u64 < args.len() {
+                    msaa_want = parse_u64(args[ai + 1u64])
+                    ai = ai + 2u64
+                } else if a == "--shadows"
+                    && ai + 1u64 < args.len() {
+                    shadow_tier = shadow_tier_parse(
+                        args[ai + 1u64])
+                    ai = ai + 2u64
+                } else if a == "--grass" {
+                    grass_tier = 1u64
+                    ai = ai + 1u64
                 } else if a == "--time"
                     && ai + 1u64 < args.len() {
                     hour = parse_f64(args[ai + 1u64])
@@ -841,11 +857,52 @@ pub fn main() fails { std.sys.IoError } {
             if stream_mode {
                 stream_play_loop(doc, w, h, frames, uncapped,
                     move model, light_count, hour, cycle,
-                    cloud_tier, move win)?
+                    cloud_tier, msaa_want, shadow_tier, move win)?
             } else {
                 play_loop(doc, tile, w, h, frames, uncapped,
                     npc_count, move model, light_count, hour,
-                    cycle, dynres_on, cloud_tier, move win)?
+                    cycle, dynres_on, cloud_tier, msaa_want, shadow_tier, grass_tier,
+                    move win)?
+            }
+        } else if verb == "bench-grass" {
+            // bench-grass [tier] [frames] [doc]: GPU
+            // instanced blades/cards, compute cull +
+            // indirect draw, 1920x1080 (docs/GRASS.md).
+            let tier = if args.len() > 1u64 {
+                grass_tier_parse(args[1u64]) } else { 1u64 }
+            let frames = if args.len() > 2u64 {
+                parse_u64(args[2u64]) } else { 60u64 }
+            let doc_path = if args.len() > 3u64 {
+                args[3u64] } else { "terrain/demo.stamps" }
+            let data = std.sys.Fs.read(doc_path)?
+            let doc = stamp_doc_parse(move data)
+            let tile = terrain_bake(doc, 256u64)
+            let spawn = play_spawn(doc)
+            let centre = v3(spawn.x,
+                tile_sample(tile, spawn.x, spawn.z), spawn.z)
+            let (passed, failed, log) = grass_self_test(
+                tile, centre)
+            out("grass-self-test passed=${passed} failed=${failed} ${log}\n")?
+            for t in 0..3u64 {
+                out("grass tier=${grass_tier_label(t)} radius=${grass_radius(t)}m density=${grass_density(t)}/m2 expected-instances=${grass_expected_instances(t)} cap=${grass_cap(t)} instance-bytes=${GRASS_INSTANCE_BYTES}\n")?
+            }
+            if tier < 99u64 {
+                let result = try {
+                    grass_bench_gpu(tile, centre, tier,
+                        if frames == 0u64 { 60u64 }
+                        else { frames },
+                        1920u64, 1080u64)?
+                } catch {
+                    e => {
+                        out("bench-grass gpu unavailable: ${e.message}\n")?
+                        GrassBench { adapter: "none",
+                            instances: 0u64, visible: 0u64,
+                            tris: 0u64, frame_ms: 0.0,
+                            encode_ms: 0.0, wait_ms: 0.0,
+                            setup_ms: 0.0, place_ms: 0.0 }
+                    }
+                }
+                out("bench-grass tier=${grass_tier_label(tier)} 1920x1080 adapter=\"${result.adapter}\" instances=${result.instances} visible=${result.visible} tris=${result.tris} place ${result.place_ms} ms setup ${result.setup_ms} ms frame-mean ${result.frame_ms} ms (encode ${result.encode_ms} + wait ${result.wait_ms}) budget-med<=1.5ms-r9\n")?
             }
         } else if verb == "replay" {
             // replay [script|-] [doc]  default: built-in script
@@ -1363,6 +1420,17 @@ pub fn main() fails { std.sys.IoError } {
                 let texel_cm = c.texel * 100.0
                 out("  cascade${i} split=${c.split_far} m radius=${c.radius} m texel=${texel_cm} cm stagger=${shadow_stagger(i)}f redraws/240f dyn=${cache_dyn.redraws[i]} static=${cache_static.redraws[i]}\n")?
             }
+            for tier in [SHADOW_TIER_LOW, SHADOW_TIER_MED,
+                SHADOW_TIER_HIGH, SHADOW_TIER_ULTRA] {
+                let q = shadow_quality(tier)
+                let tc = cascade_fit(eye, target, PLAY_FOV,
+                    16.0 / 9.0, lighting.sun_dir, q.far)
+                // Worst fragment: blend band samples two
+                // cascades (12 taps each) + near contact 12.
+                let taps = 24u64
+                    + if q.contact > 0.0 { 12u64 } else { 0u64 }
+                out("  shadows=${shadow_tier_label(tier)} far=${q.far} m splits=${tc[0u64].split_far}/${tc[1u64].split_far}/${tc[2u64].split_far} m texel-cm=${tc[0u64].texel * 100.0}/${tc[1u64].texel * 100.0}/${tc[2u64].texel * 100.0} blend=${q.blend_frac} fade-from=${q.far * q.fade_start} m pcf-radius=${q.pcf_radius} texels taps<=${taps} npc-far=${q.npc_far}\n")?
+            }
             out("  draws/frame main=${main_draws} (sky+set+dyn+${instances} instances+UI<=3) shadow-avg=${avg_shadow_draws} (dyn worst case; static redraws/240f=${redraws_static}) set-tris=${set_tris} shadow-tris/frame-avg=${avg_shadow_tris} (excl. character tris)\n")?
             out("  gpu ms: yours -- ./bin/cannibal play --lights ${n} --time ${hour} --uncapped (frame-mean + shadow-redraws/skips + cluster-assign on exit)\n")?
         } else if verb == "systems-test"
@@ -1634,7 +1702,7 @@ pub fn main() fails { std.sys.IoError } {
             let worst_ms = worst_ns.to_f64() / 1000000.0
             out("bench ${n} frames 960x540 software: mean ${mean_ms} ms, worst ${worst_ms} ms (checksum ${checksum})\n")?
         } else {
-            out("atrium — headless engine verbs:\n  shot [path] [time]  render one frame to PNG (default shot.png, t=0.35)\n  shot-gltf [path] [asset] [time] [sw|gpu]\n  shot-studio [path] [asset] [atlas|-] [yaw] [mode] [w] [h] [anim|-] [anim_index] [t] [hair] [sw|gpu]\n  shot-gpu [path] [asset] [atlas|-] [yaw] [mode] [w] [h] [anim|-] [anim_index] [t] [hair]\n  bench-gpu [frames] [asset] [atlas|-]  1920x1080 GPU frames\n  bench-gpu-crowd [n] [frames] [shot|-] [asset] [atlas|-]  N skinned instances, 1920x1080 GPU\n  bake [in.glb] [atlas|-] [out.atrium-asset]\n  shot-baked [path] [asset] [atlas|-] [yaw] [mode] [w] [h]\n  bench-load [in.glb] [atlas|-] [baked] [iters]\n  bench-skin [asset] [atlas|-] [iters]\n  bench-crowd [asset] [atlas|-] [count] [frames] [w] [h] [shot|-]\n  bench-cluster [asset] [n instances]  Nanite-lite CPU select sweep\n  bench-cluster-gpu [asset] [n] [frames] [dist] [hiz]  compute cull + indirect arms (all/cpu/gpu)\n  bench-lights [n] [hour] [doc]  clustered lights/cascades CPU bench\n  play --lights N --time H [--cycle]  demo light rig + day/night\n  shot-pbr [path] [w] [h] [gpu|sw]  PBR material grid demo\n  shot-cluster [path] [asset] [dist]  selected clusters, debug colours\n  shot-terrain [path] [doc] [tile_n]\n  nav-test [doc] [tile_n]  grid A* over terrain walkable mask\n  play [--uncapped] [--npcs N] [--npc-asset path] [doc] [w] [h] [frames]  window: WASD + mouse, NPCs on nav paths (default 20, 0=none), Esc mouse lock, Q quit, frame HUD\n  replay [script|-] [doc]  headless step/input/expect proof\n  ui-test  headless 3D-native UI layout/raycast/projection proof\n  face-test [asset|-]  face/hair proof: sparse morphs, layers, visemes, hair LOD\n  shot-face [path] [asset] [atlas|-] [expr] [t] [hair-lod] [sw|gpu] [w] [h]  face closeup\n  stream-test [doc]  headless streaming cells: traversal/residency/bake/eviction/portal\n  quest-test [doc]  headless areas/look-at/event-bus/quest/storylet/memory replay\n  anim-test [asset|-]  blend/root/IK/look/transition/ACL headless proof\n  play --stream [doc] [w] [h] [frames]  streamed 4x4 cells x2 regions, portal at pad\n  systems-test        AAA systems v1 cores: audio/particles/save/phys/npc/platform/profile\n  audio-test | particles-test | save-test | phys-test | npc-test | platform-test\n  profile [frames]    CPU zones + pass ring over systems workload (P = HUD in play)\n  play --dynres       dynamic resolution controller (default off, R9 verdict owed)\n  play --world large  4x world, streamed cells + horizon ring (~1.9 km visible)\n  bench-cloud         volumetric cloud bench + quality steps\n  bench [frames]      render N frames, print mean frame ms\n  bench-gltf [frames] [asset]\n")?
+            out("atrium — headless engine verbs:\n  shot [path] [time]  render one frame to PNG (default shot.png, t=0.35)\n  shot-gltf [path] [asset] [time] [sw|gpu]\n  shot-studio [path] [asset] [atlas|-] [yaw] [mode] [w] [h] [anim|-] [anim_index] [t] [hair] [sw|gpu]\n  shot-gpu [path] [asset] [atlas|-] [yaw] [mode] [w] [h] [anim|-] [anim_index] [t] [hair]\n  bench-gpu [frames] [asset] [atlas|-]  1920x1080 GPU frames\n  bench-gpu-crowd [n] [frames] [shot|-] [asset] [atlas|-]  N skinned instances, 1920x1080 GPU\n  bake [in.glb] [atlas|-] [out.atrium-asset]\n  shot-baked [path] [asset] [atlas|-] [yaw] [mode] [w] [h]\n  bench-load [in.glb] [atlas|-] [baked] [iters]\n  bench-skin [asset] [atlas|-] [iters]\n  bench-crowd [asset] [atlas|-] [count] [frames] [w] [h] [shot|-]\n  bench-cluster [asset] [n instances]  Nanite-lite CPU select sweep\n  bench-cluster-gpu [asset] [n] [frames] [dist] [hiz]  compute cull + indirect arms (all/cpu/gpu)\n  bench-lights [n] [hour] [doc]  clustered lights/cascades CPU bench\n  play --shadows low|med|high|ultra  shadow tier (default high, far 320 m)\n  bench-grass [tier] [frames] [doc]  GPU instanced grass blades/cards\n  play --grass[=low|med|high]  grass field in play\n  play --lights N --time H [--cycle]  demo light rig + day/night\n  shot-pbr [path] [w] [h] [gpu|sw]  PBR material grid demo\n  shot-cluster [path] [asset] [dist]  selected clusters, debug colours\n  shot-terrain [path] [doc] [tile_n]\n  nav-test [doc] [tile_n]  grid A* over terrain walkable mask\n  play [--uncapped] [--npcs N] [--npc-asset path] [doc] [w] [h] [frames]  window: WASD + mouse, NPCs on nav paths (default 20, 0=none), Esc mouse lock, Q quit, frame HUD\n  replay [script|-] [doc]  headless step/input/expect proof\n  ui-test  headless 3D-native UI layout/raycast/projection proof\n  face-test [asset|-]  face/hair proof: sparse morphs, layers, visemes, hair LOD\n  shot-face [path] [asset] [atlas|-] [expr] [t] [hair-lod] [sw|gpu] [w] [h]  face closeup\n  stream-test [doc]  headless streaming cells: traversal/residency/bake/eviction/portal\n  quest-test [doc]  headless areas/look-at/event-bus/quest/storylet/memory replay\n  anim-test [asset|-]  blend/root/IK/look/transition/ACL headless proof\n  play --stream [doc] [w] [h] [frames]  streamed 4x4 cells x2 regions, portal at pad\n  systems-test        AAA systems v1 cores: audio/particles/save/phys/npc/platform/profile\n  audio-test | particles-test | save-test | phys-test | npc-test | platform-test\n  profile [frames]    CPU zones + pass ring over systems workload (P = HUD in play)\n  play --dynres       dynamic resolution controller (default off, R9 verdict owed)\n  play --world large  4x world, streamed cells + horizon ring (~1.9 km visible)\n  bench-cloud         volumetric cloud bench + quality steps\n  bench [frames]      render N frames, print mean frame ms\n  bench-gltf [frames] [asset]\n")?
         }
         }
        }

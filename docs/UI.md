@@ -91,3 +91,8 @@ Real typeface/MSDF atlas, text wrapping/ellipsis, scroll,
 focus/gamepad navigation, localisation, retained-mode diffing
 (trees rebuild per frame; measured cheap at demo scale —
 revisit if menus grow), UI in offscreen shot verbs.
+
+- Upload: local-space compact indexed quads, slot-cached by
+  content hash; only changed text/graph slots re-upload.
+  Surface transforms upload per frame (~64 B each). Fade and
+  graph heights are quantised so hashes hit.
