@@ -94,6 +94,9 @@ pub struct Window {
     code_shift_r: u32
     code_esc: u32
     code_q: u32
+    code_space: u32
+    code_v: u32
+    code_o: u32
 }
 
 // Held keys + accumulated mouse delta for one frame. The replay
@@ -105,6 +108,9 @@ pub struct WinInput {
     s: bool
     d: bool
     shift: bool
+    space: bool
+    toggle_view: bool
+    cycle_outfit: bool
     quit: bool
     resized: bool
     mouse_dx: f64
@@ -113,7 +119,8 @@ pub struct WinInput {
 
 pub fn win_input_new() -> WinInput {
     WinInput { w: false, a: false, s: false, d: false,
-        shift: false, quit: false, resized: false,
+        shift: false, space: false, toggle_view: false, cycle_outfit: false,
+        quit: false, resized: false,
         mouse_dx: 0.0, mouse_dy: 0.0 }
 }
 
@@ -220,6 +227,9 @@ pub fn window_open(w: u64, h: u64, title: str)
         code_shift_r: X11Lib.keysym_to_keycode(kc, dpy, 0xffe2u64),
         code_esc: X11Lib.keysym_to_keycode(kc, dpy, 0xff1bu64),
         code_q: X11Lib.keysym_to_keycode(kc, dpy, 0x71u64),
+        code_space: X11Lib.keysym_to_keycode(kc, dpy, 0x20u64),
+        code_v: X11Lib.keysym_to_keycode(kc, dpy, 0x76u64),
+        code_o: X11Lib.keysym_to_keycode(kc, dpy, 0x6fu64),
     }
     window_grab(mut window)
     (.Some(window), "")
@@ -285,6 +295,12 @@ pub fn window_poll(mut win: Window, mut input: WinInput)
             else if keycode == win.code_shift_l
                 || keycode == win.code_shift_r {
                 input.shift = down
+            } else if keycode == win.code_space {
+                input.space = down
+            } else if down && keycode == win.code_v {
+                input.toggle_view = true
+            } else if down && keycode == win.code_o {
+                input.cycle_outfit = true
             } else if down && (keycode == win.code_esc
                 || keycode == win.code_q) {
                 input.quit = true

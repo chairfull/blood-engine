@@ -9,7 +9,9 @@
 ./bin/cannibal replay                    # headless proof, no display
 ```
 
-WASD walk (6 m/s), Shift run (18 m/s), mouse look (pointer
+WASD walk (6 m/s), Shift run (18 m/s), Space jump, V toggles
+first/third person (third default, body visible, walk phase by
+distance), mouse orbit/look (pointer
 grabbed, click re-grabs), Esc/Q/window-close quit. On exit:
 frames, sim ticks, position, distance, frame-mean/p50/p95/p99/
 worst ms, present mode, adapter name. HUD top-left: frame ms
@@ -20,9 +22,12 @@ the mode actually negotiated. Simulation is the existing fixed 60 Hz accumulator
 rendering presents every frame through a bgpu surface
 (Vulkan/GL, MSAA 4x when the surface format offers it, Fifo
 present preferred). Scene: stamp terrain (256 tile, stride 1,
-~130k baked-colour tris) + plaza set x4 on the pad; eye height
-1.7 m over `tile_sample`. No player character/collision yet —
-the player is a camera that follows terrain height.
+~130k baked-colour tris) + plaza set x4 on the pad. Player is
+a kinematic capsule (r 0.35 m): gravity, jump, slope limit
+~42deg, step-up 0.45 m, town-box push-out; third-person boom
+5 m pulls in instantly on obstruction, eases out when clear.
+Physics: bbox3d world (terrain heightfield + town boxes)
+stepped 60 Hz, see docs/PHYSICS.md.
 
 ## NPCs in play (`src/npc.blood`)
 

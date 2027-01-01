@@ -48,6 +48,7 @@ pub struct SceneDraw {
     // empty unless requested. Both backends draw them unlit
     // after the character; they do not cast shadows yet.
     hair: Vec<Tri>
+    outfit: u64 // active outfit0/1/2 material slot
 }
 
 // Placement matrix: yaw about the model's centre, uniform scale to
@@ -156,6 +157,7 @@ pub fn studio_scene(move model: GltfModel, yaw: f64, mode: u64, t: f64,
         ground_centre: v3(0.0, 0.0, 0.0),
         character: .Some(ch),
         hair: hair,
+        outfit: 0u64,
     }
 }
 
@@ -175,6 +177,7 @@ pub fn plaza_scene(move model: GltfModel, t: f64) -> SceneDraw {
         ground_centre: v3(0.0, 0.0, 0.0),
         character: .Some(character_draw(move model, t, 2.75)),
         hair: Vec.new<Tri>(),
+        outfit: 0u64,
     }
 }
 

@@ -10,3 +10,14 @@ Demo: atrium-work/physics/demo (bbox3d v0.2.4 via blood pkg).
 
 Generic build is bit-identical and AVX-free: FX-6300 floor holds,
 ~3.3x slower step. Build time ~32-37 s cold for the demo.
+
+## Integration (player body slice)
+
+`src/physics.blood` seam: bbox3d v0.2.4 package dep
+(caps Scheduler), world = terrain heightfield shape from stamp
+bake + town static boxes, stepped fixed 60 Hz in play. Player
+capsule is kinematic analytic (gravity/jump/slope/step-up/box
+push-out) for deterministic replay; boom obstruction analytic
++ `phys_ray_clear` bbox3d raycast available. Dynamic crates /
+mover-planes character are next. User test:
+`./bin/cannibal play --uncapped --npcs 50` (Space jump, V view).

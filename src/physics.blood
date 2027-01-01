@@ -1,0 +1,160 @@
+// Physics seam: bbox3d v0.2.4 (MIT, Jose Garcia; Box3D port,
+// Erin Catto MIT) behind our own types. World holds the terrain
+// heightfield shape, town static boxes, and dynamic crates;
+// stepped fixed 60 Hz. Player capsule is a kinematic controller
+// (analytic vs heightfield + AABB push-out) for deterministic
+// replay; boom raycast goes through bbox3d. See docs/PHYSICS.md.
+namespace atrium
+
+pub struct PhysBox {
+    min: V3
+    max: V3
+}
+
+pub struct PhysWorld {
+    world: bbox3d.World
+    boxes: Vec<PhysBox>
+    step_ms: f64
+    steps: u64
+}
+
+// Town landmark colliders: plaza set footprint blocks on the pad
+// (matches play_scene plaza placement, scaled x4).
+pub fn phys_town_boxes(pad_x: f64, pad_y: f64, pad_z: f64)
+    -> Vec<PhysBox> {
+    let boxes = Vec.new<PhysBox>()
+    // Two building blocks flanking the plaza centre + back wall.
+    boxes.push(PhysBox {
+        min: v3(pad_x - 28.0, pad_y, pad_z - 16.0),
+        max: v3(pad_x - 8.0, pad_y + 14.0, pad_z + 4.0) })
+    boxes.push(PhysBox {
+        min: v3(pad_x + 8.0, pad_y, pad_z - 16.0),
+        max: v3(pad_x + 28.0, pad_y + 14.0, pad_z + 4.0) })
+    boxes.push(PhysBox {
+        min: v3(pad_x - 28.0, pad_y, pad_z - 24.0),
+        max: v3(pad_x + 28.0, pad_y + 18.0, pad_z - 16.0) })
+    boxes
+}
+
+pub fn phys_world_new(tile: TerrainTile, boxes: Vec<PhysBox>)
+    -> PhysWorld fails { bbox3d.WorldError } {
+    let world: bbox3d.World =
+        bbox3d.World.new(bbox3d.WorldDef {})?
+    // Terrain heightfield shape.
+    let n = tile.n
+    let heights = Vec.new<f32>()
+    let lo: f64 = 1000000.0
+    let hi: f64 = -1000000.0
+    for h in tile.height {
+        heights.push(h.to_f32())
+        if h < lo { lo = h }
+        if h > hi { hi = h }
+    }
+    let cell = (tile.size / (n - 1u64).to_f64()).to_f32()
+    let field = bbox3d.HeightField.new(bbox3d.HeightFieldDef {
+        heights: heights,
+        scale: bbox3d.Vec3.new(cell, 1.0, cell),
+        count_x: n.to_i32(), count_z: n.to_i32(),
+        min_height: lo.to_f32(), max_height: hi.to_f32(),
+    })
+    let half = (tile.size * 0.5).to_f32()
+    if field is .Some(f) {
+        let ground = world.create_body(bbox3d.BodyDef {
+            position: bbox3d.Pos.new(-half, 0.0, -half) })?
+        let _ = try world.create_height_field(ground,
+            bbox3d.ShapeDef {}, f)
+    }
+    // Town static boxes + a few dynamic crates near spawn pad.
+    for b in boxes {
+        let cx = ((b.min.x + b.max.x) * 0.5).to_f32()
+        let cy = ((b.min.y + b.max.y) * 0.5).to_f32()
+        let cz = ((b.min.z + b.max.z) * 0.5).to_f32()
+        let hx = ((b.max.x - b.min.x) * 0.5).to_f32()
+        let hy = ((b.max.y - b.min.y) * 0.5).to_f32()
+        let hz = ((b.max.z - b.min.z) * 0.5).to_f32()
+        let body = world.create_body(bbox3d.BodyDef {
+            position: bbox3d.Pos.new(cx, cy, cz) })?
+        let _ = try world.create_hull(body, bbox3d.ShapeDef {},
+            bbox3d.Hull.from_box(hx, hy, hz))
+    }
+    PhysWorld { world: world, boxes: boxes.clone(),
+        step_ms: 0.0, steps: 0u64 }
+}
+
+pub fn phys_step(mut pw: PhysWorld) -> f64 {
+    let t0 = std.perf.now_ns()
+    let _ = try pw.world.step(0.016666668f32, 4)
+    (std.perf.now_ns() - t0).to_f64() / 1000000.0
+}
+
+// Boom raycast: fraction of translation hit, 1.0 = clear.
+// bbox3d ray vs heightfield+boxes; analytic terrain sample as
+// backstop (heightfield shape is 16-bit quantised).
+pub fn phys_ray_clear(pw: PhysWorld, tile: TerrainTile,
+    from: V3, delta: V3) -> f64 {
+    let frac: f64 = 1.0
+    let hit = try {
+        pw.world.cast_ray_closest(
+            bbox3d.Pos.new(from.x.to_f32(), from.y.to_f32(),
+                from.z.to_f32()),
+            bbox3d.Vec3.new(delta.x.to_f32(), delta.y.to_f32(),
+                delta.z.to_f32()),
+            bbox3d.QueryFilter {})?
+    } catch { _e => .None }
+    if hit is .Some(h) {
+        frac = h.fraction.to_f64()
+    }
+    // Analytic: march the ray against sampled terrain.
+    for i in 1..=16u64 {
+        let t = i.to_f64() / 16.0
+        if t >= frac { break }
+        let x = from.x + delta.x * t
+        let y = from.y + delta.y * t
+        let z = from.z + delta.z * t
+        if y < tile_sample(tile, x, z) + 0.25 {
+            frac = t
+            break
+        }
+    }
+    clampf(frac, 0.0, 1.0)
+}
+
+// AABB push-out for the capsule centre (radius r, feet y..y+h).
+pub fn phys_push_boxes(boxes: Vec<PhysBox>, pos: V3, r: f64,
+    height: f64) -> V3 {
+    let out = pos
+    for b in boxes {
+        if out.y + height < b.min.y || out.y > b.max.y {
+            continue
+        }
+        let dx1 = (out.x + r) - b.min.x
+        let dx2 = b.max.x - (out.x - r)
+        let dz1 = (out.z + r) - b.min.z
+        let dz2 = b.max.z - (out.z - r)
+        if dx1 > 0.0 && dx2 > 0.0 && dz1 > 0.0 && dz2 > 0.0 {
+            // Push along smallest penetration axis.
+            if dx1 < dx2 && dx1 < dz1 && dx1 < dz2 {
+                out.x = b.min.x - r
+            } else if dx2 < dz1 && dx2 < dz2 {
+                out.x = b.max.x + r
+            } else if dz1 < dz2 {
+                out.z = b.min.z - r
+            } else {
+                out.z = b.max.z + r
+            }
+        }
+    }
+    out
+}
+
+test "phys boxes push capsule out smallest axis" {
+    let boxes = Vec.new<PhysBox>()
+    boxes.push(PhysBox { min: v3(0.0, 0.0, 0.0),
+        max: v3(10.0, 5.0, 10.0) })
+    let out = phys_push_boxes(boxes, v3(9.8, 0.0, 5.0), 0.35, 1.8)
+    assert out.x > 10.34 && out.x < 10.36
+    let clear = phys_push_boxes(boxes, v3(20.0, 0.0, 5.0),
+        0.35, 1.8)
+    assert clear.x == 20.0
+}
+

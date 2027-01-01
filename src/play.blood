@@ -11,7 +11,14 @@ namespace atrium
 
 pub struct Player {
     x: f64
+    y: f64 // feet height
     z: f64
+    vy: f64
+    grounded: bool
+    third_person: bool
+    boom: f64 // current camera boom length
+    face_yaw: f64
+    speed_now: f64
     yaw: f64   // 0 faces -Z, positive turns right (+X)
     pitch: f64 // positive looks up
     dist: f64  // metres travelled, for expect/stats
@@ -41,16 +48,61 @@ pub fn play_spawn(doc: StampDoc) -> Player {
         }
         break
     }
-    Player { x: cx, z: cz + 85.0, yaw: 0.0, pitch: -0.04,
+    Player { x: cx, y: 0.0, z: cz + 85.0, vy: 0.0,
+        grounded: false, third_person: true, boom: 5.0,
+        face_yaw: 0.0, speed_now: 0.0, yaw: 0.0, pitch: -0.04,
         dist: 0.0, ticks: 0u64 }
 }
 
+pub fn play_head(p: Player, tile: TerrainTile) -> V3 {
+    let feet = if p.ticks == 0u64 {
+        tile_sample(tile, p.x, p.z) } else { p.y }
+    v3(p.x, feet + PLAY_EYE, p.z)
+}
+
 pub fn play_eye(p: Player, tile: TerrainTile) -> V3 {
-    v3(p.x, tile_sample(tile, p.x, p.z) + PLAY_EYE, p.z)
+    play_eye_boom(p, tile, Vec.new<PhysBox>())
+}
+
+// Third-person boom: pull in instantly on obstruction, ease out
+// only when clear at the current length (springarm trap: a cast
+// only reaches current boom, so clear = hit reached it).
+pub fn play_eye_boom(p: Player, tile: TerrainTile,
+    boxes: Vec<PhysBox>) -> V3 {
+    let head = play_head(p, tile)
+    if !p.third_person { return head }
+    let cp = p.pitch.cos()
+    let fwd = v3(p.yaw.sin() * cp, p.pitch.sin(),
+        -p.yaw.cos() * cp)
+    let want = v3(head.x - fwd.x * p.boom,
+        head.y - fwd.y * p.boom + 0.4, head.z - fwd.z * p.boom)
+    // Analytic obstruction: terrain + boxes along boom.
+    let clear: f64 = 1.0
+    for i in 1..=12u64 {
+        let t = i.to_f64() / 12.0
+        let x = head.x + (want.x - head.x) * t
+        let y = head.y + (want.y - head.y) * t
+        let z = head.z + (want.z - head.z) * t
+        if y < tile_sample(tile, x, z) + 0.25 {
+            clear = t
+            break
+        }
+        for b in boxes {
+            if x > b.min.x && x < b.max.x && y > b.min.y
+                && y < b.max.y && z > b.min.z && z < b.max.z {
+                clear = t
+                break
+            }
+        }
+        if clear < 1.0 { break }
+    }
+    let len = p.boom * clear
+    v3(head.x - fwd.x * len, head.y - fwd.y * len + 0.4 * clear,
+        head.z - fwd.z * len)
 }
 
 pub fn play_target(p: Player, tile: TerrainTile) -> V3 {
-    let eye = play_eye(p, tile)
+    let eye = play_head(p, tile)
     let cp = p.pitch.cos()
     vadd(eye, v3(p.yaw.sin() * cp, p.pitch.sin(),
         -p.yaw.cos() * cp))
@@ -58,30 +110,91 @@ pub fn play_target(p: Player, tile: TerrainTile) -> V3 {
 
 // One fixed 60 Hz step. Mouse delta is consumed here (radians via
 // 0.0025 rad/px) so replay `look` and window motion agree.
+pub const PLAY_GRAVITY: f64 = 22.0
+pub const PLAY_JUMP: f64 = 7.5
+pub const PLAY_RADIUS: f64 = 0.35
+pub const PLAY_STEP_UP: f64 = 0.45
+pub const PLAY_MAX_SLOPE: f64 = 0.9 // rise/run ~42deg
+
 pub fn play_step(mut p: Player, input: WinInput,
     tile: TerrainTile) {
+    play_step_boxes(mut p, input, tile, Vec.new<PhysBox>())
+}
+
+pub fn play_step_boxes(mut p: Player, input: WinInput,
+    tile: TerrainTile, boxes: Vec<PhysBox>) {
+    let dt = sim_step_dt()
+    if p.ticks == 0u64 {
+        p.y = tile_sample(tile, p.x, p.z) + 2.0 // drop-in
+    }
     p.yaw = p.yaw + input.mouse_dx * 0.0025
     p.pitch = clampf(p.pitch - input.mouse_dy * 0.0025,
         -1.45, 1.45)
+    if input.toggle_view {
+        p.third_person = !p.third_person
+    }
     let fwd_in: f64 = (if input.w { 1.0 } else { 0.0 })
         - (if input.s { 1.0 } else { 0.0 })
     let right_in: f64 = (if input.d { 1.0 } else { 0.0 })
         - (if input.a { 1.0 } else { 0.0 })
     let len = (fwd_in * fwd_in + right_in * right_in).sqrt()
+    p.speed_now = 0.0
     if len > 0.0 {
         let speed = if input.shift { PLAY_RUN_SPEED }
             else { PLAY_SPEED }
-        let step = speed * sim_step_dt() / len
-        // Forward (sin yaw, -cos yaw); right (cos yaw, sin yaw).
+        let step = speed * dt / len
         let dx = (p.yaw.sin() * fwd_in + p.yaw.cos() * right_in)
             * step
         let dz = (-p.yaw.cos() * fwd_in + p.yaw.sin() * right_in)
             * step
         let half = tile.size * 0.5 - 2.0
-        p.x = clampf(p.x + dx, -half, half)
-        p.z = clampf(p.z + dz, -half, half)
-        p.dist = p.dist + speed * sim_step_dt()
+        let nx = clampf(p.x + dx, -half, half)
+        let nz = clampf(p.z + dz, -half, half)
+        let ground_new = tile_sample(tile, nx, nz)
+        let run = (dx * dx + dz * dz).sqrt()
+        let rise = ground_new - p.y
+        // Slope limit + step-up: block moves that climb too
+        // steep unless within step-up height.
+        let blocked = p.grounded && rise > PLAY_STEP_UP
+            && run > 0.0 && rise / run > PLAY_MAX_SLOPE
+        if !blocked {
+            p.x = nx
+            p.z = nz
+            p.dist = p.dist + speed * dt
+            p.speed_now = speed
+            p.face_yaw = dx.atan2(-dz)
+        }
     }
+    // Box push-out (town colliders).
+    let pushed = phys_push_boxes(boxes, v3(p.x, p.y, p.z),
+        PLAY_RADIUS, 1.8)
+    p.x = pushed.x
+    p.z = pushed.z
+    // Gravity / jump / ground.
+    let ground = tile_sample(tile, p.x, p.z)
+    if input.space && p.grounded {
+        p.vy = PLAY_JUMP
+        p.grounded = false
+    }
+    if !p.grounded || p.y > ground + 0.01 {
+        p.vy = p.vy - PLAY_GRAVITY * dt
+        p.y = p.y + p.vy * dt
+        if p.y <= ground {
+            p.y = ground
+            p.vy = 0.0
+            p.grounded = true
+        }
+    } else {
+        // Grounded: follow terrain (step up/down small changes).
+        if ground - p.y <= PLAY_STEP_UP {
+            p.y = ground
+        }
+        p.vy = 0.0
+        p.grounded = true
+    }
+    // Boom ease-out toward 5m when unobstructed at current len;
+    // play_eye_boom pulls in instantly for rendering.
+    if p.boom < 5.0 { p.boom = clampf(p.boom + dt * 3.0, 0.0, 5.0) }
     p.ticks = p.ticks + 1u64
 }
 
@@ -125,6 +238,7 @@ pub fn play_scene(doc: StampDoc, tile: TerrainTile,
             .Some(character_draw(move model, 0.5, 0.0))
         } else { .None },
         hair: Vec.new<Tri>(),
+        outfit: 0u64,
     }
 }
 
@@ -185,6 +299,9 @@ pub fn replay_run(script: str, doc: StampDoc, tile: TerrainTile)
             input.s = has_key(keys, "S")
             input.d = has_key(keys, "D")
             input.shift = has_key(keys, "SHIFT")
+            input.space = has_key(keys, "SPACE")
+            input.toggle_view = has_key(keys, "V")
+            input.cycle_outfit = has_key(keys, "O")
             for _i in 0..ticks {
                 play_step(mut player, input, tile)
                 npc_world_step(mut world, tile)
@@ -224,6 +341,12 @@ pub fn replay_run(script: str, doc: StampDoc, tile: TerrainTile)
                 else if field == "yaw" { player.yaw }
                 else if field == "pitch" { player.pitch }
                 else if field == "dist" { player.dist }
+                else if field == "y" { player.y }
+                else if field == "vy" { player.vy }
+                else if field == "grounded" {
+                    if player.grounded { 1.0 } else { 0.0 } }
+                else if field == "third" {
+                    if player.third_person { 1.0 } else { 0.0 } }
                 else if field == "height" {
                     tile_sample(tile, player.x, player.z) }
                 else if field == "ticks" {
@@ -319,7 +442,7 @@ pub fn split_words(line: str) -> Vec<str> {
 
 // Built-in proof script: walk to the plaza, look right, run on.
 pub fn replay_default_script() -> str {
-    "npcs 6 12345\nexpect npcs ~ 6\nshot play-start.png\ninput W --ticks 240\nexpect dist ~ 24\nshot play-mid.png\nlook 320 -20\nexpect yaw ~ 0.8\ninput W+SHIFT --ticks 120\nexpect dist ~ 60\nstep 3600\nexpect npc-dist > 40\nexpect npc-arrivals > 0\nexpect npc-pair-gap < 12\nshot play-end.png\nexpect ticks ~ 3961\n"
+"step 90\nexpect grounded ~ 1\ninput SPACE --ticks 12\nexpect vy > 1\nstep 90\nexpect grounded ~ 1\ninput V --ticks 1\nexpect third ~ 0\ninput V --ticks 1\nexpect third ~ 1\nnpcs 6 12345\nexpect npcs ~ 6\nshot play-start.png\ninput W --ticks 240\nexpect dist ~ 24\nshot play-mid.png\nlook 320 -20\nexpect yaw ~ 0.8\ninput W+SHIFT --ticks 120\nexpect dist ~ 60\nstep 3600\nexpect npc-dist > 40\nexpect npc-arrivals > 0\nexpect npc-pair-gap < 12\nshot play-end.png\nexpect ticks ~ 4155\n"
 }
 
 // ---- Window loop -------------------------------------------------
@@ -353,13 +476,24 @@ pub fn play_loop(doc: StampDoc, tile: TerrainTile, w: u64,
     // NPC base placement (centred, feet y=0) computed before
     // the model moves into the scene. World grid from the play
     // tile (256); anchor is the player spawn.
-    let npc_base = if npc_count > 0u64 {
-        character_place(model, 0.5, 0.0)
-    } else { mat_identity() }
+    let npc_base = character_place(model, 0.5, 0.0)
     let world = npc_world_from_tile(tile, npc_count,
         NPC_DEFAULT_SEED, v3(player.x, 0.0, player.z))
     let scene = play_scene(doc, tile, player, move model,
-        npc_count)
+        if npc_count > 0u64 { npc_count } else { 1u64 })
+    let pad_x = player.x
+    let pad_z = player.z - 70.0
+    let pad_y = tile_sample(tile, pad_x, pad_z) + 0.06
+    let boxes = phys_town_boxes(pad_x, pad_y, pad_z)
+    let phys = try {
+        phys_world_new(tile, boxes)?
+    } catch {
+        e => {
+            out("play physics unavailable\n")?
+            window_close(move win)
+            return
+        }
+    }
     let tris = scene.set.len()
     let opened_gpu = try {
         gpu_play_open(move scene, win.dpy, win.win, win.w, win.h, uncapped, npc_count)?
@@ -372,7 +506,7 @@ pub fn play_loop(doc: StampDoc, tile: TerrainTile, w: u64,
     }
     let gpu = opened_gpu
     errdefer gpu_play_close(move gpu)
-    out("play ${win.w}x${win.h} adapter=\"${gpu.adapter_label}\" msaa=${gpu.msaa_count} present=${gpu.present_label} tris=${tris} npcs=${world.npcs.len()} WASD + mouse, Shift run, Esc quit\n")?
+    out("play ${win.w}x${win.h} adapter=\"${gpu.adapter_label}\" msaa=${gpu.msaa_count} present=${gpu.present_label} tris=${tris} npcs=${world.npcs.len()} WASD + mouse, Shift run, Space jump, V view, Esc quit\n")?
     let input = win_input_new()
     let sim = sim_new()
     let frames: u64 = 0
@@ -405,7 +539,8 @@ pub fn play_loop(doc: StampDoc, tile: TerrainTile, w: u64,
                 step_input.mouse_dx = 0.0
                 step_input.mouse_dy = 0.0
             }
-            play_step(mut player, step_input, tile)
+            play_step_boxes(mut player, step_input, tile, boxes)
+let _ = phys_step(mut phys)
             npc_world_step(mut world, tile)
         }
         if steps == 0u64 && (input.mouse_dx != 0.0
@@ -423,9 +558,32 @@ pub fn play_loop(doc: StampDoc, tile: TerrainTile, w: u64,
         for i in start..frame_times.len() {
             recent.push(frame_times[i])
         }
-        gpu_play_frame(mut gpu, play_eye(player, tile),
+        let instances = npc_instances(world, npc_base.clone())
+        if player.third_person {
+            // Player body: walk phase by distance, idle at rest.
+            let rot = mat_identity()
+            let c = player.face_yaw.cos()
+            let sn = player.face_yaw.sin()
+            rot.m[0u64] = c
+            rot.m[2u64] = -sn
+            rot.m[8u64] = sn
+            rot.m[10u64] = c
+            let place = mat_mul(rot, npc_base.clone())
+            place.m[12u64] = place.m[12u64] + player.x
+            place.m[13u64] = place.m[13u64] + player.y
+            place.m[14u64] = place.m[14u64] + player.z
+            instances.push(CrowdInstance { place: place,
+                phase: player.dist * 0.35 })
+        }
+        gpu_play_frame(mut gpu,
+            play_eye_boom(player, tile, boxes),
             play_target(player, tile), hud_ms, recent,
-            npc_instances(world, npc_base.clone()))
+            instances)
+        input.toggle_view = false
+        if input.cycle_outfit {
+            gpu.scene.outfit = (gpu.scene.outfit + 1u64) % 3u64
+            input.cycle_outfit = false
+        }
         frames = frames + 1u64
         let frame_ms = (std.perf.now_ns() - frame_t0).to_f64()
             / 1000000.0
@@ -497,4 +655,30 @@ test "frame percentiles pick ordered samples" {
     assert frame_percentile(times, 0.95) == 40.0
     assert frame_percentile(times, 0.99) == 40.0
     assert frame_percentile(Vec.new<f64>(), 0.50) == 0.0
+}
+
+test "player falls lands jumps and boom pulls in" {
+    let doc = stamp_doc_parse(move std.bytes.of_str(
+        "seed 1\nsize 400\nwater -10\npad 5 20 0 0 4 -40 -40 40 -40 40 40 -40 40\n"))
+    let tile = terrain_bake(doc, 65u64)
+    let p = play_spawn(doc)
+    let idle = win_input_new()
+    for _i in 0..90u64 { play_step(mut p, idle, tile) }
+    assert p.grounded
+    let ground = tile_sample(tile, p.x, p.z)
+    assert p.y > ground - 0.01 && p.y < ground + 0.01
+    let jump = win_input_new()
+    jump.space = true
+    for _i in 0..12u64 { play_step(mut p, jump, tile) }
+    assert p.y > ground + 0.5
+    for _i in 0..90u64 { play_step(mut p, idle, tile) }
+    assert p.grounded
+    // Boom into a wall box behind player pulls eye in.
+    let boxes = Vec.new<PhysBox>()
+    boxes.push(PhysBox { min: v3(p.x - 2.0, p.y, p.z + 1.0),
+        max: v3(p.x + 2.0, p.y + 10.0, p.z + 8.0) })
+    let eye = play_eye_boom(p, tile, boxes)
+    assert eye.z < p.z + 1.5
+    let free = play_eye_boom(p, tile, Vec.new<PhysBox>())
+    assert free.z > p.z + 3.0
 }

@@ -5,6 +5,9 @@ Package {
     caps: [.Stdio, .Fs, .Env, .Clock, .Scheduler]
     deps: [
         Dep { name: "image", source: .Blood }
+        // bbox3d v0.2.4 (MIT, Jose Garcia) physics, see
+        // src/physics.blood, docs/PHYSICS.md.
+        Dep { name: "bbox3d", source: .Git { url: "https://github.com/Joseluk/bbox3d.git", tag: "v0.2.4", path: "pkg/bbox3d" }, caps: [.Scheduler] }
         // bgpu 0.1.5 (MIT, Jose Garcia; wgpu/naga port), vendored
         // workspace dependency -- bgpu's documented integration.
         // A fetched package cannot be granted the Unsafe its HAL

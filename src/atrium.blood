@@ -698,7 +698,7 @@ pub fn main() fails { std.sys.IoError } {
             let doc = stamp_doc_parse(move data)
             let tile = terrain_bake(doc, 256u64)
             let model = model_empty()
-            if npc_count > 0u64 {
+            if true { // player body always; NPCs share asset
                 let loaded: (GltfModel, f64) = try {
                     load_any(npc_asset, "-")?
                 } catch {
@@ -709,7 +709,7 @@ pub fn main() fails { std.sys.IoError } {
                 }
                 model = loaded.0
                 if model.positions.is_empty() {
-                    npc_count = 0u64
+                    npc_count = 0u64 // no body either
                 } else {
                     out("play npc asset=${npc_asset} verts=${model.positions.len()} joints=${model.skin_joints.len()} load ${loaded.1} ms\n")?
                 }
