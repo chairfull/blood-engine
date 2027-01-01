@@ -18,6 +18,7 @@ Package {
         // Surface creation takes bgpu_core.WindowHandle (raw Xlib
         // handles from src/window.blood); no bgpu_window vendored.
         Dep { name: "bgpu_core", allow_ffi: true, caps: [.Env] }
+        Dep { name: "bnaga" }
     ]
     // X11 window/input via dlopen (src/window.blood): no link-time
     // libX11, headless verbs never load it.

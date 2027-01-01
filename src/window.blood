@@ -104,6 +104,7 @@ pub struct Window {
     code_f9: u32
     lock_wanted: bool
     prev_keys: Vec<u8>
+    action_held: u64 // latch bitmask, see window_poll
 }
 
 // Held keys + accumulated mouse delta for one frame. The replay
@@ -260,7 +261,7 @@ pub fn window_open(w: u64, h: u64, title: str)
         code_f5: X11Lib.keysym_to_keycode(kc, dpy, 0xffc2u64),
         code_f9: X11Lib.keysym_to_keycode(kc, dpy, 0xffc6u64),
         lock_wanted: true,
-        prev_keys: Vec.filled<u8>(32u64, 0u8),
+        prev_keys: Vec.filled<u8>(32u64, 0u8), action_held: 0u64,
     }
     window_grab(mut window)
     (.Some(window), "")
@@ -319,6 +320,50 @@ fn ev_u64(ev: Vec<u8>, at: u64) -> u64 {
 // XEvent is a 192-byte union; field offsets are the Xlib ABI:
 // type@0, key/motion x@64 y@68 keycode@84,
 // configure width@64 height@68, client data.l[0]@56.
+
+// Action-key latch: a tap shorter than a frame is invisible to
+// keymap polling alone (user Jan 1: V needed holding/repeated
+// taps). KeyPress events latch the action; keymap edges latch
+// too (grab/XWayland may swallow events); a held bitmask
+// debounces autorepeat and double-latching. Release (event or
+// keymap-up) clears the bit, never the latched flag.
+pub fn action_latch(held: u64, idx: u64, down: bool)
+    -> (u64, bool) {
+    let bit = 1u64 << idx.to_u32()
+    if down {
+        if held & bit != 0u64 { return (held, false) }
+        return (held | bit, true)
+    }
+    (held & ~bit, false)
+}
+fn latch_into(mut win: Window, mut input: WinInput,
+    idx: u64, down: bool) {
+    let (held, fired) = action_latch(win.action_held, idx, down)
+    win.action_held = held
+    if !fired { return }
+    if idx == 0u64 { input.toggle_view = true }
+    else if idx == 1u64 { input.cycle_outfit = true }
+    else if idx == 2u64 { input.interact = true }
+    else if idx == 3u64 { input.possess = true }
+    else if idx == 4u64 { input.toggle_profile = true }
+    else if idx == 5u64 { input.save_game = true }
+    else if idx == 6u64 { input.load_game = true }
+    else if idx == 7u64 { input.toggle_lock = true }
+    else if idx == 8u64 { input.quit = true }
+}
+fn action_index(win: Window, keycode: u32) -> u64 {
+    if keycode == win.code_v { return 0u64 }
+    if keycode == win.code_o { return 1u64 }
+    if keycode == win.code_e { return 2u64 }
+    if keycode == win.code_f { return 3u64 }
+    if keycode == win.code_p { return 4u64 }
+    if keycode == win.code_f5 { return 5u64 }
+    if keycode == win.code_f9 { return 6u64 }
+    if keycode == win.code_esc { return 7u64 }
+    if keycode == win.code_q { return 8u64 }
+    99u64
+}
+
 pub fn window_poll(mut win: Window, mut input: WinInput)
     needs { X11Lib } {
     let ev = Vec.filled<u8>(192u64, 0u8)
@@ -338,8 +383,10 @@ pub fn window_poll(mut win: Window, mut input: WinInput)
             } else if keycode == win.code_space {
                 input.space = down
             }
-            // V/O/Esc/Q actions: keymap edges below (KeyPress
-            // for these is swallowed under grab/XWayland).
+            let ai = action_index(win, keycode)
+            if ai != 99u64 {
+                latch_into(mut win, mut input, ai, down)
+            }
         } else if kind == 6i32 { // MotionNotify
             input.mouse_x = ev_i32(ev, 64u64).to_f64()
             input.mouse_y = ev_i32(ev, 68u64).to_f64()
@@ -403,33 +450,24 @@ pub fn window_poll(mut win: Window, mut input: WinInput)
     input.shift = keymap_down(keys, win.code_shift_l)
         || keymap_down(keys, win.code_shift_r)
     input.space = keymap_down(keys, win.code_space)
-    if key_edge(win.prev_keys, keys, win.code_v) {
-        input.toggle_view = true
-    }
-    if key_edge(win.prev_keys, keys, win.code_o) {
-        input.cycle_outfit = true
-    }
-    if key_edge(win.prev_keys, keys, win.code_e) {
-        input.interact = true
-    }
-    if key_edge(win.prev_keys, keys, win.code_f) {
-        input.possess = true
-    }
-    if key_edge(win.prev_keys, keys, win.code_p) {
-        input.toggle_profile = true
-    }
-    if key_edge(win.prev_keys, keys, win.code_f5) {
-        input.save_game = true
-    }
-    if key_edge(win.prev_keys, keys, win.code_f9) {
-        input.load_game = true
-    }
-    if key_edge(win.prev_keys, keys, win.code_esc) {
-        input.toggle_lock = true
-    }
-    if key_edge(win.prev_keys, keys, win.code_q) {
-        input.quit = true
-    }
+    latch_into(mut win, mut input, 0u64,
+        keymap_down(keys, win.code_v))
+    latch_into(mut win, mut input, 1u64,
+        keymap_down(keys, win.code_o))
+    latch_into(mut win, mut input, 2u64,
+        keymap_down(keys, win.code_e))
+    latch_into(mut win, mut input, 3u64,
+        keymap_down(keys, win.code_f))
+    latch_into(mut win, mut input, 4u64,
+        keymap_down(keys, win.code_p))
+    latch_into(mut win, mut input, 5u64,
+        keymap_down(keys, win.code_f5))
+    latch_into(mut win, mut input, 6u64,
+        keymap_down(keys, win.code_f9))
+    latch_into(mut win, mut input, 7u64,
+        keymap_down(keys, win.code_esc))
+    latch_into(mut win, mut input, 8u64,
+        keymap_down(keys, win.code_q))
     win.prev_keys = keys
     let _ = X11Lib.flush(win.fp[X_FLUSH], win.dpy)
 }
@@ -489,4 +527,24 @@ test "keymap edge fires once per press for v/o/esc" {
     // Released then pressed again: edge again.
     assert key_edge(prev, keys, 55u32)
     assert !key_edge(prev, prev, 55u32)
+}
+
+test "action latch catches sub-frame tap, debounces repeat" {
+    // Tap: press+release between polls fires exactly once.
+    let (h1, f1) = action_latch(0u64, 0u64, true)
+    assert f1
+    let (h2, f2) = action_latch(h1, 0u64, false)
+    assert !f2
+    assert h2 == 0u64
+    // Held + autorepeat presses: no refire.
+    let (h3, f3) = action_latch(h2, 0u64, true)
+    assert f3
+    let (h4, f4) = action_latch(h3, 0u64, true)
+    assert !f4
+    assert h4 == h3
+    // Independent keys latch independently.
+    let (h5, f5) = action_latch(h4, 7u64, true)
+    assert f5
+    let (_h6, f6) = action_latch(h5, 7u64, true)
+    assert !f6
 }

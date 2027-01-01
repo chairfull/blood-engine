@@ -1860,7 +1860,7 @@ fn clustered_lighting(world: vec3<f32>, n: vec3<f32>,
     let slice = clamp(i32(log2(max(view_z, 0.5) / 0.5)
         / log2(256.0 / 0.5) * 16.0), 0, 15);
     let cluster = (slice * 9 + tile.y) * 16 + tile.x;
-    let base = u32(cluster * 25);
+    let base = u32(cluster * 49);
     let count = min(cluster_data[base], 48u);
     var c = vec3<f32>(0.0);
     for (var i = 0u; i < count; i++) {
@@ -2129,8 +2129,7 @@ fn hair_shade(v: VertexOut, view: vec3<f32>,
 }
 
 @fragment
-fn fs_main(v: VertexOut,
-    @builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
+fn fs_main(v: VertexOut) -> @location(0) vec4<f32> {
     if (v.col.a > 4.5 && v.col.a < 7.5) {
         if (abs(v.col.a - 5.0 - g.params2.x) > 0.5) { discard; }
     }
@@ -2140,7 +2139,7 @@ fn fs_main(v: VertexOut,
     let view = normalize(g.cam_pos.xyz - v.world);
     if (v.col.a > 3.5 && v.col.a < 4.5) {
         return vec4<f32>(
-            tonemap(hair_shade(v, view, frag.xy)), 1.0);
+            tonemap(hair_shade(v, view, v.clip.xy)), 1.0);
     }
     if (v.col.a > 7.5) {
         // Lit set: baked colour modulated by day/night +
@@ -2153,7 +2152,7 @@ fn fs_main(v: VertexOut,
             * (1.0 - (1.0 - sshadow) * 0.55 * day);
         sc += v.col.rgb * g.ambient.rgb * 0.6 * (1.0 - day);
         sc += clustered_lighting(v.world, sn, view,
-            v.col.rgb, 0.0, 0.92, v.view_z, frag.xy, true);
+            v.col.rgb, 0.0, 0.92, v.view_z, v.clip.xy, true);
         return vec4<f32>(tonemap(sc), 1.0);
     }
     let is_eye = v.col.a > 2.5 && v.col.a < 3.5;
@@ -2242,7 +2241,7 @@ fn fs_main(v: VertexOut,
         rim_dir, g.sky_horizon.rgb
             * (0.06 + 0.34 * g.params.z));
     c += clustered_lighting(v.world, n, view, albedo,
-        metallic, roughness, v.view_z, frag.xy, false);
+        metallic, roughness, v.view_z, v.clip.xy, false);
     // SSS wrap terminator tint, stronger on skin (retained v2;
     // the only wrap left -- diffuse proper is Lambert in
     // pbr_direct).
@@ -2282,6 +2281,30 @@ fn fs_main(v: VertexOut,
 }
 
 "
+
+// WGSL audit (R9 black-screen regression): a fragment entry
+// must not redeclare @builtin(position) beside a varying
+// struct that already carries it (VertexOut.clip) — naga
+// rejects the module. Counts are exact: GPU = VertexOut +
+// SkyOut + 3 shadow returns; UI = UiOut.
+fn count_sub(s: str, needle: str) -> u64 {
+    let n = 0u64
+    if needle.len() == 0u64 || s.len() < needle.len() { return 0u64 }
+    for start in 0..(s.len() - needle.len() + 1u64) {
+        let ok = true
+        for i in 0..needle.len() {
+            if s.byte(start + i) != needle.byte(i) { ok = false }
+        }
+        if ok { n += 1u64 }
+    }
+    n
+}
+test "wgsl no duplicate builtin position" {
+    assert count_sub(GPU_SHADER, "@builtin(position)") == 5u64
+    assert count_sub(UI_SHADER, "@builtin(position)") == 1u64
+    assert count_sub(GPU_SHADER, "fn fs_main(v: VertexOut)") == 1u64
+    assert count_sub(GPU_SHADER, "frag: vec4") == 0u64
+}
 
 test "gpu mesh builder ranges add up" {
     let scene = SceneDraw {
@@ -3449,4 +3472,61 @@ test "uniform binding windows fit 16KiB downlevel limit" {
     assert n == 1u64
     assert vb.len() == 3u64 * DYN_TRI_VERTEX_SIZE
     assert ib.len() == 3u64 * DYN_TRI_INDEX_SIZE
+}
+// Regression (AAA loop audit): fs_main took VertexOut (which
+// carries @builtin(position)) plus a second @builtin(position)
+// parameter; bnaga validation refused the whole module, so
+// every GPU path died at shader compile on first frame. The
+// clustered-lighting stride also said 25 where cluster_bytes
+// writes 1 + CLUSTER_PER_MAX = 49 u32 per cluster. Validate
+// both shaders exactly as bgpu does on a no-features downlevel
+// device (capabilities 0), then write SPIR-V 1.0 per entry
+// point with the base capability set, so a shader that has
+// never compiled on a GPU cannot ship green again.
+fn shader_audit(src: str,
+    entries: Vec<(bnaga.ShaderStage, str)>) -> str {
+    let m = try { bnaga.lower(bnaga.wgsl.parse(src,
+        bnaga.wgsl.Options { capabilities: 0 })?)? }
+        catch { e => return "parse/lower: ${e.render(src, "gpu")}" }
+    let info = try { bnaga.validate(m,
+        bnaga.ValidationOptions { capabilities: 0 })? }
+        catch { e => return "validate: ${e.report().render(src, "gpu")}" }
+    for (stage, name) in entries {
+        let o = bnaga.spv.Options { minor: 0,
+            flags: bnaga.spv.FORCE_POINT_SIZE
+                | bnaga.spv.LABEL_VARYINGS,
+            capabilities: .Some([
+                bnaga.spv.CAP_SHADER, 0u32,
+                bnaga.spv.CAP_SAMPLED_1D, bnaga.spv.CAP_IMAGE_1D,
+                bnaga.spv.CAP_IMAGE_QUERY,
+                bnaga.spv.CAP_DERIVATIVE_CONTROL,
+                bnaga.spv.CAP_STORAGE_IMAGE_EXTENDED_FORMATS]),
+            bounds: bnaga.back.BoundsChecks {
+                index: .Restrict, buffer: .Restrict,
+                image_load: .Restrict,
+                binding_array: .Unchecked } }
+        let entry = bnaga.EntryPointName {
+            stage, name: name.clone() }
+        let words = try { bnaga.spv.write(m, info, o,
+            .Some(entry))? }
+            catch { e => return "spv $name: ${e.text()}" }
+        if words.len() < 6u64 { return "spv $name: empty" }
+    }
+    "ok"
+}
+
+test "gpu and ui shaders validate and write spirv 1.0" {
+    let r = shader_audit(GPU_SHADER, [
+        (.Vertex, "vs_main"), (.Fragment, "fs_main"),
+        (.Vertex, "vs_sky"), (.Fragment, "fs_sky"),
+        (.Vertex, "vs_shadow0"), (.Vertex, "vs_shadow1"),
+        (.Vertex, "vs_shadow2")])
+    if r != "ok" { assert r == "ok" }
+    let u = shader_audit(UI_SHADER, [
+        (.Vertex, "vs_ui"), (.Fragment, "fs_ui")])
+    if u != "ok" { assert u == "ok" }
+    // Cluster stride in WGSL must mirror cluster_bytes:
+    // count + CLUSTER_PER_MAX indices per cluster.
+    let stride = CLUSTER_PER_MAX + 1u64
+    assert GPU_SHADER.contains("cluster * $stride")
 }

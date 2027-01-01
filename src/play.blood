@@ -78,6 +78,7 @@ pub fn play_eye_boom(p: Player, tile: TerrainTile,
         head.y - fwd.y * p.boom + 0.4, head.z - fwd.z * p.boom)
     // Analytic obstruction: terrain + boxes along boom.
     let clear: f64 = 1.0
+    let box_hit = false
     for i in 1..=12u64 {
         let t = i.to_f64() / 12.0
         let x = head.x + (want.x - head.x) * t
@@ -91,14 +92,22 @@ pub fn play_eye_boom(p: Player, tile: TerrainTile,
             if x > b.min.x && x < b.max.x && y > b.min.y
                 && y < b.max.y && z > b.min.z && z < b.max.z {
                 clear = t
+                box_hit = true
                 break
             }
         }
         if clear < 1.0 { break }
     }
-    let len = p.boom * clear
-    v3(head.x - fwd.x * len, head.y - fwd.y * len + 0.4 * clear,
-        head.z - fwd.z * len)
+    // Never collapse into the body: obstruction shortens the
+    // boom to a 2.6 m floor and lifts over terrain instead of
+    // pulling the camera into the head (body invisible bug).
+    let len = clampf(p.boom * clear,
+        if box_hit { 1.4 } else { 2.6 }, p.boom)
+    let ex = head.x - fwd.x * len
+    let ez = head.z - fwd.z * len
+    let ey = head.y - fwd.y * len + 0.4
+    let floor_y = tile_sample(tile, ex, ez) + 0.5
+    v3(ex, if ey < floor_y { floor_y } else { ey }, ez)
 }
 
 pub fn play_target(p: Player, tile: TerrainTile) -> V3 {
@@ -1075,6 +1084,13 @@ pub fn replay_run(script: str, doc: StampDoc, tile: TerrainTile)
                     if player.grounded { 1.0 } else { 0.0 } }
                 else if field == "third" {
                     if player.third_person { 1.0 } else { 0.0 } }
+                else if field == "body-visible" {
+                    if player.third_person { 1.0 } else { 0.0 } }
+                else if field == "cam-dist" {
+                    let eye = play_eye(player, tile)
+                    let dx = eye.x - player.x
+                    let dz = eye.z - player.z
+                    (dx * dx + dz * dz).sqrt() }
                 else if field == "height" {
                     tile_sample(tile, player.x, player.z) }
                 else if field == "ticks" {
@@ -1276,7 +1292,7 @@ pub fn split_words(line: str) -> Vec<str> {
 
 // Built-in proof script: walk to the plaza, look right, run on.
 pub fn replay_default_script() -> str {
-"step 90\nexpect grounded ~ 1\ninput SPACE --ticks 12\nexpect vy > 1\nstep 90\nexpect grounded ~ 1\ninput V --ticks 1\nexpect third ~ 0\ninput V --ticks 1\nexpect third ~ 1\nnpcs 6 12345\nexpect npcs ~ 6\nshot play-start.png\ninput W --ticks 240\nexpect dist ~ 24\nshot play-mid.png\nlook 320 -20\nexpect yaw ~ 0.8\ninput W+SHIFT --ticks 120\nexpect dist ~ 60\nstep 3600\nexpect npc-dist > 40\nexpect npc-arrivals > 0\nexpect npc-pair-gap < 12\nshot play-end.png\ngoto-pawn chair\ninteract\nexpect mounted ~ 1\nexpect pose ~ 1\nstep 30\ninteract\nexpect mounted ~ 0\nexpect dismounts > 0\ngoto-pawn bed\ninteract\nexpect pose ~ 2\ninteract\nexpect mounted ~ 0\ngoto-pawn cart\ninteract\nexpect pose ~ 3\ninput W --ticks 180\nexpect vehicle-dist > 5\nexpect rider-gap < 0.1\ninput S --ticks 60\ninteract\nexpect mounted ~ 0\npossess\nexpect pawn-kind ~ 1\ninput W --ticks 120\nexpect vehicle-dist > 30\npossess\nexpect pawn-kind ~ 0\ngoto-npc\npossess\nexpect pawn-npc ~ 1\ninput W --ticks 60\nexpect pawn-dist > 2\npossess\nexpect pawn-npc ~ 0\nnpc-sit\nexpect npc-mounted ~ 1\nstep 120\nexpect npc-mounted ~ 1\nnpc-stand\nexpect npc-mounted ~ 0\nexpect mounts > 3\nexpect possesses > 3\nshot play-pawn.png\nface happy\nstep 30\nexpect face-happy > 0.8\nexpect face-disp > 0.005\nface talk\nstep 6\nexpect face-aa > 0.3\nexpect ticks ~ 4761\n"
+"step 90\nexpect grounded ~ 1\ninput SPACE --ticks 12\nexpect vy > 1\nstep 90\nexpect grounded ~ 1\ninput V --ticks 1\nexpect third ~ 0\nexpect body-visible ~ 0\ninput V --ticks 1\nexpect third ~ 1\nexpect body-visible ~ 1\nexpect cam-dist > 2\nnpcs 6 12345\nexpect npcs ~ 6\nshot play-start.png\ninput W --ticks 240\nexpect dist ~ 24\nshot play-mid.png\nlook 320 -20\nexpect yaw ~ 0.8\ninput W+SHIFT --ticks 120\nexpect dist ~ 60\nstep 3600\nexpect npc-dist > 40\nexpect npc-arrivals > 0\nexpect npc-pair-gap < 12\nshot play-end.png\ngoto-pawn chair\ninteract\nexpect mounted ~ 1\nexpect pose ~ 1\nstep 30\ninteract\nexpect mounted ~ 0\nexpect dismounts > 0\ngoto-pawn bed\ninteract\nexpect pose ~ 2\ninteract\nexpect mounted ~ 0\ngoto-pawn cart\ninteract\nexpect pose ~ 3\ninput W --ticks 180\nexpect vehicle-dist > 5\nexpect rider-gap < 0.1\ninput S --ticks 60\ninteract\nexpect mounted ~ 0\npossess\nexpect pawn-kind ~ 1\ninput W --ticks 120\nexpect vehicle-dist > 30\npossess\nexpect pawn-kind ~ 0\ngoto-npc\npossess\nexpect pawn-npc ~ 1\ninput W --ticks 60\nexpect pawn-dist > 2\npossess\nexpect pawn-npc ~ 0\nnpc-sit\nexpect npc-mounted ~ 1\nstep 120\nexpect npc-mounted ~ 1\nnpc-stand\nexpect npc-mounted ~ 0\nexpect mounts > 3\nexpect possesses > 3\nshot play-pawn.png\nface happy\nstep 30\nexpect face-happy > 0.8\nexpect face-disp > 0.005\nface talk\nstep 6\nexpect face-aa > 0.3\nexpect ticks ~ 4761\n"
 }
 
 // ---- Window loop -------------------------------------------------
@@ -2429,7 +2445,8 @@ test "player falls lands jumps and boom pulls in" {
     boxes.push(PhysBox { min: v3(p.x - 2.0, p.y, p.z + 1.0),
         max: v3(p.x + 2.0, p.y + 10.0, p.z + 8.0) })
     let eye = play_eye_boom(p, tile, boxes)
-    assert eye.z < p.z + 1.5
+    assert eye.z < p.z + 2.0
+    assert eye.z > p.z + 1.0 // never inside the body
     let free = play_eye_boom(p, tile, Vec.new<PhysBox>())
     assert free.z > p.z + 3.0
 }
