@@ -19,8 +19,12 @@
 namespace atrium
 
 pub const GPU_MAX_JOINTS: u64 = 160
-const GLOBALS_SIZE: u64 = 256
-const GLOBALS_STRIDE: u64 = 256
+// Globals WGSL struct: 3x mat4 (192) + 5x vec4 (80) = 272 B.
+// Binding size must cover the whole struct or validation kills
+// every draw (black screen, params2 outfit slice regression).
+// Stride is the dynamic-offset alignment multiple above size.
+const GLOBALS_SIZE: u64 = 272
+const GLOBALS_STRIDE: u64 = 512
 const SHADOW_SIZE: u32 = 2048
 
 pub struct GpuShot {
@@ -1838,6 +1842,11 @@ test "uniform binding windows fit 16KiB downlevel limit" {
     // must be window-sized; dynamic offsets do the selection.
     assert GPU_MAX_JOINTS * 64u64 <= 16384u64
     assert GLOBALS_SIZE <= 16384u64
+    // Regression: params2 grew Globals to 272 B while binding
+    // stayed 256 B; validation killed every draw (black screen).
+    // Struct = 3 mat4 + 5 vec4; binding and stride must cover it.
+    assert GLOBALS_SIZE >= 3u64 * 64u64 + 5u64 * 16u64
+    assert GLOBALS_STRIDE >= GLOBALS_SIZE
     // Dynamic offsets must stay 256 B aligned for every slot.
     assert (GPU_MAX_JOINTS * 64u64) % 256u64 == 0u64
     assert GLOBALS_STRIDE % 256u64 == 0u64
