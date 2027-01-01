@@ -11,11 +11,10 @@
 // (emitter params below) with a soft-depth fade so puffs
 // intersecting geometry dissolve instead of clipping hard.
 //
-// What this is NOT: wired into play or the GPU pass yet.
-// CLOUD_WGSL is a standalone fragment module (own uniforms,
-// own entry fs_cloud) for the parent slice to wire as a
-// half/quarter-res pass composited over sky+scene; nothing
-// here renders, and no R9 number exists for it. The CPU
+// Wired into play (gpu.blood): half/quarter-res pass,
+// composited premultiplied after sky, terrain overdraws.
+// --clouds off|low|med (default low). R9 cost reported in
+// play exit gpu-cloud mean; no R9 number exists yet. The CPU
 // march is the parity reference and the bench shape, never
 // the per-frame path at 1080p (cloud_bench prints why).
 //
@@ -529,7 +528,14 @@ struct CloudUniforms {
     depth: vec4<f32>,
 };
 @group(0) @binding(0) var<uniform> cu: CloudUniforms;
-@group(0) @binding(1) var scene_depth: texture_2d<f32>;
+
+@vertex
+fn vs_cloud(@builtin(vertex_index) vi: u32)
+    -> @builtin(position) vec4<f32> {
+    let x = f32(i32(vi & 1u) * 4 - 1);
+    let y = f32(i32(vi >> 1u) * 4 - 1);
+    return vec4<f32>(x, y, 1.0, 1.0);
+}
 
 fn cloud_hash(ix: u32, iy: u32, iz: u32) -> f32 {
     var h = ix * 374761393u + iy * 668265263u
@@ -650,19 +656,10 @@ fn fs_cloud(@builtin(position) frag_pos: vec4<f32>)
             * cu.viewport.w
         + up * ndc.y * cu.viewport.z);
     let origin = cu.cam_pos.xyz;
-    // Opaque depth behind this fragment (linearised).
-    let depth_size = textureDimensions(scene_depth);
-    let depth_xy = vec2<i32>(
-        clamp(i32(frag_pos.x), 0, i32(depth_size.x) - 1),
-        clamp(i32(frag_pos.y), 0, i32(depth_size.y) - 1));
-    let raw_depth = textureLoad(scene_depth, depth_xy, 0).r;
-    let near_d = cu.depth.x;
-    let far_d = cu.depth.y;
-    var scene_dist = cu.params3.y;
-    if (raw_depth < 1.0) {
-        scene_dist = near_d * far_d
-            / max(far_d - raw_depth * (far_d - near_d), 0.001);
-    }
+    // Sky layer: opaque geometry overdraws the composite
+    // (depth far, no write), so no scene-depth input yet;
+    // smoke soft-depth returns with a depth resolve.
+    let scene_dist = cu.params3.y;
     // Slab span, clamped by max_dist and opaque geometry.
     let max_dist = min(cu.params3.y, scene_dist);
     var t0 = 0.0;
@@ -700,7 +697,7 @@ fn fs_cloud(@builtin(position) frag_pos: vec4<f32>)
             - exp(-density * cu.params2.z * ds);
         let dist_fade = cloud_smooth01(
             (cu.params3.y - t) / max(cu.params3.y * 0.25, 1.0));
-        let soft = smoke_soft_fade_w(scene_dist, t);
+        let soft = 1.0;
         let w = transmittance * step_alpha * dist_fade * soft;
         acc += inscatter * w;
         transmittance *= 1.0 - step_alpha * dist_fade * soft;
@@ -842,7 +839,8 @@ pub fn cloud_self_test() -> (u64, u64, str) {
     // WGSL module shape: one entry, one builtin position,
     // uniforms struct present (gpu.blood audit pattern).
     if count_sub(CLOUD_WGSL, "fn fs_cloud") == 1u64
-        && count_sub(CLOUD_WGSL, "@builtin(position)") == 1u64
+        && count_sub(CLOUD_WGSL, "@builtin(position)") == 2u64
+        && count_sub(CLOUD_WGSL, "fn vs_cloud") == 1u64
         && CLOUD_WGSL.contains("struct CloudUniforms")
         && CLOUD_WGSL.contains("var<uniform> cu: CloudUniforms") {
         passed = passed + 1u64

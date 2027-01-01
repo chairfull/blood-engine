@@ -635,6 +635,20 @@ pub fn ui_screen_constant_scale(dist: f64, fov_deg: f64,
     dist * 2.0 * (half.sin() / half.cos()) / screen_h
 }
 
+// Screen px height of a billboard root at eye distance dist.
+// dist MUST be eye->anchor, not player->anchor: with a third-
+// person boom, player distance shrinks faster than eye
+// distance on approach, so labels got SMALLER closer in
+// (R9 report Jan 1). Equal at any dist = screen-constant.
+pub fn ui_billboard_px_height(root_h: f64, dist: f64,
+    fov_deg: f64, screen_h: f64) -> f64 {
+    let scale = ui_screen_constant_scale(dist, fov_deg,
+        screen_h)
+    let half = fov_deg * 3.14159265358979 / 360.0
+    root_h * scale * screen_h
+        / (2.0 * dist * (half.sin() / half.cos()))
+}
+
 // Billboard surface anchored at a world point: (ax, ay) is the
 // anchor fraction of the root rect (0.5, 1.0 = bottom-centre,
 // for nameplates above heads).
@@ -867,6 +881,14 @@ pub fn ui_self_test() -> (u64, u64, str) {
         passed = passed + 1u64
     } else { failed = failed + 1u64 }
     log = "${log}scale@10m=${s10} "
+    // Screen-constant: px height equal at 2 m and 20 m eye
+    // distance (inverse-scale regression).
+    let px2 = ui_billboard_px_height(30.0, 2.0, 62.0, 1080.0)
+    let px20 = ui_billboard_px_height(30.0, 20.0, 62.0, 1080.0)
+    if (px2 - px20).abs() < 0.001 && px2 > 29.9 && px2 < 30.1 {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+    log = "${log}label-px@2m=${px2} @20m=${px20} "
 
     // Projection: centre projects to screen centre, behind
     // camera invisible, off-axis point lands right of centre.

@@ -706,6 +706,7 @@ pub fn main() fails { std.sys.IoError } {
             let npc_count = NPC_DEFAULT_COUNT
             let npc_asset = "assets/CesiumMan.glb"
             let light_count: u64 = 0
+            let cloud_tier: u64 = 0 // low; --clouds off|low|med
             let hour: f64 = 10.2
             let world_name = "normal"
             let pargs = Vec.new<str>()
@@ -718,6 +719,14 @@ pub fn main() fails { std.sys.IoError } {
                 } else if a == "--lights"
                     && ai + 1u64 < args.len() {
                     light_count = parse_u64(args[ai + 1u64])
+                    ai = ai + 2u64
+                } else if a == "--clouds"
+                    && ai + 1u64 < args.len() {
+                    cloud_tier = if args[ai + 1u64] == "off" {
+                        99u64
+                    } else if args[ai + 1u64] == "med" {
+                        1u64
+                    } else { 0u64 }
                     ai = ai + 2u64
                 } else if a == "--time"
                     && ai + 1u64 < args.len() {
@@ -808,11 +817,11 @@ pub fn main() fails { std.sys.IoError } {
             if stream_mode {
                 stream_play_loop(doc, w, h, frames, uncapped,
                     move model, light_count, hour, cycle,
-                    move win)?
+                    cloud_tier, move win)?
             } else {
                 play_loop(doc, tile, w, h, frames, uncapped,
                     npc_count, move model, light_count, hour,
-                    cycle, dynres_on, move win)?
+                    cycle, dynres_on, cloud_tier, move win)?
             }
         } else if verb == "replay" {
             // replay [script|-] [doc]  default: built-in script

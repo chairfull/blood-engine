@@ -61,7 +61,8 @@ signature sampled from the set tri stream). A cascade
 redraws when an input changed — sun move, centre cell
 change, set rebuild (streaming residency) — or, if it
 contains dynamic casters, on its stagger interval
-(1/2/4 frames: far dynamic shadows update at 15 Hz).
+(3/6/12 frames + max 1 dynamic redraw/frame: R9 measured
+1.43 redraws/frame at 1/2/4, target <0.6 typical).
 A cascade with no dynamic casters and unchanged inputs
 is a cache hit indefinitely: static terrain/set shadows
 cost nothing per frame until the sun moves. This is the

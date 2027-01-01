@@ -94,12 +94,12 @@ day/night with `--time H [--cycle]` (docs/LIGHTING.md).
 Camera far plane is 2500 m, so terrain/sky read to
 kilometre range but shadows end at 140 m and clustered
 lights at 256 m -- past that, day factor + sky only.
-Volumetric cloud/smoke v1 (`src/cloud.blood`) is not in
-play yet: CPU reference raymarch + standalone WGSL design
-(16/32/64-step tiers at quarter/half res, temporal
-reprojection, soft-depth smoke fade), awaiting the wiring
-slice and an R9 number; the sky in play today is the
-gradient + sun/moon disc shader only.
+Volumetric clouds are in play: `--clouds off|low|med`
+(default low = quarter-res 16-step march, med = half-res
+32-step), composited premultiplied after sky, terrain
+overdraws. Exit line reports `gpu-cloud` mean CPU encode
+ms plus upload/shadow/main/ui/wait breakdown; R9 frame
+cost is the verdict owed. Smoke soft-depth not wired yet.
 
 ## How the window works (no bgpu_window)
 

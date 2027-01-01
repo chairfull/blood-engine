@@ -373,6 +373,10 @@ pub fn pawn_demo_rebuild(player: Player, tile: TerrainTile,
     w
 }
 
+// Yaw conventions: npc.yaw fwd=(sin,cos), pawn/player yaw
+// fwd=(sin,-cos), model rot = npc.yaw = pi - face_yaw. So
+// pawn.yaw = pi - npc.yaw (NOT npc.yaw - pi, which mirrors
+// facing in x -- possessed rotation offset, R9 Jan 1).
 // Two-way sync NPC records <-> their pawns. Free NPCs: nav owns
 // the transform, pawn mirrors it. Mounted/possessed: pawn owns
 // it, NPC record mirrors (brain/nav paused in npc_world_step).
@@ -383,7 +387,7 @@ pub fn pawn_sync_npcs(mut pawns: PawnWorld,
         if npc.pawn_id == PAWN_NONE
             || npc.pawn_id >= pawns.pawns.len() {
             let id = pawn_add(mut pawns, PAWN_CHARACTER,
-                npc_name(npc.name_idx), npc.pos, npc.yaw - 3.14159265)
+                npc_name(npc.name_idx), npc.pos, 3.14159265 - npc.yaw)
             let p = pawns.pawns[id].clone()
             p.controller = CTRL_AI
             p.npc = i
@@ -397,10 +401,10 @@ pub fn pawn_sync_npcs(mut pawns: PawnWorld,
             pawn_pose_drop(p.pose) } else { 0.0 }
         if npc.mounted || npc.possessed {
             npc.pos = p.pos
-            npc.yaw = p.yaw + 3.14159265
+            npc.yaw = 3.14159265 - p.yaw
         } else {
             p.pos = npc.pos
-            p.yaw = npc.yaw - 3.14159265
+            p.yaw = 3.14159265 - npc.yaw
             p.pose = POSE_STAND
             pawns.pawns[npc.pawn_id] = p
         }
@@ -525,6 +529,8 @@ pub fn play_possess_toggle(mut player: Player,
     if pawns.controlled != pawns.home {
         let was = pawn_controlled_name(pawns)
         if pawn_unpossess(mut pawns) {
+            player.yaw = pawns.pawns[pawns.home].yaw
+            player.face_yaw = player.yaw
             pawn_sync_npcs(mut pawns, mut world)
             return "possess return home (was ${was})"
         }
@@ -541,7 +547,10 @@ pub fn play_possess_toggle(mut player: Player,
     }
     if id == PAWN_NONE { return "possess: no pawn in reach" }
     if pawn_possess(mut pawns, id) {
+        // Controller adopts pawn facing exactly: no inherited
+        // offset between camera, body and walk direction.
         player.yaw = pawns.pawns[id].yaw
+        player.face_yaw = pawns.pawns[id].yaw
         pawn_sync_npcs(mut pawns, mut world)
         return "possess ${pawns.pawns[id].name} kind=${pawns.pawns[id].kind}"
     }
@@ -1568,12 +1577,14 @@ fn play_ui_build(font: UiFont, ptr: UiPointer, player: Player,
         ui_emit_root(mut d, font, panel, ptr)
         // Screen-constant size, billboarded,
         // depth-tested, bottom-centre anchored over the head.
+        // Scale from EYE distance (boom!), not player dist.
+        let anchor = v3(npc.pos.x,
+            npc.pos.y - npc.pose_drop + 2.05, npc.pos.z)
+        let eye_d = vlen(vsub(anchor, eye))
         let scale = ui_screen_constant_scale(
-            clampf(best_d, 1.5, 45.0), PLAY_FOV, screen_h)
+            clampf(eye_d, 1.5, 60.0), PLAY_FOV, screen_h)
         placed.push(UiPlaced {
-            surface: ui_surface_billboard(
-                v3(npc.pos.x, npc.pos.y - npc.pose_drop + 2.05,
-                    npc.pos.z),
+            surface: ui_surface_billboard(anchor,
                 eye, target, scale, d.root_w, d.root_h,
                 0.5, 1.0, UI_DEPTH_TESTED),
             draw: d })
@@ -1597,11 +1608,13 @@ fn play_ui_build(font: UiFont, ptr: UiPointer, player: Player,
         mpanel.bg_a = 0.72
         let md = ui_draw_new()
         ui_emit_root(mut md, font, mpanel, ptr)
+        let manchor = v3(item.pos.x, item.pos.y + 1.6,
+            item.pos.z)
         let mscale = ui_screen_constant_scale(
-            clampf(idist, 2.0, 40.0), PLAY_FOV, screen_h)
+            clampf(vlen(vsub(manchor, eye)), 2.0, 60.0),
+            PLAY_FOV, screen_h)
         placed.push(UiPlaced {
-            surface: ui_surface_billboard(
-                v3(item.pos.x, item.pos.y + 1.6, item.pos.z),
+            surface: ui_surface_billboard(manchor,
                 eye, target, mscale, md.root_w, md.root_h,
                 0.5, 1.0, UI_DEPTH_TOP),
             draw: md })
@@ -1623,8 +1636,10 @@ fn play_ui_build(font: UiFont, ptr: UiPointer, player: Player,
         panel.bg_a = 0.78
         let d = ui_draw_new()
         ui_emit_root(mut d, font, panel, ptr)
+        let _ = pd
         let scale = ui_screen_constant_scale(
-            clampf(pd, 2.0, 8.0), PLAY_FOV, screen_h)
+            clampf(vlen(vsub(prompt_anchor, eye)), 2.0, 12.0),
+            PLAY_FOV, screen_h)
         placed.push(UiPlaced {
             surface: ui_surface_billboard(prompt_anchor,
                 eye, target, scale, d.root_w, d.root_h,
@@ -2054,7 +2069,7 @@ pub fn play_loop(doc: StampDoc, tile: TerrainTile, w: u64,
     h: u64, max_frames: u64, uncapped: bool,
     npc_count: u64, move model: GltfModel,
     light_count: u64, hour: f64, cycle: bool, dynres_on: bool,
-    move win: Window)
+    cloud_tier: u64, move win: Window)
     needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, X11Lib, AudioLib, bgpu.Gpu, std.Log }
     fails { std.sys.IoError } {
     let hour = hour // owned copy; --cycle advances it
@@ -2156,7 +2171,7 @@ pub fn play_loop(doc: StampDoc, tile: TerrainTile, w: u64,
     let tris = scene.set.len()
     window_loading(mut win, 0.90, "Opening GPU")
     let opened_gpu = try {
-        gpu_play_open(move scene, win.dpy, win.win, win.w, win.h, uncapped, npc_count + 1u64)?
+        gpu_play_open(move scene, win.dpy, win.win, win.w, win.h, uncapped, npc_count + 1u64, cloud_tier)?
     } catch {
         e => {
             out("play gpu unavailable: ${e.message}\n")?
@@ -2168,7 +2183,7 @@ pub fn play_loop(doc: StampDoc, tile: TerrainTile, w: u64,
     window_loading(mut win, 1.0, "Ready")
     window_loading_done(mut win)
     errdefer gpu_play_close(move gpu)
-    out("play ${win.w}x${win.h} adapter=\"${gpu.adapter_label}\" msaa=${gpu.msaa_count} present=${gpu.present_label} tris=${tris} npcs=${world.npcs.len()} quests=${quests.quests.len()} quest-errors=${quests.errors.len()} lights=${light_count} time=${hour} cycle=${cycle} audio=${audio_out.label} pad=${if pad.present { pad.path } else { "none" }} dynres=${dynres_on} crates=${phys.crates.len()} WASD + mouse, Shift run, Space jump, E use (sit/drive/talk), F possess, V view, O outfit, P profile, F5 save, F9 load, Esc mouse lock, Q quit\n")?
+    out("play ${win.w}x${win.h} adapter=\"${gpu.adapter_label}\" msaa=${gpu.msaa_count} present=${gpu.present_label} tris=${tris} npcs=${world.npcs.len()} quests=${quests.quests.len()} quest-errors=${quests.errors.len()} lights=${light_count} clouds=${cloud_tier} time=${hour} cycle=${cycle} audio=${audio_out.label} pad=${if pad.present { pad.path } else { "none" }} dynres=${dynres_on} crates=${phys.crates.len()} WASD + mouse, Shift run, Space jump, E use (sit/drive/talk), F possess, V view, O outfit, P profile, F5 save, F9 load, Esc mouse lock, Q quit\n")?
     let input = win_input_new()
     let sim = sim_new()
     let frames: u64 = 0
@@ -2472,10 +2487,30 @@ pub fn play_loop(doc: StampDoc, tile: TerrainTile, w: u64,
         let _pt = particles_emit_tris(particles, eye,
             mut dyn_tris)
         let gpu_t0 = std.perf.now_ns()
+        let gpu_ms_before = [gpu.ms_upload, gpu.ms_shadow,
+            gpu.ms_cloud, gpu.ms_main, gpu.ms_ui, gpu.ms_wait]
         prof_begin(mut prof, ZONE_GPU_SUBMIT)
         gpu_play_frame(mut gpu, eye, target,
             placed.clone(), instances, dyn_tris)
         prof_end(mut prof, ZONE_GPU_SUBMIT)
+        prof_record(mut prof, ZONE_GPU_UPLOAD,
+            ((gpu.ms_upload - gpu_ms_before[0u64])
+                * 1000000.0).to_u64())
+        prof_record(mut prof, ZONE_GPU_SHADOW,
+            ((gpu.ms_shadow - gpu_ms_before[1u64])
+                * 1000000.0).to_u64())
+        prof_record(mut prof, ZONE_GPU_CLOUD,
+            ((gpu.ms_cloud - gpu_ms_before[2u64])
+                * 1000000.0).to_u64())
+        prof_record(mut prof, ZONE_GPU_MAIN,
+            ((gpu.ms_main - gpu_ms_before[3u64])
+                * 1000000.0).to_u64())
+        prof_record(mut prof, ZONE_GPU_UI,
+            ((gpu.ms_ui - gpu_ms_before[4u64])
+                * 1000000.0).to_u64())
+        prof_record(mut prof, ZONE_GPU_WAIT,
+            ((gpu.ms_wait - gpu_ms_before[5u64])
+                * 1000000.0).to_u64())
         let gpu_ms = (std.perf.now_ns() - gpu_t0).to_f64()
             / 1000000.0
         // Pointer: centre ray for world widgets, mouse for
@@ -2542,7 +2577,7 @@ pub fn play_loop(doc: StampDoc, tile: TerrainTile, w: u64,
         frame_total_ms / frames.to_f64() } else { 0.0 }
     let mode = if max_frames > 0u64 {
         "proof(synthetic-input)" } else { "interactive" }
-    out("play exit mode=${mode} frames=${frames} ticks=${player.ticks} pos=(${player.x},${player.z}) yaw=${player.yaw} dist=${player.dist} npcs=${world.npcs.len()} npc-arrivals=${world.arrivals} pawn=${pawn_controlled_name(pawns)} possesses=${pawns.possesses} mounts=${pawns.mounts} dismounts=${pawns.dismounts} npc-mounts=${pawns.npc_mounts} quests-done=${quest_done_count(quests)}/${quests.quests.len()} quest-events=${quests.events.len()} memories=${quests.memories.len()} frame-mean ${mean} ms p50 ${frame_percentile(frame_times, 0.50)} p95 ${frame_percentile(frame_times, 0.95)} p99 ${frame_percentile(frame_times, 0.99)} frame-worst ${frame_worst_ms} ms present=${gpu.present_label} lights=${light_count} time=${hour} anim-evals=${anim.evals} anim-cache=${anim.cache_uses}/${anim.cache.hits + anim.cache.misses} anim-buckets=${anim.cache.keys.len()} anim-transitions=${play_anim_transitions(anim)} shadow-redraws=${gpu.shadow_redraws} shadow-skips=${gpu.shadow_skips} cluster-assign ${gpu.light_assign_ms} ms audio=${audio_out.label} audio-blocks=${audio_out.blocks_written} particles=${particles.pos.len()} crates=${phys.crates.len()} joints=${phys.joints} phys-step ${phys.step_ms} ms dynres-scale=${dynres.scale} adapter=\"${gpu.adapter_label}\"\n")?
+    out("play exit mode=${mode} frames=${frames} ticks=${player.ticks} pos=(${player.x},${player.z}) yaw=${player.yaw} dist=${player.dist} npcs=${world.npcs.len()} npc-arrivals=${world.arrivals} pawn=${pawn_controlled_name(pawns)} possesses=${pawns.possesses} mounts=${pawns.mounts} dismounts=${pawns.dismounts} npc-mounts=${pawns.npc_mounts} quests-done=${quest_done_count(quests)}/${quests.quests.len()} quest-events=${quests.events.len()} memories=${quests.memories.len()} frame-mean ${mean} ms p50 ${frame_percentile(frame_times, 0.50)} p95 ${frame_percentile(frame_times, 0.95)} p99 ${frame_percentile(frame_times, 0.99)} frame-worst ${frame_worst_ms} ms present=${gpu.present_label} lights=${light_count} time=${hour} anim-evals=${anim.evals} anim-cache=${anim.cache_uses}/${anim.cache.hits + anim.cache.misses} anim-buckets=${anim.cache.keys.len()} anim-transitions=${play_anim_transitions(anim)} shadow-redraws=${gpu.shadow_redraws} shadow-skips=${gpu.shadow_skips} cluster-assign ${gpu.light_assign_ms} ms ${gpu_breakdown(gpu)} clouds=${cloud_tier} audio=${audio_out.label} audio-blocks=${audio_out.blocks_written} particles=${particles.pos.len()} crates=${phys.crates.len()} joints=${phys.joints} phys-step ${phys.step_ms} ms dynres-scale=${dynres.scale} adapter=\"${gpu.adapter_label}\"\n")?
     out(prof_report(prof))?
     audio_close(mut audio_out)
     gpu_play_close(move gpu)
@@ -2728,6 +2763,34 @@ test "possessed npc falls and faces like player" {
     }
     assert player.face_yaw > 1.2 && player.face_yaw < 1.9
     assert pawns.pawns[pawns.controlled].dist > 1.5
+    // Arbitrary pre-possess NPC yaw: no rotation offset.
+    // Return home, set NPC yaw, re-possess, walk W: travel
+    // must match camera forward (sin yaw, -cos yaw).
+    play_possess_toggle(mut player, mut pawns, mut world)
+    let ni = world.npcs[0u64].clone()
+    ni.yaw = 2.2
+    world.npcs[0u64] = ni.clone()
+    pawn_sync_npcs(mut pawns, mut world)
+    player.x = ni.pos.x + 2.0
+    player.z = ni.pos.z
+    play_possess_toggle(mut player, mut pawns, mut world)
+    assert (player.yaw - (3.14159265 - 2.2)).abs() < 0.001
+    assert (player.face_yaw - player.yaw).abs() < 0.001
+    let start = pawns.pawns[pawns.controlled].pos
+    let fwd_in = win_input_new()
+    fwd_in.w = true
+    for _i in 0..60u64 {
+        play_controller_step(mut player, mut pawns, mut world,
+            fwd_in, tile, Vec.new<PhysBox>())
+    }
+    let end = pawns.pawns[pawns.controlled].pos
+    let mvx = end.x - start.x
+    let mvz = end.z - start.z
+    let camx = player.yaw.sin()
+    let camz = -player.yaw.cos()
+    let mlen = (mvx * mvx + mvz * mvz).sqrt()
+    assert mlen > 1.5
+    assert (mvx * camx + mvz * camz) / mlen > 0.99
 }
 
 test "parcel prop tris and turn smoothing" {

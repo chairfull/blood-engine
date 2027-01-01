@@ -28,6 +28,12 @@ pub const ZONE_AUDIO: u64 = 8
 pub const ZONE_PARTICLES: u64 = 9
 pub const ZONE_STREAM: u64 = 10
 pub const ZONE_SAVE: u64 = 11
+pub const ZONE_GPU_SHADOW: u64 = 12
+pub const ZONE_GPU_MAIN: u64 = 13
+pub const ZONE_GPU_UI: u64 = 14
+pub const ZONE_GPU_CLOUD: u64 = 15
+pub const ZONE_GPU_UPLOAD: u64 = 16
+pub const ZONE_GPU_WAIT: u64 = 17
 
 pub fn prof_zone_name(id: u64) -> str {
     match id {
@@ -35,7 +41,10 @@ pub fn prof_zone_name(id: u64) -> str {
         3u64 => "phys", 4u64 => "quest", 5u64 => "anim",
         6u64 => "ui", 7u64 => "gpu-submit", 8u64 => "audio",
         9u64 => "particles", 10u64 => "stream",
-        11u64 => "save", _ => "zone",
+        11u64 => "save", 12u64 => "gpu-shadow",
+        13u64 => "gpu-main", 14u64 => "gpu-ui",
+        15u64 => "gpu-cloud", 16u64 => "gpu-upload",
+        17u64 => "gpu-wait", _ => "zone",
     }
 }
 
