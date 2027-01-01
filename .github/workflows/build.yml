@@ -83,23 +83,3 @@ jobs:
       # Auth is the checkout's GITHUB_TOKEN (contents: write above,
       # persist-credentials default). No deploy key: a deploy-key
       # push WOULD retrigger workflows and needs a stored secret.
-      - name: Commit bin/cannibal
-        run: |
-          git lfs install --local
-          git fetch origin main
-          if [ "$(git rev-parse origin/main)" != "${{ github.sha }}" ]; then
-            echo "main moved during build; newer run owns bin/cannibal"
-            exit 0
-          fi
-          mkdir -p bin
-          cp cannibal bin/cannibal
-          chmod +x bin/cannibal
-          git add bin/cannibal
-          if git diff --cached --quiet; then
-            echo "bin/cannibal already current (bit-identical build)"
-            exit 0
-          fi
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git commit -m "bin: cannibal generic from ${{ github.sha }} [skip ci]"
-          git push origin "HEAD:main"
