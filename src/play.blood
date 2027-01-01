@@ -25,8 +25,10 @@ pub struct Player {
     ticks: u64
 }
 
-pub const PLAY_SPEED: f64 = 6.0
-pub const PLAY_RUN_SPEED: f64 = 18.0
+// Loco speeds matched to authored anim (walk 1.45 / run
+// 4.2 m/s clips): 6/18 made phase race 2-4x too fast.
+pub const PLAY_SPEED: f64 = 2.8
+pub const PLAY_RUN_SPEED: f64 = 7.0
 pub const PLAY_EYE: f64 = 1.7
 pub const PLAY_FOV: f64 = 62.0
 
@@ -125,6 +127,13 @@ pub const PLAY_RADIUS: f64 = 0.35
 pub const PLAY_STEP_UP: f64 = 0.45
 pub const PLAY_MAX_SLOPE: f64 = 0.9 // rise/run ~42deg
 
+// Shortest-arc turn toward target yaw, rate = fraction.
+pub fn play_turn_toward(cur: f64, target: f64,
+    rate: f64) -> f64 {
+    let d = anim_wrap_pi(target - cur)
+    cur + d * clampf(rate, 0.0, 1.0)
+}
+
 pub fn play_step(mut p: Player, input: WinInput,
     tile: TerrainTile) {
     play_step_boxes(mut p, input, tile, Vec.new<PhysBox>())
@@ -171,10 +180,12 @@ pub fn play_step_boxes(mut p: Player, input: WinInput,
             p.z = nz
             p.dist = p.dist + speed * dt
             p.speed_now = speed
-            // Body faces the aim yaw, not the velocity:
-            // strafing/backpedalling read through the 2D
-            // blend tree instead of turning the body.
-            p.face_yaw = p.yaw
+            // Body faces movement direction, smoothed
+            // (head/aim look is additive in anim). Snapping
+            // to aim yaw read as inaccurate orientation.
+            let move_yaw = dx.atan2(-dz)
+            p.face_yaw = play_turn_toward(p.face_yaw,
+                move_yaw, 10.0 * dt)
         }
     }
     // Box push-out (town colliders).
@@ -270,12 +281,15 @@ pub fn play_shot_sw(mut f: Frame, scene: SceneDraw, p: Player,
 
 // One replay tick through the controller (E/F edges first).
 fn replay_tick(mut player: Player, mut pawns: PawnWorld,
-    mut world: NpcWorld, input: WinInput,
-    tile: TerrainTile) -> str {
+    mut world: NpcWorld, mut quests: QuestWorld,
+    input: WinInput, tile: TerrainTile) -> str {
     let log = ""
     if input.interact {
-        log = play_interact(mut player, mut pawns, mut world,
-            tile)
+        log = quest_demo_take(mut quests, player, pawns)
+        if log == "" {
+            log = play_interact(mut player, mut pawns,
+                mut world, tile)
+        }
     }
     if input.possess {
         let l = play_possess_toggle(mut player, mut pawns,
@@ -289,6 +303,9 @@ fn replay_tick(mut player: Player, mut pawns: PawnWorld,
         player.speed_now, !player.grounded)
     npc_world_step(mut world, tile)
     pawn_sync_npcs(mut pawns, mut world)
+    quest_demo_step(mut quests, player, pawns, world, tile)
+    let _fx = quest_demo_effects(mut quests, mut pawns,
+        mut world, tile)
     log
 }
 
@@ -613,9 +630,13 @@ pub fn play_controller_step(mut player: Player,
         // Chair/bed: seated, WASD does nothing (E stands).
     } else if c.kind == PAWN_CHARACTER {
         // Possessed NPC: walk it with the capsule mover.
+        // Same capsule state as home pawn: vy/grounded
+        // persist on the pawn (resetting vy each tick made
+        // possessed NPCs fall in slow motion).
         let proxy = Player {
-            x: c.pos.x, y: c.pos.y, z: c.pos.z, vy: 0.0,
-            grounded: true, third_person: player.third_person,
+            x: c.pos.x, y: c.pos.y, z: c.pos.z, vy: c.vy,
+            grounded: c.grounded,
+            third_person: player.third_person,
             boom: player.boom, face_yaw: c.yaw, speed_now: 0.0,
             yaw: player.yaw, pitch: player.pitch,
             dist: c.dist, ticks: 1u64 }
@@ -628,8 +649,13 @@ pub fn play_controller_step(mut player: Player,
         p2.pos = v3(proxy.x, proxy.y, proxy.z)
         p2.yaw = proxy.face_yaw
         p2.dist = proxy.dist
+        p2.vy = proxy.vy
+        p2.grounded = proxy.grounded
         pawns.pawns[controlled] = p2
         player.speed_now = proxy.speed_now
+        player.vy = proxy.vy
+        player.grounded = proxy.grounded
+        player.face_yaw = proxy.face_yaw
     }
     // Seat pawn possessed: look only, above.
     player.ticks = player.ticks + 1u64
@@ -900,6 +926,7 @@ pub fn replay_run(script: str, doc: StampDoc, tile: TerrainTile)
         NPC_DEFAULT_SEED, v3(player.x, 0.0, player.z))
     let pawns = pawn_demo_world(player, tile)
     pawn_sync_npcs(mut pawns, mut world)
+    let quests = quest_demo_load(player, tile, pawns.home)
     let passed: u64 = 0
     let failed: u64 = 0
     // Face layer state for `face` replay verbs (face.blood):
@@ -943,7 +970,7 @@ pub fn replay_run(script: str, doc: StampDoc, tile: TerrainTile)
                     tick_input.toggle_view = false
                 }
                 let log = replay_tick(mut player, mut pawns,
-                    mut world, tick_input, tile)
+                    mut world, mut quests, tick_input, tile)
                 if log != "" { out("replay ${log}\n")? }
             }
             out("replay input ${keys} ticks=${ticks} pos=(${player.x},${player.z}) dist=${player.dist}\n")?
@@ -952,14 +979,14 @@ pub fn replay_run(script: str, doc: StampDoc, tile: TerrainTile)
             input.mouse_dx = parse_f64(words[1u64])
             input.mouse_dy = parse_f64(words[2u64])
             let _log = replay_tick(mut player, mut pawns,
-                mut world, input, tile)
+                mut world, mut quests, input, tile)
             out("replay look ${words[1u64]} ${words[2u64]} yaw=${player.yaw} pitch=${player.pitch}\n")?
         } else if verb == "step" && words.len() > 1u64 {
             let ticks = parse_u64(words[1u64])
             let input = win_input_new()
             for _i in 0..ticks {
                 let _log = replay_tick(mut player, mut pawns,
-                    mut world, input, tile)
+                    mut world, mut quests, input, tile)
             }
             out("replay step ${ticks} ticks=${player.ticks}\n")?
         } else if verb == "npcs" && words.len() > 1u64 {
@@ -989,9 +1016,23 @@ pub fn replay_run(script: str, doc: StampDoc, tile: TerrainTile)
                 player.grounded = true
             }
             out("replay goto-npc pos=(${player.x},${player.z})\n")?
+        } else if verb == "goto-parcel" {
+            if !quests.items.is_empty() {
+                player.x = quests.items[0u64].pos.x + 1.0
+                player.z = quests.items[0u64].pos.z
+                player.y = tile_sample(tile, player.x, player.z)
+                player.grounded = true
+                let hp = pawns.pawns[pawns.home].clone()
+                hp.pos = v3(player.x, player.y, player.z)
+                pawns.pawns[pawns.home] = hp
+            }
+            out("replay goto-parcel pos=(${player.x},${player.z})\n")?
         } else if verb == "interact" {
-            let log = play_interact(mut player, mut pawns,
-                mut world, tile)
+            let log = quest_demo_take(mut quests, player, pawns)
+            if log == "" {
+                log = play_interact(mut player, mut pawns,
+                    mut world, tile)
+            }
             out("replay ${log}\n")?
         } else if verb == "possess" {
             let log = play_possess_toggle(mut player, mut pawns,
@@ -1188,6 +1229,21 @@ pub fn replay_run(script: str, doc: StampDoc, tile: TerrainTile)
                         let a = world.npcs[0u64].agent
                         nav_agent_distance_left(a,
                             world.npcs[0u64].pos) } }
+                else if field == "parcel-taken" {
+                    if quests.items.is_empty() { 0.0 }
+                    else if quests.items[0u64].taken { 1.0 }
+                    else { 0.0 } }
+                else if field == "parcel-dist" {
+                    if quests.items.is_empty() { 999.0 }
+                    else {
+                        let dx = quests.items[0u64].pos.x
+                            - player.x
+                        let dz = quests.items[0u64].pos.z
+                            - player.z
+                        (dx * dx + dz * dz).sqrt() } }
+                else if field == "quest-stage" {
+                    if quests.states.is_empty() { 0.0 }
+                    else { quests.states[0u64].stage.to_f64() } }
                 else if field == "face-happy" {
                     replay_face_pose(face_mode, face_since,
                         player.ticks).channels[FACE_HAPPY] }
@@ -1292,7 +1348,7 @@ pub fn split_words(line: str) -> Vec<str> {
 
 // Built-in proof script: walk to the plaza, look right, run on.
 pub fn replay_default_script() -> str {
-"step 90\nexpect grounded ~ 1\ninput SPACE --ticks 12\nexpect vy > 1\nstep 90\nexpect grounded ~ 1\ninput V --ticks 1\nexpect third ~ 0\nexpect body-visible ~ 0\ninput V --ticks 1\nexpect third ~ 1\nexpect body-visible ~ 1\nexpect cam-dist > 2\nnpcs 6 12345\nexpect npcs ~ 6\nshot play-start.png\ninput W --ticks 240\nexpect dist ~ 24\nshot play-mid.png\nlook 320 -20\nexpect yaw ~ 0.8\ninput W+SHIFT --ticks 120\nexpect dist ~ 60\nstep 3600\nexpect npc-dist > 40\nexpect npc-arrivals > 0\nexpect npc-pair-gap < 12\nshot play-end.png\ngoto-pawn chair\ninteract\nexpect mounted ~ 1\nexpect pose ~ 1\nstep 30\ninteract\nexpect mounted ~ 0\nexpect dismounts > 0\ngoto-pawn bed\ninteract\nexpect pose ~ 2\ninteract\nexpect mounted ~ 0\ngoto-pawn cart\ninteract\nexpect pose ~ 3\ninput W --ticks 180\nexpect vehicle-dist > 5\nexpect rider-gap < 0.1\ninput S --ticks 60\ninteract\nexpect mounted ~ 0\npossess\nexpect pawn-kind ~ 1\ninput W --ticks 120\nexpect vehicle-dist > 30\npossess\nexpect pawn-kind ~ 0\ngoto-npc\npossess\nexpect pawn-npc ~ 1\ninput W --ticks 60\nexpect pawn-dist > 2\npossess\nexpect pawn-npc ~ 0\nnpc-sit\nexpect npc-mounted ~ 1\nstep 120\nexpect npc-mounted ~ 1\nnpc-stand\nexpect npc-mounted ~ 0\nexpect mounts > 3\nexpect possesses > 3\nshot play-pawn.png\nface happy\nstep 30\nexpect face-happy > 0.8\nexpect face-disp > 0.005\nface talk\nstep 6\nexpect face-aa > 0.3\nexpect ticks ~ 4761\n"
+"step 90\nexpect grounded ~ 1\ninput SPACE --ticks 12\nexpect vy > 1\nstep 90\nexpect grounded ~ 1\ninput V --ticks 1\nexpect third ~ 0\nexpect body-visible ~ 0\ninput V --ticks 1\nexpect third ~ 1\nexpect body-visible ~ 1\nexpect cam-dist > 2\nnpcs 6 12345\nexpect npcs ~ 6\nshot play-start.png\ninput W --ticks 240\nexpect dist ~ 11\nshot play-mid.png\nlook 320 -20\nexpect yaw ~ 0.8\ninput W+SHIFT --ticks 120\nexpect dist ~ 25\nstep 3600\nexpect npc-dist > 40\nexpect npc-arrivals > 0\nexpect npc-pair-gap < 12\nshot play-end.png\ngoto-pawn chair\ninteract\nexpect mounted ~ 1\nexpect pose ~ 1\nstep 30\ninteract\nexpect mounted ~ 0\nexpect dismounts > 0\ngoto-pawn bed\ninteract\nexpect pose ~ 2\ninteract\nexpect mounted ~ 0\ngoto-pawn cart\ninteract\nexpect pose ~ 3\ninput W --ticks 180\nexpect vehicle-dist > 5\nexpect rider-gap < 0.1\ninput S --ticks 60\ninteract\nexpect mounted ~ 0\npossess\nexpect pawn-kind ~ 1\ninput W --ticks 120\nexpect vehicle-dist > 30\npossess\nexpect pawn-kind ~ 0\ngoto-npc\npossess\nexpect pawn-npc ~ 1\ninput W --ticks 60\nexpect pawn-dist > 2\npossess\nexpect pawn-npc ~ 0\nnpc-sit\nexpect npc-mounted ~ 1\nstep 120\nexpect npc-mounted ~ 1\nnpc-stand\nexpect npc-mounted ~ 0\nexpect mounts > 3\nexpect possesses > 3\nshot play-pawn.png\nface happy\nstep 30\nexpect face-happy > 0.8\nexpect face-disp > 0.005\nface talk\nstep 6\nexpect face-aa > 0.3\nexpect ticks ~ 4761\ngoto-parcel\nexpect parcel-dist < 2\ninteract\nexpect parcel-taken ~ 1\nexpect quest-stage > 2\n"
 }
 
 // ---- Window loop -------------------------------------------------
@@ -1446,8 +1502,9 @@ fn play_ui_build(font: UiFont, ptr: UiPointer, player: Player,
     profile_lines: Vec<str>) -> Vec<UiPlaced> {
     let placed = play_ui_hud(font, ptr, hud_ms, times,
         screen_w, screen_h, pawn_label, profile_lines)
-    for tp in quest_tracker_ui(quests, font, ptr,
-        screen_w, screen_h) {
+    for tp in quest_tracker_ui_at(quests, font, ptr,
+        screen_w, screen_h,
+        v3(player.x, player.y, player.z), true) {
         placed.push(tp.clone())
     }
     placed.push(play_ui_sign(font, ptr, sign_centre,
@@ -1487,8 +1544,12 @@ fn play_ui_build(font: UiFont, ptr: UiPointer, player: Player,
         shown = shown + 1u64
         let i = cand[best * 2u64 + 1u64].to_u64()
         let npc = world.npcs[i]
+        // Screen-constant at true distance (clamp only
+        // extremes), fading out 25-45 m.
+        let fade = clampf((45.0 - best_d) / 20.0, 0.12, 1.0)
         let name = ui_label(npc_name(npc.name_idx), 15.0)
         name.weight = 1.15
+        name.a = fade
         let kids = Vec.new<UiNode>()
         kids.push(name)
         if world.bark_idx == i
@@ -1502,13 +1563,13 @@ fn play_ui_build(font: UiFont, ptr: UiPointer, player: Player,
         panel.pad = 6.0
         panel.gap = 2.0
         panel.radius = 7.0
-        panel.bg_a = 0.55
+        panel.bg_a = 0.55 * fade
         let d = ui_draw_new()
         ui_emit_root(mut d, font, panel, ptr)
-        // Screen-constant size (clamped), billboarded,
+        // Screen-constant size, billboarded,
         // depth-tested, bottom-centre anchored over the head.
         let scale = ui_screen_constant_scale(
-            clampf(best_d, 3.0, 25.0), PLAY_FOV, screen_h)
+            clampf(best_d, 1.5, 45.0), PLAY_FOV, screen_h)
         placed.push(UiPlaced {
             surface: ui_surface_billboard(
                 v3(npc.pos.x, npc.pos.y - npc.pose_drop + 2.05,
@@ -1516,6 +1577,35 @@ fn play_ui_build(font: UiFont, ptr: UiPointer, player: Player,
                 eye, target, scale, d.root_w, d.root_h,
                 0.5, 1.0, UI_DEPTH_TESTED),
             draw: d })
+    }
+    // Quest item marker: always-on-top billboard so the
+    // parcel is findable across the pad.
+    for item in quests.items {
+        if item.taken { continue }
+        let dx = item.pos.x - player.x
+        let dz = item.pos.z - player.z
+        let idist = (dx * dx + dz * dz).sqrt()
+        let mlbl = ui_label(
+            "! ${item.name} ${ui_fmt_fixed(idist, 0u64)} m",
+            17.0)
+        mlbl.r = 1.0; mlbl.g = 0.82; mlbl.b = 0.35
+        mlbl.weight = 1.3
+        let mkids = Vec.new<UiNode>()
+        mkids.push(mlbl)
+        let mpanel = ui_panel(mkids)
+        mpanel.pad = 6.0
+        mpanel.bg_a = 0.72
+        let md = ui_draw_new()
+        ui_emit_root(mut md, font, mpanel, ptr)
+        let mscale = ui_screen_constant_scale(
+            clampf(idist, 2.0, 40.0), PLAY_FOV, screen_h)
+        placed.push(UiPlaced {
+            surface: ui_surface_billboard(
+                v3(item.pos.x, item.pos.y + 1.6, item.pos.z),
+                eye, target, mscale, md.root_w, md.root_h,
+                0.5, 1.0, UI_DEPTH_TOP),
+            draw: md })
+        break
     }
     // Interaction prompt billboard (mount/dismount/talk).
     if prompt_label != "" {
@@ -1653,6 +1743,35 @@ fn quest_demo_effects(mut quests: QuestWorld,
         }
     }
     log
+}
+
+// Take nearest item: publish + jump any active quest whose
+// later stage waits on this item (pickup before reading the
+// sign still completes the take stage). Returns log or "".
+pub fn quest_demo_take(mut quests: QuestWorld,
+    player: Player, pawns: PawnWorld) -> str {
+    let (idx, pos) = quest_demo_item(quests, player)
+    if idx >= quests.items.len() { return "" }
+    quests.items[idx].taken = true
+    let name = quests.items[idx].name.clone()
+    for si in 0..quests.states.len() {
+        if !quests.states[si].active
+            || quests.states[si].done { continue }
+        let def = quests.quests[quests.states[si].quest].clone()
+        for st in quests.states[si].stage..def.stages.len() {
+            let pred = def.stages[st].pred.clone()
+            if pred.kind == EV_ITEM_TAKEN
+                && pred.target == name {
+                quests.states[si].stage = st
+                quests.states[si].count = 0u64
+                break
+            }
+        }
+    }
+    quest_publish(mut quests, event_new(EV_ITEM_TAKEN,
+        pawns.home, name, "town-pad", pos, quests.tick))
+    quest_tick(mut quests)
+    "quest take ${name}"
 }
 
 // Nearest untaken quest item in reach: (index or len, anchor).
@@ -1884,19 +2003,68 @@ pub fn play_anim_transitions(anim: PlayAnim) -> u64 {
 }
 
 
+// Visible quest-item props: bright parcel box + tape cross
+// + bobbing marker diamond, in the dynamic tri stream.
+pub fn play_item_tris(quests: QuestWorld, tile: TerrainTile,
+    t: f64) -> Vec<Tri> {
+    let tris = Vec.new<Tri>()
+    for item in quests.items {
+        if item.taken { continue }
+        let gy = tile_sample(tile, item.pos.x, item.pos.z)
+        let bob = (t * 2.2).sin() * 0.08
+        let c = v3(item.pos.x, gy + 0.28, item.pos.z)
+        let hx: f64 = 0.42
+        let hy: f64 = 0.28
+        let hz: f64 = 0.32
+        let card = col(0.85, 0.62, 0.34)
+        let tape = col(0.95, 0.80, 0.30)
+        // 6 faces, 12 tris (axis-aligned parcel).
+        let v = [
+            v3(c.x-hx,c.y-hy,c.z-hz), v3(c.x+hx,c.y-hy,c.z-hz),
+            v3(c.x+hx,c.y+hy,c.z-hz), v3(c.x-hx,c.y+hy,c.z-hz),
+            v3(c.x-hx,c.y-hy,c.z+hz), v3(c.x+hx,c.y-hy,c.z+hz),
+            v3(c.x+hx,c.y+hy,c.z+hz), v3(c.x-hx,c.y+hy,c.z+hz)]
+        let faces = [0u64,1,2, 0,2,3, 5,4,7, 5,7,6,
+            4,0,3, 4,3,7, 1,5,6, 1,6,2,
+            3,2,6, 3,6,7, 4,5,1, 4,1,0]
+        for f in 0..12u64 {
+            let shade = if f < 4u64 { 0.8 }
+                else if f >= 8u64 { 1.0 } else { 0.92 }
+            let fc = cscale(card, shade)
+            tris.push(Tri { a: v[faces[f*3u64]],
+                b: v[faces[f*3u64+1u64]],
+                c: v[faces[f*3u64+2u64]],
+                ca: fc, cb: fc, cc: fc })
+        }
+        // Marker diamond above, bobbing.
+        let my = gy + 1.25 + bob
+        let top = v3(c.x, my + 0.22, c.z)
+        let bot = v3(c.x, my - 0.22, c.z)
+        let lft = v3(c.x - 0.16, my, c.z)
+        let rgt = v3(c.x + 0.16, my, c.z)
+        tris.push(Tri { a: top, b: lft, c: bot,
+            ca: tape, cb: tape, cc: tape })
+        tris.push(Tri { a: top, b: bot, c: rgt,
+            ca: tape, cb: tape, cc: tape })
+    }
+    tris
+}
+
 pub fn play_loop(doc: StampDoc, tile: TerrainTile, w: u64,
     h: u64, max_frames: u64, uncapped: bool,
     npc_count: u64, move model: GltfModel,
-    light_count: u64, hour: f64, cycle: bool, dynres_on: bool)
+    light_count: u64, hour: f64, cycle: bool, dynres_on: bool,
+    move win: Window)
     needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, X11Lib, AudioLib, bgpu.Gpu, std.Log }
     fails { std.sys.IoError } {
     let hour = hour // owned copy; --cycle advances it
-    let (opened, why) = window_open(w, h, "Cannibal")
-    let .Some(win) = opened else {
-        out("play unavailable: ${why}\n")?
+    if win.dpy == 0u64 {
+        out("play unavailable: no display\n")?
         out("headless proof instead: ./bin/cannibal replay\n")?
+        window_close(move win)
         return
     }
+    window_loading(mut win, 0.58, "Building world")
     let player = play_spawn(doc)
     // NPC base placement (centred, feet y=0) computed before
     // the model moves into the scene. World grid from the play
@@ -1912,6 +2080,7 @@ pub fn play_loop(doc: StampDoc, tile: TerrainTile, w: u64,
     // into the scene; place scale from the base placement.
     let anim = play_anim_new(model, npc_count,
         npc_base.m[5u64])
+    window_loading(mut win, 0.68, "Building scene")
     let scene = play_scene(doc, tile, player, move model,
         if npc_count > 0u64 { npc_count } else { 1u64 })
     let pad_x = player.x
@@ -1985,6 +2154,7 @@ pub fn play_loop(doc: StampDoc, tile: TerrainTile, w: u64,
     let dynres = dynres_new(16.6)
     dynres.enabled = dynres_on
     let tris = scene.set.len()
+    window_loading(mut win, 0.90, "Opening GPU")
     let opened_gpu = try {
         gpu_play_open(move scene, win.dpy, win.win, win.w, win.h, uncapped, npc_count + 1u64)?
     } catch {
@@ -1995,6 +2165,8 @@ pub fn play_loop(doc: StampDoc, tile: TerrainTile, w: u64,
         }
     }
     let gpu = opened_gpu
+    window_loading(mut win, 1.0, "Ready")
+    window_loading_done(mut win)
     errdefer gpu_play_close(move gpu)
     out("play ${win.w}x${win.h} adapter=\"${gpu.adapter_label}\" msaa=${gpu.msaa_count} present=${gpu.present_label} tris=${tris} npcs=${world.npcs.len()} quests=${quests.quests.len()} quest-errors=${quests.errors.len()} lights=${light_count} time=${hour} cycle=${cycle} audio=${audio_out.label} pad=${if pad.present { pad.path } else { "none" }} dynres=${dynres_on} crates=${phys.crates.len()} WASD + mouse, Shift run, Space jump, E use (sit/drive/talk), F possess, V view, O outfit, P profile, F5 save, F9 load, Esc mouse lock, Q quit\n")?
     let input = win_input_new()
@@ -2099,15 +2271,10 @@ pub fn play_loop(doc: StampDoc, tile: TerrainTile, w: u64,
             gpu_play_resize(mut gpu, win.w, win.h)
         }
         if input.interact {
-            let (item_idx, item_pos) = quest_demo_item(
-                quests, player)
-            if item_idx < quests.items.len() {
-                quests.items[item_idx].taken = true
-                let item_name = quests.items[item_idx].name.clone()
-                quest_publish(mut quests, event_new(
-                    EV_ITEM_TAKEN, pawns.home, item_name,
-                    "town-pad", item_pos, quests.tick))
-                out("quest take ${item_name}\n")?
+            let take_log = quest_demo_take(mut quests,
+                player, pawns)
+            if take_log != "" {
+                out("${take_log}\n")?
             } else {
                 let log = play_interact(mut player, mut pawns,
                     mut world, tile)
@@ -2228,8 +2395,9 @@ pub fn play_loop(doc: StampDoc, tile: TerrainTile, w: u64,
         let instances = npc_instances_face(world, npc_base.clone(),
             face_rig)
         if player.third_person
-            || pawns.controlled != pawns.home {
-            // Player body: walk phase by distance, idle at rest.
+            && pawns.controlled == pawns.home {
+            // Player body (possessed NPC instance IS the body;
+            // drawing home too left a duplicate at spawn).
             let rot = mat_identity()
             let body_yaw = 3.14159265358979 - player.face_yaw
             let c = body_yaw.cos()
@@ -2256,7 +2424,7 @@ pub fn play_loop(doc: StampDoc, tile: TerrainTile, w: u64,
         }
         play_anim_fill(mut anim, mut instances, world,
             player, player.third_person
-                || pawns.controlled != pawns.home)
+                && pawns.controlled == pawns.home)
         let eye = play_eye_pawn(player, pawns, tile, boxes)
         let target = play_target_pawn(player, pawns, tile)
         let (p_action, _p_id, _p_npc, p_label, p_anchor) =
@@ -2296,6 +2464,9 @@ pub fn play_loop(doc: StampDoc, tile: TerrainTile, w: u64,
             dyn_tris.push(t)
         }
         for t in cloth_tris(cloth, col(0.75, 0.25, 0.25)) {
+            dyn_tris.push(t)
+        }
+        for t in play_item_tris(quests, tile, sim_time(sim)) {
             dyn_tris.push(t)
         }
         let _pt = particles_emit_tris(particles, eye,
@@ -2387,8 +2558,8 @@ test "play step walks forward, strafes, looks, clamps" {
     let input = win_input_new()
     input.w = true
     for _i in 0..60u64 { play_step(mut p, input, tile) }
-    assert p.dist > 5.9 && p.dist < 6.1
-    assert p.z > 78.9 && p.z < 79.1
+    assert p.dist > 2.7 && p.dist < 2.9
+    assert p.z > 82.1 && p.z < 82.3
     assert p.x > -0.01 && p.x < 0.01
     let look = win_input_new()
     look.mouse_dx = 400.0
@@ -2402,7 +2573,7 @@ test "play step walks forward, strafes, looks, clamps" {
     let z0 = p.z
     for _i in 0..60u64 { play_step(mut p, strafe, tile) }
     // Facing mostly +X after yaw~1: strafe right moves +Z-ish.
-    assert p.z > z0 + 3.0
+    assert p.z > z0 + 1.5
     assert p.x > x0
 }
 
@@ -2509,4 +2680,67 @@ test "controller mounts drives possesses npc and returns" {
     assert world.npcs[idx].mounted
     assert play_npc_stand_now(mut pawns, mut world, tile)
     assert !world.npcs[idx].mounted
+}
+
+test "possessed npc falls and faces like player" {
+    let doc = stamp_doc_parse(move std.bytes.of_str(
+        "seed 1\nsize 400\nwater -10\npad 5 20 0 0 4 -40 -40 40 -40 40 40 -40 40\n"))
+    let tile = terrain_bake(doc, 65u64)
+    let player = play_spawn(doc)
+    let grid = nav_grid_new(100u64, 100u64, 4.0, -200.0, -200.0)
+    let world = npc_world_new(move grid, 2u64, 42u64,
+        v3(player.x, 0.0, player.z))
+    let pawns = pawn_demo_world(player, tile)
+    pawn_sync_npcs(mut pawns, mut world)
+    let idle = win_input_new()
+    for _i in 0..90u64 {
+        play_controller_step(mut player, mut pawns, mut world,
+            idle, tile, Vec.new<PhysBox>())
+    }
+    // Possess nearest NPC, lift it, watch vy accumulate.
+    player.x = world.npcs[0u64].pos.x + 2.0
+    player.z = world.npcs[0u64].pos.z
+    play_possess_toggle(mut player, mut pawns, mut world)
+    assert pawns.pawns[pawns.controlled].npc != PAWN_NONE
+    let c = pawns.pawns[pawns.controlled].clone()
+    c.pos = v3(c.pos.x, tile_sample(tile, c.pos.x, c.pos.z) + 6.0, c.pos.z)
+    c.vy = 0.0
+    c.grounded = false
+    pawns.pawns[pawns.controlled] = c
+    for _i in 0..30u64 {
+        play_controller_step(mut player, mut pawns, mut world,
+            idle, tile, Vec.new<PhysBox>())
+    }
+    // 0.5 s fall: vy ~ -11, not reset-per-tick ~ -0.37.
+    assert player.vy < -8.0
+    assert pawns.pawns[pawns.controlled].vy < -8.0
+    // Walk east: body turns to movement yaw (~pi/2).
+    for _i in 0..90u64 {
+        play_controller_step(mut player, mut pawns, mut world,
+            idle, tile, Vec.new<PhysBox>())
+    }
+    player.yaw = 1.5707963
+    let east = win_input_new()
+    east.w = true
+    for _i in 0..60u64 {
+        play_controller_step(mut player, mut pawns, mut world,
+            east, tile, Vec.new<PhysBox>())
+    }
+    assert player.face_yaw > 1.2 && player.face_yaw < 1.9
+    assert pawns.pawns[pawns.controlled].dist > 1.5
+}
+
+test "parcel prop tris and turn smoothing" {
+    assert play_turn_toward(0.0, 1.0, 0.5) == 0.5
+    let wrapped = play_turn_toward(3.0, -3.0, 1.0)
+    assert wrapped > 3.2 && wrapped < 3.4
+    let doc = stamp_doc_parse(move std.bytes.of_str(
+        "seed 1\nsize 400\nwater -10\npad 5 20 0 0 4 -40 -40 40 -40 40 40 -40 40\n"))
+    let tile = terrain_bake(doc, 65u64)
+    let quests = quest_world_new()
+    quests.items.push(QuestItem { name: "parcel".clone(),
+        pos: v3(0.0, 0.5, 0.0), radius: 3.0, taken: false })
+    assert play_item_tris(quests, tile, 0.0).len() == 14u64
+    quests.items[0u64].taken = true
+    assert play_item_tris(quests, tile, 0.0).is_empty()
 }

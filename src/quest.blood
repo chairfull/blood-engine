@@ -937,8 +937,26 @@ pub fn quest_tracker_lines(w: QuestWorld) -> Vec<str> {
 pub fn quest_tracker_ui(w: QuestWorld, font: UiFont,
     ptr: UiPointer, screen_w: f64, screen_h: f64)
     -> Vec<UiPlaced> {
+    quest_tracker_ui_at(w, font, ptr, screen_w, screen_h,
+        v3(0.0, 0.0, 0.0), false)
+}
+
+// Tracker with distance to nearest untaken quest item.
+pub fn quest_tracker_ui_at(w: QuestWorld, font: UiFont,
+    ptr: UiPointer, screen_w: f64, screen_h: f64,
+    from: V3, has_from: bool) -> Vec<UiPlaced> {
     let out = Vec.new<UiPlaced>()
     let lines = quest_tracker_lines(w)
+    if has_from {
+        for item in w.items {
+            if item.taken { continue }
+            let dx = item.pos.x - from.x
+            let dz = item.pos.z - from.z
+            let d = (dx * dx + dz * dz).sqrt()
+            lines.push("! ${item.name} ${ui_fmt_fixed(d, 0u64)} m")
+            break
+        }
+    }
     if lines.is_empty() { return out }
     let kids = Vec.new<UiNode>()
     let head = ui_label("QUESTS", 15.0)

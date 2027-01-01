@@ -826,22 +826,44 @@ fn shadow_array(device: bgpu.Device)
     (array_view, layer_views, layout, group)
 }
 
-// Dynamic-caster mask: bit i when an instance sits in
-// cascade i's depth range (stagger refresh applies there).
+// NPC shadow LOD: an instance casts into exactly one
+// cascade -- the one whose split range its view depth
+// falls in -- and only near/mid. Beyond the mid split
+// (~39 m at shadow_far 140, far texel ~15 cm) NPC shadows
+// are unreadable, so the far cascade is static-only: no
+// NPC draws, no dynamic invalidation, redraws only on
+// drift/sun/set change. Returns -1 for no shadow draw.
+// The receiver-side blend across the last 10% before each
+// split fades the shadow between cascades, so crossing a
+// split does not pop. Behind-camera instances (depth < 0,
+// beside/behind the player) still cast into near: their
+// shadows can fall into view.
+fn npc_shadow_cascade(inst: CrowdInstance, eye: V3, fwd: V3,
+    cascades: Vec<Cascade>) -> i64 {
+    let pos = v3(inst.place.m[12u64], inst.place.m[13u64],
+        inst.place.m[14u64])
+    let depth = vdot(vsub(pos, eye), fwd)
+    if depth <= cascades[0u64].split_far { return 0i64 }
+    if depth <= cascades[1u64].split_far { return 1i64 }
+    -1i64
+}
+
+// Dynamic-caster mask: bit i when one of the first `count`
+// instances casts into cascade i (stagger refresh applies
+// there). Count is the drawn cap, not the full instance
+// list -- undrawn instances must not force redraws. Bit 2
+// is never set: far is static-only (npc_shadow_cascade).
 fn dynamic_cascade_mask(eye: V3, target: V3,
     cascades: Vec<Cascade>,
-    instances: Vec<CrowdInstance>) -> u64 {
+    instances: Vec<CrowdInstance>, count: u64) -> u64 {
     let fwd = vnorm(vsub(target, eye))
     let mask: u64 = 0
-    for inst in instances {
-        let pos = v3(inst.place.m[12u64], inst.place.m[13u64],
-            inst.place.m[14u64])
-        let depth = vdot(vsub(pos, eye), fwd)
-        for i in 0..CASCADE_COUNT {
-            if depth <= cascades[i].split_far {
-                mask = mask | (1u64 << i)
-                break
-            }
+    let n = std.num.min(count, instances.len())
+    for i in 0..n {
+        let c = npc_shadow_cascade(instances[i], eye, fwd,
+            cascades)
+        if c >= 0i64 {
+            mask = mask | (1u64 << c.to_u64())
         }
     }
     mask
@@ -1282,10 +1304,14 @@ pub fn gpu_render(scene: SceneDraw, w: u64, h: u64, frames: u64,
         let frame_draws: u64 = 0
         // Cascade shadow passes per the cache plan: static
         // set + dynamic characters redraw only where the
-        // plan says (stagger 1/2/4, sun/sig invalidation).
-        let dyn_mask = if crowd_n > 0u64 {
+        // plan says (near/mid stagger 1/2, far static-only,
+        // drift/sun/sig invalidation; lighting.blood).
+        // Camera is fixed here, so cached == fresh fit and
+        // the setup globals stay valid for skipped maps.
+        let dyn_mask = if crowd_n > 0u64
+            && mesh.char_count > 0u64 {
             dynamic_cascade_mask(scene.eye, scene.target,
-                cascades, crowd)
+                cascades, crowd, crowd_n)
         } else if mesh.char_count > 0u64 { 1u64 } else { 0u64 }
         let plan = shadow_cache_plan(mut shadow_cache,
             frame_i, scene.lighting.sun_dir, cascades,
@@ -1312,7 +1338,16 @@ pub fn gpu_render(scene: SceneDraw, w: u64, h: u64, frames: u64,
             }
             if mesh.char_count > 0u64 {
                 if crowd_n > 0u64 {
+                    // Shadow LOD: each instance only into
+                    // its own cascade (far: none).
+                    let fwd = vnorm(vsub(scene.target,
+                        scene.eye))
                     for i in 0..crowd_n {
+                        if npc_shadow_cascade(crowd[i],
+                            scene.eye, fwd, cascades)
+                            != cascade_i.to_i64() {
+                            continue
+                        }
                         pass.set_bind_group(0u32, group,
                             [(GLOBALS_STRIDE
                                 * (i + 1u64)).to_u32(),
@@ -3143,9 +3178,32 @@ pub fn gpu_play_frame(mut g: GpuPlay, eye: V3, target: V3,
     let frame = acquired
     // Lighting per frame: cascades fit the camera; clustered
     // assignment + uploads only when their cache keys move.
-    let cascades = cascade_fit(eye, target, g.scene.fov_deg,
-        g.w.to_f64() / g.h.to_f64(), g.scene.lighting.sun_dir,
+    let fresh_cascades = cascade_fit(eye, target,
+        g.scene.fov_deg, g.w.to_f64() / g.h.to_f64(),
+        g.scene.lighting.sun_dir,
         g.scene.lighting.shadow_far)
+    // Shadow plan BEFORE any globals upload: skipped
+    // cascades sample through their cached fit, so every
+    // globals slot this frame carries the effective
+    // cascades (redrawn = fresh, skipped = as-drawn), not
+    // the fresh fit. Dynamic tris (pawn props by the
+    // player) cast into near only, like near NPCs.
+    let npc_n = std.num.min(instances.len(), g.npc_count)
+    let (dyn_vb, dyn_ib, dyn_n) = dyn_tri_bytes(dyn_tris)
+    let dyn_mask = (if g.char_count > 0u64 {
+        dynamic_cascade_mask(eye, target, fresh_cascades,
+            instances, npc_n)
+    } else { 0u64 })
+        | if dyn_n > 0u64 { 1u64 } else { 0u64 }
+    let plan = shadow_cache_plan(mut g.shadow_cache,
+        g.frame_no, g.scene.lighting.sun_dir, fresh_cascades,
+        g.scene.lighting.static_sig, dyn_mask)
+    let cascades = shadow_cache_effective(g.shadow_cache,
+        fresh_cascades)
+    g.shadow_redraws = g.shadow_cache.redraws[0u64]
+        + g.shadow_cache.redraws[1u64]
+        + g.shadow_cache.redraws[2u64]
+    g.shadow_skips = g.shadow_cache.skips
     let lights_sig = lighting_lights_sig(
         g.scene.lighting.lights)
     if lights_sig != g.lights_sig {
@@ -3173,7 +3231,6 @@ pub fn gpu_play_frame(mut g: GpuPlay, eye: V3, target: V3,
     morph_upload(g.device, g.morph_weights, mut g.morph_last,
         0u64, Vec.new<f64>(), false, g.char_vertex_base)
     // NPC slots: placement globals + joint window per instance.
-    let npc_n = std.num.min(instances.len(), g.npc_count)
     if npc_n > 0u64 {
         if g.scene.character is .Some(_ch) {
             for i in 0..npc_n {
@@ -3222,24 +3279,14 @@ pub fn gpu_play_frame(mut g: GpuPlay, eye: V3, target: V3,
                     r: 0.0, g: 0.0, b: 0.0, a: 1.0 }) } }
     }
     // Dynamic tris stream first: shadow passes cast them too.
-    let (dyn_vb, dyn_ib, dyn_n) = dyn_tri_bytes(dyn_tris)
     if dyn_n > 0u64 {
         g.device.write_buffer(g.dyn_vertices, 0u64, dyn_vb)
         g.device.write_buffer(g.dyn_indices, 0u64, dyn_ib)
     }
     let encoder = g.device.create_command_encoder()
-    // Cascade shadow passes per the cache plan (static set
-    // cached, dynamic casters on the 1/2/4 stagger).
-    let dyn_mask = dynamic_cascade_mask(eye, target,
-        cascades, instances)
-        | if dyn_n > 0u64 { 1u64 } else { 0u64 }
-    let plan = shadow_cache_plan(mut g.shadow_cache,
-        g.frame_no, g.scene.lighting.sun_dir, cascades,
-        g.scene.lighting.static_sig, dyn_mask)
-    g.shadow_redraws = g.shadow_cache.redraws[0u64]
-        + g.shadow_cache.redraws[1u64]
-        + g.shadow_cache.redraws[2u64]
-    g.shadow_skips = g.shadow_cache.skips
+    // Cascade shadow passes per the plan computed above
+    // (static set cached, near/mid dynamic stagger 1/2,
+    // far static-only).
     for cascade_i in 0..CASCADE_COUNT {
         if !plan[cascade_i] { continue }
         let spass = encoder.begin_render_pass(
@@ -3257,7 +3304,10 @@ pub fn gpu_play_frame(mut g: GpuPlay, eye: V3, target: V3,
             spass.draw_indexed(
                 g.set_first..g.set_first + g.set_count)
         }
-        if dyn_n > 0u64 {
+        // Dynamic tris cast into near only (their mask bit);
+        // drawing them into mid/far would bake a frozen
+        // ghost into maps that no longer refresh for them.
+        if dyn_n > 0u64 && cascade_i == 0u64 {
             spass.set_bind_group(0u32, g.group, [0u32, 0u32, 0u32])
             spass.set_vertex_buffer(0u32, g.dyn_vertices)
             spass.set_index_buffer(g.dyn_indices, .Uint32)
@@ -3266,7 +3316,14 @@ pub fn gpu_play_frame(mut g: GpuPlay, eye: V3, target: V3,
             spass.set_index_buffer(g.index_buffer, .Uint32)
         }
         if g.char_count > 0u64 {
+            // Shadow LOD: each NPC only into its own
+            // cascade; far NPCs cast nowhere.
+            let fwd = vnorm(vsub(target, eye))
             for i in 0..npc_n {
+                if npc_shadow_cascade(instances[i], eye,
+                    fwd, cascades) != cascade_i.to_i64() {
+                    continue
+                }
                 spass.set_bind_group(0u32, g.group,
                     [(GLOBALS_STRIDE * (i + 1u64)).to_u32(),
                      (i * GPU_MAX_JOINTS * 64u64).to_u32(),

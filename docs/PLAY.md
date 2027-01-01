@@ -83,8 +83,23 @@ spawn/goals/speed/phase: same tile + seed, same walk.
 GPU: NPCs draw through the crowd dynamic-offset windows
 (one globals slot + one 160-joint window per NPC, joints
 evaluated per frame from phase, real albedo/eye textures).
-No shadow pass in play yet — NPCs cast nothing. Software
-replay shots do not draw NPCs (sim + expects only).
+Software replay shots do not draw NPCs (sim + expects only).
+
+Lighting in play, plainly: PBR GGX + procedural-sky env on
+characters/props (docs/PBR.md), terrain/set by baked-colour
+modulation, 3 shadow cascades (static cache + stagger,
+exit line prints `shadow-redraws`/`shadow-skips`) to
+140 m, clustered lights to 256 m with `--lights N`,
+day/night with `--time H [--cycle]` (docs/LIGHTING.md).
+Camera far plane is 2500 m, so terrain/sky read to
+kilometre range but shadows end at 140 m and clustered
+lights at 256 m -- past that, day factor + sky only.
+Volumetric cloud/smoke v1 (`src/cloud.blood`) is not in
+play yet: CPU reference raymarch + standalone WGSL design
+(16/32/64-step tiers at quarter/half res, temporal
+reprojection, soft-depth smoke fade), awaiting the wiring
+slice and an R9 number; the sky in play today is the
+gradient + sun/moon disc shader only.
 
 ## How the window works (no bgpu_window)
 

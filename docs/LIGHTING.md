@@ -158,6 +158,66 @@ RADV/GL are owed — no VM render exists for this slice.
 - Shadow array is 50 MB VRAM; cascade size is fixed
   2048² regardless of tier.
 
+## Current state, plainly
+
+What exists today: PBR GGX direct + procedural-sky env on
+characters/props (docs/PBR.md, one sampled map set, no
+baked probes), 3 cascade shadow maps with static cache +
+stagger, up to 256 clustered point/spot/area lights (no
+shadows on those), day/night sun/moon + sky, terrain/set
+relit by baked-colour modulation (not true relighting).
+What does not exist: baked GI/probes, shadowed clustered
+lights, height fog, and any volumetric pass in play --
+cloud/smoke below is CPU reference + standalone WGSL,
+not wired, no R9 number yet.
+
+Draw distances: camera far plane 2500 m (play), shadow
+cascades 0.5 m..140 m in play (12 m studio), clustered
+lights assigned over 0.5..256 m, cloud march clamped at
+2200 m with distance fade over the last 25% so the slab
+never pops at the far plane. Beyond 140 m there are no
+shadows; beyond 256 m no clustered lights; the sky/cloud
+layer is the only thing meant to read at kilometre range.
+
+## Volumetric cloud / smoke v1 (design, not wired)
+
+`src/cloud.blood`: CPU reference raymarch of a height-slab
+density field (220..420 m default) -- deterministic tileable
+fbm value noise (no textures), coverage remap, wind
+advection, per-step sun transmittance march (self-shadowed
+bases, bright tops), Henyey-Greenstein phase (g 0.55
+default, silver lining toward the sun), front-to-back
+premultiplied composite, distance fade before the march
+clamp. Smoke is the same integrator over an analytic plume
+(`SmokeEmitter`: radius/height/density/rise/wind/erosion/
+tint/soft-fade) with `smoke_soft_fade(scene_depth,
+smoke_depth, fade_dist)` -- geometry at/in front of the
+smoke gives 0, fade_dist behind gives 1, smoothstep
+between -- plus a near-camera fade so standing in smoke
+does not white out. `cloud_bench()` times the CPU march
+over a 24x14 ray grid per tier; that is a reference cost,
+never a GPU frame number.
+
+Quality tiers (`cloud_quality_steps`): low 16 view steps
+at quarter res, medium 32 at half res, high 64 at half
+res + temporal reprojection; sun march 4/6/8 steps.
+`CLOUD_WGSL` is a standalone fragment module (own
+`CloudUniforms`, entry `fs_cloud`, premultiplied output,
+scene-depth texture for soft fade + march clamp) for the
+wiring slice: half/quarter-res fragment or compute pass,
+blue-noise start offset rotating per frame, temporal
+reprojection with history clamp (TRAA-lite pattern,
+particles.blood), depth-aware bilateral upsample to full
+res, composite over sky+scene. Sun colour/direction and
+ambient come from this lighting cycle so clouds, PBR
+direct and probe ambient agree; cloud cover feeding back
+into probe ambient / sun dimming is a later coupling, not
+v1. Kill criteria: medium half-res over ~2 ms on the R9
+at 1080p, or visible temporal ghosting on fast turns at
+64 steps, drops to quarter-res 16-step + stronger
+temporal, or sky-only clouds with no smoke volume. A
+full-res march on GCN 1.0 is never the plan.
+
 ## Roadmap
 
 1. R9 numbers: 256-light dusk frame ms, cascade redraw

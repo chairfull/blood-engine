@@ -40,6 +40,8 @@ pub struct Pawn {
     seat: V3   // local seat offset (x right, y up, z forward)
     seat_yaw: f64
     dist: f64  // metres travelled under own power
+    vy: f64    // capsule vertical velocity (possessed parity)
+    grounded: bool
     npc: u64   // linked NpcWorld index, or PAWN_NONE
     home: bool // the original player capsule pawn
 }
@@ -113,6 +115,7 @@ pub fn pawn_add(mut w: PawnWorld, kind: u64, name: str,
         yaw: yaw, speed: 0.0, controller: CTRL_NONE,
         pose: POSE_STAND, mount: PAWN_NONE, rider: PAWN_NONE,
         seat: pawn_seat_local(kind), seat_yaw: 0.0, dist: 0.0,
+        vy: 0.0, grounded: true,
         npc: PAWN_NONE, home: false })
     id
 }

@@ -1,0 +1,857 @@
+// Volumetric cloud / smoke v1: CPU reference + GPU design.
+//
+// What this is: the reference maths and the contract for a
+// volumetric layer, in the particles.blood pattern. A ray
+// marches a height-slab density field (deterministic fbm
+// value noise, tileable lattice hash, no textures), each
+// step gathers sun light through a short transmittance
+// march toward the sun, scattered with a Henyey-Greenstein
+// phase function, composited front-to-back. Smoke is the
+// same integrator shape over an analytic plume density
+// (emitter params below) with a soft-depth fade so puffs
+// intersecting geometry dissolve instead of clipping hard.
+//
+// What this is NOT: wired into play or the GPU pass yet.
+// CLOUD_WGSL is a standalone fragment module (own uniforms,
+// own entry fs_cloud) for the parent slice to wire as a
+// half/quarter-res pass composited over sky+scene; nothing
+// here renders, and no R9 number exists for it. The CPU
+// march is the parity reference and the bench shape, never
+// the per-frame path at 1080p (cloud_bench prints why).
+//
+// Draw distance context (docs/LIGHTING.md, docs/PLAY.md):
+// camera far is 2500 m, shadow cascades end at 140 m in
+// play, clustered lights reach 256 m. The cloud slab is a
+// sky layer: march max_dist defaults inside the far plane
+// and alpha fades with distance before it, so clouds never
+// pop at the far plane; smoke is a near-field effect and
+// soft-fades against scene depth instead.
+namespace atrium
+
+// ---- quality tiers -------------------------------------------
+// tier 0 low:    16 steps, quarter res (480x270 at 1080p)
+// tier 1 medium: 32 steps, half res    (960x540)
+// tier 2 high:   64 steps, half res + temporal reprojection
+// Steps are view-ray steps; the sun march is a fraction.
+pub fn cloud_quality_steps(tier: u64) -> u64 {
+    if tier == 0u64 { 16u64 }
+    else if tier == 1u64 { 32u64 }
+    else { 64u64 }
+}
+
+pub fn cloud_quality_res_divisor(tier: u64) -> u64 {
+    if tier == 0u64 { 4u64 } else { 2u64 }
+}
+
+pub fn cloud_quality_light_steps(tier: u64) -> u64 {
+    if tier == 0u64 { 4u64 }
+    else if tier == 1u64 { 6u64 }
+    else { 8u64 }
+}
+
+pub fn cloud_quality_name(tier: u64) -> str {
+    if tier == 0u64 { "low-16-quarter" }
+    else if tier == 1u64 { "med-32-half" }
+    else { "high-64-half-temporal" }
+}
+
+// ---- parameters ----------------------------------------------
+
+@derive(Copy)
+pub struct CloudParams {
+    base_y: f64        // slab bottom, metres
+    top_y: f64         // slab top, metres
+    coverage: f64      // 0 clear .. 1 overcast
+    density_scale: f64 // density multiplier inside cloud
+    extinction: f64    // sigma_t per unit density, 1/m
+    hg_g: f64          // Henyey-Greenstein asymmetry -1..1
+    seed: u64
+    time: f64          // seconds; drives wind advection
+    wind: V3           // m/s, x/z used (y ignored)
+    sun_dir: V3        // direction TO the sun, unit
+    sun_col: Col       // direct radiance (lighting cycle)
+    ambient: Col       // sky ambient radiance (probe term)
+    max_dist: f64      // march clamp, inside camera far
+}
+
+pub fn cloud_params_new() -> CloudParams {
+    CloudParams {
+        base_y: 220.0, top_y: 420.0,
+        coverage: 0.45, density_scale: 1.0,
+        extinction: 0.012, hg_g: 0.55,
+        seed: 1337u64, time: 0.0,
+        wind: v3(6.0, 0.0, 1.5),
+        sun_dir: vnorm(v3(0.45, 0.72, 0.35)),
+        sun_col: col(2.6, 2.45, 2.2),
+        ambient: col(0.32, 0.38, 0.48),
+        max_dist: 2200.0,
+    }
+}
+
+// Smoke plume emitter. Density is analytic (rising, widening
+// gaussian column drifting with wind, fbm-eroded edges), so
+// a handful of emitters raymarch cheaply at half res and
+// soft-fade against depth; billboard particles
+// (particles.blood) stay the sparks/dust path, this is the
+// volume path for smoke/fog banks/steam.
+@derive(Copy)
+pub struct SmokeEmitter {
+    pos: V3            // base centre, metres
+    radius: f64        // base plume radius, metres
+    height: f64        // plume rise height, metres
+    density: f64       // peak density at base centre
+    extinction: f64    // sigma_t per unit density, 1/m
+    rise_speed: f64    // m/s, sets wind-drift per height
+    wind: V3           // m/s drift while rising
+    erosion: f64       // 0 smooth .. 1 full fbm breakup
+    seed: u64
+    time: f64
+    col: Col           // smoke albedo-ish inscatter tint
+    soft_fade: f64     // soft-depth fade distance, metres
+}
+
+pub fn smoke_emitter_new(pos: V3) -> SmokeEmitter {
+    SmokeEmitter {
+        pos: pos, radius: 1.2, height: 14.0,
+        density: 1.0, extinction: 0.55,
+        rise_speed: 2.2, wind: v3(0.8, 0.0, 0.25),
+        erosion: 0.55, seed: 4242u64, time: 0.0,
+        col: col(0.42, 0.42, 0.44), soft_fade: 1.5,
+    }
+}
+
+// ---- deterministic value noise -------------------------------
+// Tileable lattice hash, period 256 cells per axis. Integer
+// mixing kept under 2^63 with a mod each round (the
+// particles.blood LCG pattern): same input, same value, on
+// every run and machine -- no sin hash, no texture fetch.
+// The WGSL mirror uses u32 wrap mixing over the same lattice
+// scheme: same shapes/params, not bit-identical values.
+
+fn cloud_hash3(ix: u64, iy: u64, iz: u64, seed: u64) -> f64 {
+    let h = (ix * 374761393u64 + iy * 668265263u64
+        + iz * 1274126177u64
+        + (seed % 100000u64) * 974711u64) % 2147483647u64
+    let m = (h * 1103515245u64 + 12345u64) % 2147483648u64
+    m.to_f64() / 2147483648.0
+}
+
+fn cloud_wrap_cell(c: f64) -> u64 {
+    // Cell coordinate wrapped into [0, 256) for the hash.
+    let w = c - (c / 256.0).floor() * 256.0
+    clampf(w.floor(), 0.0, 255.0).to_u64()
+}
+
+fn cloud_smooth(t: f64) -> f64 {
+    let x = clampf(t, 0.0, 1.0)
+    x * x * (3.0 - 2.0 * x)
+}
+
+// Trilinear value noise at p (cell units), 0..1.
+pub fn cloud_value_noise(p: V3, seed: u64) -> f64 {
+    let fx = p.x.floor()
+    let fy = p.y.floor()
+    let fz = p.z.floor()
+    let tx = cloud_smooth(p.x - fx)
+    let ty = cloud_smooth(p.y - fy)
+    let tz = cloud_smooth(p.z - fz)
+    let x0 = cloud_wrap_cell(fx)
+    let y0 = cloud_wrap_cell(fy)
+    let z0 = cloud_wrap_cell(fz)
+    let x1 = (x0 + 1u64) % 256u64
+    let y1 = (y0 + 1u64) % 256u64
+    let z1 = (z0 + 1u64) % 256u64
+    let c000 = cloud_hash3(x0, y0, z0, seed)
+    let c100 = cloud_hash3(x1, y0, z0, seed)
+    let c010 = cloud_hash3(x0, y1, z0, seed)
+    let c110 = cloud_hash3(x1, y1, z0, seed)
+    let c001 = cloud_hash3(x0, y0, z1, seed)
+    let c101 = cloud_hash3(x1, y0, z1, seed)
+    let c011 = cloud_hash3(x0, y1, z1, seed)
+    let c111 = cloud_hash3(x1, y1, z1, seed)
+    lerpf(
+        lerpf(lerpf(c000, c100, tx), lerpf(c010, c110, tx), ty),
+        lerpf(lerpf(c001, c101, tx), lerpf(c011, c111, tx), ty),
+        tz)
+}
+
+// 4-octave fbm, normalised 0..1. Base frequency is the
+// caller's scale; each octave doubles frequency, halves
+// amplitude, and offsets the seed so octaves decorrelate.
+pub fn cloud_fbm(p: V3, seed: u64) -> f64 {
+    let amp: f64 = 0.5
+    let freq: f64 = 1.0
+    let sum: f64 = 0.0
+    let norm: f64 = 0.0
+    for octave in 0..4u64 {
+        sum = sum + amp * cloud_value_noise(
+            vscale(p, freq), seed + octave * 101u64)
+        norm = norm + amp
+        amp = amp * 0.5
+        freq = freq * 2.03
+    }
+    clampf(sum / norm, 0.0, 1.0)
+}
+
+// ---- density fields ------------------------------------------
+
+// Cloud density at a world point. Height shape (flat-ish
+// base, rounded top) times coverage-remapped fbm: coverage
+// 0 is exactly clear, coverage 1 fills the shaped slab.
+// Wind advects the field; time is a param, never a clock
+// read, so benches/tests are reproducible.
+pub fn cloud_density(params: CloudParams, p: V3) -> f64 {
+    let coverage = clampf(params.coverage, 0.0, 1.0)
+    if coverage <= 0.0 { return 0.0 }
+    let thickness = params.top_y - params.base_y
+    if thickness <= 0.0 || p.y < params.base_y
+        || p.y > params.top_y {
+        return 0.0
+    }
+    let h01 = (p.y - params.base_y) / thickness
+    let shape = cloud_smooth(h01 / 0.22)
+        * cloud_smooth((1.0 - h01) / 0.38)
+    if shape <= 0.0 { return 0.0 }
+    // ~180 m base features, vertically squashed so puffs
+    // read wider than tall; wind moves the sample point.
+    let q = v3(
+        (p.x - params.wind.x * params.time) * 0.0055,
+        p.y * 0.011,
+        (p.z - params.wind.z * params.time) * 0.0055)
+    let raw = cloud_fbm(q, params.seed) * shape
+    let d = clampf((raw - (1.0 - coverage))
+        / std.num.max(coverage, 0.001), 0.0, 1.0)
+    // Square for soft edges with a denser core.
+    d * d * std.num.max(params.density_scale, 0.0)
+}
+
+// Smoke density at a world point: gaussian column widening
+// with height, centre drifting downwind as it rises,
+// vertical fade in/out, fbm erosion eating the edges.
+pub fn smoke_density(e: SmokeEmitter, p: V3) -> f64 {
+    let local_y = p.y - e.pos.y
+    if local_y < 0.0 || local_y > e.height
+        || e.height <= 0.0 {
+        return 0.0
+    }
+    let h01 = local_y / e.height
+    let rise_t = local_y / std.num.max(e.rise_speed, 0.01)
+    let cx = e.pos.x + e.wind.x * rise_t
+    let cz = e.pos.z + e.wind.z * rise_t
+    let sigma = std.num.max(e.radius, 0.01)
+        * (0.55 + 1.15 * h01)
+    let dx = p.x - cx
+    let dz = p.z - cz
+    let r2 = (dx * dx + dz * dz) / (sigma * sigma)
+    if r2 > 9.0 { return 0.0 }
+    let radial = (-0.5 * r2).exp()
+    let vertical = cloud_smooth(h01 / 0.08)
+        * cloud_smooth((1.0 - h01) / 0.30)
+    let base = radial * vertical
+    if base <= 0.001 { return 0.0 }
+    let erosion = clampf(e.erosion, 0.0, 1.0)
+    let n = cloud_fbm(v3(
+        (p.x - e.wind.x * e.time) * 0.35,
+        (p.y - e.rise_speed * e.time) * 0.35,
+        (p.z - e.wind.z * e.time) * 0.35), e.seed)
+    let eroded = clampf(base * (1.0 - erosion)
+        + (base * n * 1.6 - erosion * 0.35), 0.0, 1.0)
+    eroded * std.num.max(e.density, 0.0)
+}
+
+// ---- phase + transmittance -----------------------------------
+
+// Henyey-Greenstein phase, normalised over the sphere
+// (integral 1). g > 0 forward-scatters (silver lining
+// looking toward the sun), g = 0 is isotropic 1/(4pi).
+pub fn cloud_hg_phase(cos_theta: f64, g: f64) -> f64 {
+    let gg = clampf(g, -0.95, 0.95)
+    let c = clampf(cos_theta, -1.0, 1.0)
+    let denom_base = 1.0 + gg * gg - 2.0 * gg * c
+    let denom = denom_base * denom_base.sqrt()
+    (1.0 - gg * gg) / (12.566370614359172 * denom)
+}
+
+// Beer-Lambert transmittance along a segment through the
+// cloud field: exp(-integral density*extinction ds).
+// Empty/clear field returns exactly 1.
+pub fn cloud_transmittance_along(params: CloudParams,
+    origin: V3, dir: V3, dist: f64, steps: u64) -> f64 {
+    if dist <= 0.0 || steps == 0u64 { return 1.0 }
+    let d = vnorm(dir)
+    let ds = dist / steps.to_f64()
+    let tau: f64 = 0.0
+    for i in 0..steps {
+        let t = (i.to_f64() + 0.5) * ds
+        let p = vadd(origin, vscale(d, t))
+        tau = tau + cloud_density(params, p)
+            * params.extinction * ds
+        if tau > 12.0 { return 0.0 }
+    }
+    (-tau).exp()
+}
+
+// Sun transmittance from a point inside/near the slab:
+// march toward the sun far enough to exit the slab top
+// (capped, so a horizon sun stays bounded). This is the
+// self-shadowing term -- bright tops, dark bases -- and
+// the expensive inner loop the GPU tiers budget for.
+pub fn cloud_sun_transmittance(params: CloudParams,
+    p: V3, light_steps: u64) -> f64 {
+    let sun = vnorm(params.sun_dir)
+    let thickness = std.num.max(
+        params.top_y - params.base_y, 1.0)
+    let dist = clampf(thickness * 1.6
+        / std.num.max(sun.y, 0.18), thickness, thickness * 6.0)
+    cloud_transmittance_along(params, p, sun, dist,
+        std.num.max(light_steps, 1u64))
+}
+
+// ---- soft-depth smoke fade -----------------------------------
+// Alpha multiplier for a smoke sample/fragment whose view
+// depth is smoke_depth, against opaque scene depth behind
+// it. Geometry at or in front of the smoke => 0 (occluded,
+// no hard intersection line); geometry fade_dist or more
+// behind => 1; smoothstep between. Depths are view-axis
+// metres (linearised), never raw nonlinear depth values.
+pub fn smoke_soft_fade(scene_depth: f64, smoke_depth: f64,
+    fade_dist: f64) -> f64 {
+    if fade_dist <= 0.0 {
+        return if scene_depth > smoke_depth { 1.0 }
+            else { 0.0 }
+    }
+    cloud_smooth((scene_depth - smoke_depth) / fade_dist)
+}
+
+// Near-camera fade: smoke the camera is inside/near must
+// not white-out the screen. 0 at the eye, 1 past soft_dist.
+pub fn smoke_near_fade(dist: f64, soft_dist: f64) -> f64 {
+    if soft_dist <= 0.0 { return 1.0 }
+    cloud_smooth(dist / soft_dist)
+}
+
+// ---- raymarch ------------------------------------------------
+
+@derive(Copy)
+pub struct CloudSample {
+    col: Col           // premultiplied inscatter radiance
+    alpha: f64         // 1 - transmittance, 0..1
+    transmittance: f64 // background multiplier
+}
+
+pub fn cloud_sample_clear() -> CloudSample {
+    CloudSample {
+        col: col(0.0, 0.0, 0.0), alpha: 0.0,
+        transmittance: 1.0,
+    }
+}
+
+// Slab intersection: (t_enter, t_exit) clamped to
+// [0, max_dist]; t_exit <= t_enter means no march.
+fn cloud_slab_span(params: CloudParams, origin: V3,
+    dir: V3) -> (f64, f64) {
+    let max_d = std.num.max(params.max_dist, 0.0)
+    if dir.y.abs() < 0.000001 {
+        if origin.y >= params.base_y
+            && origin.y <= params.top_y {
+            return (0.0, max_d)
+        }
+        return (0.0, 0.0)
+    }
+    let t_base = (params.base_y - origin.y) / dir.y
+    let t_top = (params.top_y - origin.y) / dir.y
+    let t0 = clampf(std.num.min(t_base, t_top), 0.0, max_d)
+    let t1 = clampf(std.num.max(t_base, t_top), 0.0, max_d)
+    (t0, t1)
+}
+
+// Front-to-back raymarch of the cloud slab. Inscatter per
+// step: sun_col * sun_transmittance * phase, with phase
+// scaled by 4pi (isotropic = 1) and a 0.35 artistic factor
+// so sun_col keeps the lighting cycle's radiance meaning
+// beside the PBR direct term; plus ambient sky term that
+// dims with sun transmittance (dark bases). Distance fade
+// over the last 25% of max_dist hides the far clamp.
+pub fn cloud_raymarch(params: CloudParams, origin: V3,
+    dir: V3, steps: u64, light_steps: u64) -> CloudSample {
+    let d = vnorm(dir)
+    let (t0, t1) = cloud_slab_span(params, origin, d)
+    if t1 <= t0 || steps == 0u64 {
+        return cloud_sample_clear()
+    }
+    let ds = (t1 - t0) / steps.to_f64()
+    let sun = vnorm(params.sun_dir)
+    // Scattering angle: view direction vs direction to sun.
+    let phase = cloud_hg_phase(vdot(d, sun), params.hg_g)
+        * 12.566370614359172
+    let acc = col(0.0, 0.0, 0.0)
+    let transmittance: f64 = 1.0
+    for i in 0..steps {
+        if transmittance < 0.01 { break }
+        let t = t0 + (i.to_f64() + 0.5) * ds
+        let p = vadd(origin, vscale(d, t))
+        let density = cloud_density(params, p)
+        if density <= 0.0001 { continue }
+        let sun_t = cloud_sun_transmittance(params, p,
+            light_steps)
+        let sun_term = cscale(params.sun_col,
+            sun_t * phase * 0.35)
+        let amb_term = cscale(params.ambient,
+            0.30 + 0.70 * sun_t)
+        let inscatter = cadd(sun_term, amb_term)
+        let sigma = density * params.extinction
+        let step_alpha = 1.0 - (-sigma * ds).exp()
+        let dist_fade = cloud_smooth(
+            (params.max_dist - t)
+                / std.num.max(params.max_dist * 0.25, 1.0))
+        let w = transmittance * step_alpha * dist_fade
+        acc = cadd(acc, cscale(inscatter, w))
+        transmittance = transmittance
+            * (1.0 - step_alpha * dist_fade)
+    }
+    CloudSample {
+        col: acc,
+        alpha: clampf(1.0 - transmittance, 0.0, 1.0),
+        transmittance: transmittance,
+    }
+}
+
+// Alpha-only march through a smoke plume (colour is the
+// emitter tint lit by the caller's sun/ambient; this is
+// the occlusion integral + soft-depth gate). scene_depth
+// is the opaque depth behind the plume along this ray.
+pub fn smoke_alpha_along(e: SmokeEmitter, origin: V3,
+    dir: V3, dist: f64, steps: u64,
+    scene_depth: f64) -> f64 {
+    if dist <= 0.0 || steps == 0u64 { return 0.0 }
+    let d = vnorm(dir)
+    let ds = dist / steps.to_f64()
+    let tau: f64 = 0.0
+    for i in 0..steps {
+        let t = (i.to_f64() + 0.5) * ds
+        if t >= scene_depth { break }
+        let p = vadd(origin, vscale(d, t))
+        let fade = smoke_soft_fade(scene_depth, t,
+            e.soft_fade) * smoke_near_fade(t, 0.6)
+        tau = tau + smoke_density(e, p) * e.extinction
+            * ds * fade
+        if tau > 12.0 { return 1.0 }
+    }
+    clampf(1.0 - (-tau).exp(), 0.0, 1.0)
+}
+
+// ---- bench ---------------------------------------------------
+// Timed CPU raymarch over a small ray grid per tier. This
+// measures the reference integrator honestly (VM/FX-6300
+// CPU, machine named by the caller) -- it is NOT a GPU
+// frame cost and must never be quoted as one. Its job:
+// prove the march is bounded, give steps/tier scaling, and
+// size the GPU job (half-res 960x540 = 518400 rays/frame
+// before temporal amortisation).
+//
+// R9 design (parent wiring, docs/LIGHTING.md): fragment or
+// compute pass at half res (quarter on low), 16/32/64 view
+// steps with 4/6/8 sun steps, blue-noise start offset
+// rotating per frame, temporal reprojection of the
+// premultiplied result (history clamp like TRAA-lite in
+// particles.blood) so effective steps accumulate over
+// ~4-8 frames, depth-aware bilateral upsample to full res
+// using scene depth (also the smoke soft-fade input).
+// Kill criteria: if half-res med (32 steps) costs more
+// than ~2 ms on the R9 at 1080p, or temporal ghosting on
+// fast turns is visible at 64 steps, drop to quarter-res
+// 16-step + stronger temporal, or cut volumetrics to a
+// sky-only layer with no smoke volume -- do not ship a
+// full-res march on GCN 1.0.
+pub fn cloud_bench() -> str {
+    let params = cloud_params_new()
+    let origin = v3(0.0, 2.0, 0.0)
+    let grid_w: u64 = 24
+    let grid_h: u64 = 14
+    let log = "cloud-bench cpu-reference rays=${grid_w}x${grid_h} slab=${params.base_y}-${params.top_y}m coverage=${params.coverage} "
+    for tier in 0..3u64 {
+        let steps = cloud_quality_steps(tier)
+        let light_steps = cloud_quality_light_steps(tier)
+        let alpha_sum: f64 = 0.0
+        let t_start = std.perf.now_ns()
+        for gy in 0..grid_h {
+            for gx in 0..grid_w {
+                // Fan of upward rays across the slab.
+                let fx = gx.to_f64()
+                    / (grid_w - 1u64).to_f64() - 0.5
+                let fy = gy.to_f64()
+                    / (grid_h - 1u64).to_f64()
+                let dir = vnorm(v3(fx * 1.6,
+                    0.25 + fy * 0.9, -1.0))
+                let s = cloud_raymarch(params, origin, dir,
+                    steps, light_steps)
+                alpha_sum = alpha_sum + s.alpha
+            }
+        }
+        let ms = (std.perf.now_ns() - t_start).to_f64()
+            / 1000000.0
+        let rays = grid_w * grid_h
+        let mean_alpha = alpha_sum / rays.to_f64()
+        log = "${log}${cloud_quality_name(tier)} steps=${steps} light=${light_steps} res-div=${cloud_quality_res_divisor(tier)} ms=${ms} mean-alpha=${mean_alpha} "
+    }
+    log = "${log}gpu-design=half-res(quarter-low) fragment/compute + temporal-reprojection + depth-aware-upsample kill=med-half>2ms-r9-or-visible-ghosting->quarter16-or-sky-only never-full-res-march"
+    log
+}
+
+// ---- WGSL (standalone, parent wires it) ----------------------
+// One fragment entry, fs_cloud, over a fullscreen triangle
+// whose vertex stage the parent supplies (uv is derived
+// from @builtin(position) + viewport, so no varying struct
+// and no duplicate builtin). Output is premultiplied
+// vec4(inscatter, alpha) at half/quarter res for the
+// parent to upsample (depth-aware) and composite over
+// sky+scene; scene_depth feeds the smoke soft fade and
+// clamps the march behind opaque geometry. Uniform layout
+// is vec4s only (no packing surprises): 12 vec4 = 192 B.
+// params:  base_y, top_y, coverage, density_scale
+// params2: time, hg_g, extinction, view steps (f32)
+// params3: light steps, max_dist, unused, seed (f32)
+// viewport: target w, h, tan(half fov), aspect
+// depth:   near, far, smoke soft-fade dist, unused
+pub const CLOUD_WGSL: str = "
+struct CloudUniforms {
+    cam_pos: vec4<f32>,
+    cam_fwd: vec4<f32>,
+    cam_right: vec4<f32>,
+    sun_dir: vec4<f32>,
+    sun_col: vec4<f32>,
+    ambient: vec4<f32>,
+    wind: vec4<f32>,
+    params: vec4<f32>,
+    params2: vec4<f32>,
+    params3: vec4<f32>,
+    viewport: vec4<f32>,
+    depth: vec4<f32>,
+};
+@group(0) @binding(0) var<uniform> cu: CloudUniforms;
+@group(0) @binding(1) var scene_depth: texture_2d<f32>;
+
+fn cloud_hash(ix: u32, iy: u32, iz: u32) -> f32 {
+    var h = ix * 374761393u + iy * 668265263u
+        + iz * 1274126177u + u32(cu.params3.w) * 974711u;
+    h = h ^ (h >> 13u);
+    h = h * 1274126177u;
+    h = h ^ (h >> 16u);
+    return f32(h) / 4294967295.0;
+}
+
+fn cloud_cell(c: f32) -> u32 {
+    let w = c - floor(c / 256.0) * 256.0;
+    return u32(clamp(floor(w), 0.0, 255.0));
+}
+
+fn cloud_noise(p: vec3<f32>) -> f32 {
+    let cell = floor(p);
+    let f = p - cell;
+    let t = f * f * (3.0 - 2.0 * f);
+    let x0 = cloud_cell(cell.x);
+    let y0 = cloud_cell(cell.y);
+    let z0 = cloud_cell(cell.z);
+    let x1 = (x0 + 1u) % 256u;
+    let y1 = (y0 + 1u) % 256u;
+    let z1 = (z0 + 1u) % 256u;
+    let c000 = cloud_hash(x0, y0, z0);
+    let c100 = cloud_hash(x1, y0, z0);
+    let c010 = cloud_hash(x0, y1, z0);
+    let c110 = cloud_hash(x1, y1, z0);
+    let c001 = cloud_hash(x0, y0, z1);
+    let c101 = cloud_hash(x1, y0, z1);
+    let c011 = cloud_hash(x0, y1, z1);
+    let c111 = cloud_hash(x1, y1, z1);
+    return mix(
+        mix(mix(c000, c100, t.x), mix(c010, c110, t.x), t.y),
+        mix(mix(c001, c101, t.x), mix(c011, c111, t.x), t.y),
+        t.z);
+}
+
+fn cloud_fbm(p: vec3<f32>) -> f32 {
+    var amp = 0.5;
+    var freq = 1.0;
+    var sum = 0.0;
+    var norm = 0.0;
+    for (var octave = 0; octave < 4; octave++) {
+        sum += amp * cloud_noise(p * freq
+            + vec3<f32>(f32(octave) * 17.31));
+        norm += amp;
+        amp *= 0.5;
+        freq *= 2.03;
+    }
+    return clamp(sum / norm, 0.0, 1.0);
+}
+
+fn cloud_smooth01(x: f32) -> f32 {
+    let t = clamp(x, 0.0, 1.0);
+    return t * t * (3.0 - 2.0 * t);
+}
+
+fn cloud_density_at(p: vec3<f32>) -> f32 {
+    let coverage = clamp(cu.params.z, 0.0, 1.0);
+    let base_y = cu.params.x;
+    let top_y = cu.params.y;
+    if (coverage <= 0.0 || p.y < base_y || p.y > top_y) {
+        return 0.0;
+    }
+    let h01 = (p.y - base_y) / max(top_y - base_y, 0.001);
+    let shape = cloud_smooth01(h01 / 0.22)
+        * cloud_smooth01((1.0 - h01) / 0.38);
+    if (shape <= 0.0) { return 0.0; }
+    let q = vec3<f32>(
+        (p.x - cu.wind.x * cu.params2.x) * 0.0055,
+        p.y * 0.011,
+        (p.z - cu.wind.z * cu.params2.x) * 0.0055);
+    let raw = cloud_fbm(q) * shape;
+    let d = clamp((raw - (1.0 - coverage))
+        / max(coverage, 0.001), 0.0, 1.0);
+    return d * d * max(cu.params.w, 0.0);
+}
+
+fn cloud_hg(cos_theta: f32, g: f32) -> f32 {
+    let gg = clamp(g, -0.95, 0.95);
+    let denom_base = 1.0 + gg * gg
+        - 2.0 * gg * clamp(cos_theta, -1.0, 1.0);
+    return (1.0 - gg * gg)
+        / (12.566370614 * denom_base * sqrt(denom_base));
+}
+
+fn cloud_sun_t(p: vec3<f32>) -> f32 {
+    let sun = normalize(cu.sun_dir.xyz);
+    let thickness = max(cu.params.y - cu.params.x, 1.0);
+    let dist = clamp(thickness * 1.6 / max(sun.y, 0.18),
+        thickness, thickness * 6.0);
+    let steps = max(i32(cu.params3.x), 1);
+    let ds = dist / f32(steps);
+    var tau = 0.0;
+    for (var i = 0; i < steps; i++) {
+        let q = p + sun * ((f32(i) + 0.5) * ds);
+        tau += cloud_density_at(q) * cu.params2.z * ds;
+        if (tau > 12.0) { return 0.0; }
+    }
+    return exp(-tau);
+}
+
+fn smoke_soft_fade_w(scene_d: f32, smoke_d: f32) -> f32 {
+    return cloud_smooth01((scene_d - smoke_d)
+        / max(cu.depth.z, 0.001));
+}
+
+@fragment
+fn fs_cloud(@builtin(position) frag_pos: vec4<f32>)
+    -> @location(0) vec4<f32> {
+    let uv = frag_pos.xy / cu.viewport.xy;
+    let ndc = vec2<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+    let up = cross(cu.cam_right.xyz, cu.cam_fwd.xyz);
+    let dir = normalize(cu.cam_fwd.xyz
+        + cu.cam_right.xyz * ndc.x * cu.viewport.z
+            * cu.viewport.w
+        + up * ndc.y * cu.viewport.z);
+    let origin = cu.cam_pos.xyz;
+    // Opaque depth behind this fragment (linearised).
+    let depth_size = textureDimensions(scene_depth);
+    let depth_xy = vec2<i32>(
+        clamp(i32(frag_pos.x), 0, i32(depth_size.x) - 1),
+        clamp(i32(frag_pos.y), 0, i32(depth_size.y) - 1));
+    let raw_depth = textureLoad(scene_depth, depth_xy, 0).r;
+    let near_d = cu.depth.x;
+    let far_d = cu.depth.y;
+    var scene_dist = cu.params3.y;
+    if (raw_depth < 1.0) {
+        scene_dist = near_d * far_d
+            / max(far_d - raw_depth * (far_d - near_d), 0.001);
+    }
+    // Slab span, clamped by max_dist and opaque geometry.
+    let max_dist = min(cu.params3.y, scene_dist);
+    var t0 = 0.0;
+    var t1 = 0.0;
+    if (abs(dir.y) < 0.000001) {
+        if (origin.y >= cu.params.x
+            && origin.y <= cu.params.y) {
+            t1 = max_dist;
+        }
+    } else {
+        let t_base = (cu.params.x - origin.y) / dir.y;
+        let t_top = (cu.params.y - origin.y) / dir.y;
+        t0 = clamp(min(t_base, t_top), 0.0, max_dist);
+        t1 = clamp(max(t_base, t_top), 0.0, max_dist);
+    }
+    if (t1 <= t0) { return vec4<f32>(0.0); }
+    let steps = max(i32(cu.params2.w), 1);
+    let ds = (t1 - t0) / f32(steps);
+    let sun = normalize(cu.sun_dir.xyz);
+    let phase = cloud_hg(dot(dir, sun), cu.params2.y)
+        * 12.566370614;
+    var acc = vec3<f32>(0.0);
+    var transmittance = 1.0;
+    for (var i = 0; i < steps; i++) {
+        if (transmittance < 0.01) { break; }
+        let t = t0 + (f32(i) + 0.5) * ds;
+        let p = origin + dir * t;
+        let density = cloud_density_at(p);
+        if (density <= 0.0001) { continue; }
+        let sun_t = cloud_sun_t(p);
+        let inscatter = cu.sun_col.rgb
+                * (sun_t * phase * 0.35)
+            + cu.ambient.rgb * (0.30 + 0.70 * sun_t);
+        let step_alpha = 1.0
+            - exp(-density * cu.params2.z * ds);
+        let dist_fade = cloud_smooth01(
+            (cu.params3.y - t) / max(cu.params3.y * 0.25, 1.0));
+        let soft = smoke_soft_fade_w(scene_dist, t);
+        let w = transmittance * step_alpha * dist_fade * soft;
+        acc += inscatter * w;
+        transmittance *= 1.0 - step_alpha * dist_fade * soft;
+    }
+    return vec4<f32>(acc, clamp(1.0 - transmittance, 0.0, 1.0));
+}
+"
+
+// ---- self test ------------------------------------------------
+
+pub fn cloud_self_test() -> (u64, u64, str) {
+    let passed: u64 = 0
+    let failed: u64 = 0
+    let log = ""
+    let params = cloud_params_new()
+    // Density: outside slab exactly 0, coverage 0 exactly 0,
+    // deterministic, and somewhere dense at full coverage.
+    let mid = v3(37.0, 320.0, -91.0)
+    let d1 = cloud_density(params, mid)
+    let d2 = cloud_density(params, mid)
+    let clear = cloud_params_new()
+    clear.coverage = 0.0
+    let overcast = cloud_params_new()
+    overcast.coverage = 1.0
+    let peak: f64 = 0.0
+    for ix in 0..16u64 {
+        for iz in 0..16u64 {
+            let p = v3(ix.to_f64() * 61.0 - 450.0, 320.0,
+                iz.to_f64() * 61.0 - 450.0)
+            let d = cloud_density(overcast, p)
+            if d > peak { peak = d }
+        }
+    }
+    if cloud_density(params, v3(0.0, 50.0, 0.0)) == 0.0
+        && cloud_density(params, v3(0.0, 900.0, 0.0)) == 0.0
+        && cloud_density(clear, mid) == 0.0
+        && d1 == d2 && d1 >= 0.0 && peak > 0.3 {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+    log = "${log}density=${d1} peak=${peak} "
+    // HG: forward > side > back for g > 0, isotropic value
+    // at g = 0, and numeric sphere integral ~1.
+    let fwd = cloud_hg_phase(1.0, 0.55)
+    let side = cloud_hg_phase(0.0, 0.55)
+    let back = cloud_hg_phase(-1.0, 0.55)
+    let iso = cloud_hg_phase(0.3, 0.0)
+    let integral: f64 = 0.0
+    for i in 0..200u64 {
+        let c = -1.0 + (i.to_f64() + 0.5) * 0.01
+        integral = integral + cloud_hg_phase(c, 0.55)
+            * 6.283185307179586 * 0.01
+    }
+    if fwd > side && side > back
+        && (iso - 0.07957747154594767).abs() < 0.000001
+        && integral > 0.95 && integral < 1.05 {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+    log = "${log}hg-fwd=${fwd} side=${side} int=${integral} "
+    // Transmittance: clear = 1, dense < clear, monotonic in
+    // density_scale, bounded 0..1.
+    let t_clear = cloud_transmittance_along(clear,
+        v3(0.0, 320.0, 0.0), v3(0.0, 1.0, 0.0), 200.0, 32u64)
+    let thin = cloud_params_new()
+    thin.coverage = 1.0
+    thin.density_scale = 0.4
+    let thick = cloud_params_new()
+    thick.coverage = 1.0
+    thick.density_scale = 2.0
+    let t_thin = cloud_transmittance_along(thin,
+        v3(0.0, 320.0, 0.0), v3(0.0, 1.0, 0.0), 200.0, 32u64)
+    let t_thick = cloud_transmittance_along(thick,
+        v3(0.0, 320.0, 0.0), v3(0.0, 1.0, 0.0), 200.0, 32u64)
+    let sun_t = cloud_sun_transmittance(overcast, mid, 6u64)
+    if t_clear == 1.0 && t_thick < t_thin && t_thin < 1.0
+        && t_thick >= 0.0 && sun_t >= 0.0 && sun_t <= 1.0 {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+    log = "${log}t-thin=${t_thin} t-thick=${t_thick} sun-t=${sun_t} "
+    // Soft fade: endpoints, midpoint, monotonic; near fade.
+    let f_occluded = smoke_soft_fade(5.0, 5.0, 2.0)
+    let f_mid = smoke_soft_fade(6.0, 5.0, 2.0)
+    let f_clear = smoke_soft_fade(9.0, 5.0, 2.0)
+    if f_occluded == 0.0 && f_mid > 0.4 && f_mid < 0.6
+        && f_clear == 1.0
+        && smoke_soft_fade(4.0, 5.0, 2.0) == 0.0
+        && smoke_near_fade(0.0, 0.6) == 0.0
+        && smoke_near_fade(2.0, 0.6) == 1.0 {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+    log = "${log}soft-mid=${f_mid} "
+    // Tiers: steps, divisors, light steps, names.
+    if cloud_quality_steps(0u64) == 16u64
+        && cloud_quality_steps(1u64) == 32u64
+        && cloud_quality_steps(2u64) == 64u64
+        && cloud_quality_steps(99u64) == 64u64
+        && cloud_quality_res_divisor(0u64) == 4u64
+        && cloud_quality_res_divisor(1u64) == 2u64
+        && cloud_quality_res_divisor(2u64) == 2u64
+        && cloud_quality_light_steps(0u64)
+            < cloud_quality_light_steps(2u64) {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+    // Smoke: centre denser than edge, zero above plume,
+    // alpha along a ray through it in (0,1], occluded = 0.
+    let emitter = smoke_emitter_new(v3(0.0, 0.0, 0.0))
+    let centre_d = smoke_density(emitter, v3(0.4, 3.0, 0.1))
+    let edge_d = smoke_density(emitter, v3(4.0, 3.0, 0.0))
+    let above_d = smoke_density(emitter, v3(0.0, 40.0, 0.0))
+    let alpha = smoke_alpha_along(emitter,
+        v3(0.4, 3.0, -8.0), v3(0.0, 0.0, 1.0), 16.0, 32u64,
+        100.0)
+    let occluded = smoke_alpha_along(emitter,
+        v3(0.4, 3.0, -8.0), v3(0.0, 0.0, 1.0), 16.0, 32u64,
+        4.0)
+    if centre_d > edge_d && above_d == 0.0
+        && alpha > 0.05 && alpha <= 1.0
+        && occluded < alpha {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+    log = "${log}smoke-centre=${centre_d} alpha=${alpha} occluded=${occluded} "
+    // Raymarch: clear sky alpha 0, overcast upward alpha
+    // in (0,1], horizontal below slab alpha 0, premultiplied
+    // colour finite and non-negative.
+    let up_clear = cloud_raymarch(clear, v3(0.0, 2.0, 0.0),
+        v3(0.2, 1.0, -0.3), 32u64, 6u64)
+    let up_over = cloud_raymarch(overcast, v3(0.0, 2.0, 0.0),
+        v3(0.2, 1.0, -0.3), 32u64, 6u64)
+    let below = cloud_raymarch(overcast, v3(0.0, 2.0, 0.0),
+        v3(0.0, 0.0, -1.0), 32u64, 6u64)
+    if up_clear.alpha == 0.0 && up_over.alpha > 0.05
+        && up_over.alpha <= 1.0 && below.alpha == 0.0
+        && up_over.col.r >= 0.0 && up_over.col.g >= 0.0
+        && up_over.col.b >= 0.0
+        && (up_over.transmittance
+            - (1.0 - up_over.alpha)).abs() < 0.000000001 {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+    log = "${log}ray-alpha=${up_over.alpha} col=(${up_over.col.r},${up_over.col.g},${up_over.col.b}) "
+    // WGSL module shape: one entry, one builtin position,
+    // uniforms struct present (gpu.blood audit pattern).
+    if count_sub(CLOUD_WGSL, "fn fs_cloud") == 1u64
+        && count_sub(CLOUD_WGSL, "@builtin(position)") == 1u64
+        && CLOUD_WGSL.contains("struct CloudUniforms")
+        && CLOUD_WGSL.contains("var<uniform> cu: CloudUniforms") {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+    (passed, failed, log)
+}
+
+test "cloud density hg transmittance soft-fade tiers smoke" {
+    let (passed, failed, _log) = cloud_self_test()
+    assert failed == 0u64
+    assert passed >= 8u64
+}

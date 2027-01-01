@@ -1,9 +1,14 @@
-// Streaming cells: world residency by budget, no loading bars.
-// The world is two regions (portal-linked), each a 4x4 grid of
-// 250 m cells over the 1 km stamp document. Cells stream in/out
-// around the player: FULL ring (tile + props + characters),
-// HLOD ring (tile at cluster-LOD stride, no props/characters),
-// evicted beyond. Stamp tiles bake on demand per cell
+// Streaming cells: world residency by budget, no loading bars
+// (the boot loading frame is window.blood; residency itself
+// never blocks a frame). The world is two regions
+// (portal-linked), each a grid of 250 m cells over the stamp
+// document: 4x4 over the 1 km demo doc, 16x16 over a
+// --world large 4 km doc (grid derived from doc.size). Cells
+// stream in/out around the player: FULL ring (tile + props +
+// characters), HLOD ring (tile at cluster-LOD stride, no
+// props/characters), and on large grids a far HORIZON ring
+// (stride-16 tile only, fog-faded) so terrain stays visible
+// ~1.9 km out; evicted beyond. Stamp tiles bake on demand per cell
 // (terrain_bake_at, deterministic, world-coordinate field so
 // neighbours agree on edges), at most STREAM_BAKE_PER_UPDATE
 // bakes per update so crossing a boundary never hitches on a
@@ -17,12 +22,15 @@
 // See docs/STREAMING.md.
 namespace atrium
 
-pub const STREAM_GRID: u64 = 4
+pub const STREAM_GRID: u64 = 4 // demo doc; see stream_grid_for
 pub const STREAM_CELL_M: f64 = 250.0
 pub const STREAM_TILE_N: u64 = 65
+// Tier order matters: budget pressure decrements one step at
+// a time FULL -> HLOD -> HORIZON -> NONE.
 pub const STREAM_TIER_NONE: u64 = 0
-pub const STREAM_TIER_HLOD: u64 = 1
-pub const STREAM_TIER_FULL: u64 = 2
+pub const STREAM_TIER_HORIZON: u64 = 1
+pub const STREAM_TIER_HLOD: u64 = 2
+pub const STREAM_TIER_FULL: u64 = 3
 pub const STREAM_BAKE_PER_UPDATE: u64 = 2
 pub const STREAM_BUDGET_BYTES: u64 = 16000000
 pub const STREAM_PORTAL_PREFETCH_M: f64 = 70.0
@@ -53,7 +61,10 @@ pub struct StreamChar {
 
 pub struct StreamWorld {
     docs: Vec<StampDoc>        // reg 0, reg 1 (variant)
-    cells: Vec<StreamCell>     // 2 * GRID * GRID
+    grid: u64                  // cells per edge, per reg
+    cell_m: f64                // cell edge, metres (~250)
+    half: f64                  // doc.size / 2, world extent
+    cells: Vec<StreamCell>     // 2 * grid * grid
     chars: Vec<StreamChar>
     reg: u64
     budget: u64
@@ -72,6 +83,46 @@ pub struct StreamWorld {
     resident_bytes: u64
     tris_dirty: bool
     proxy: ClusterMesh         // HLOD error model (slice 3)
+}
+
+// Grid for a document: 250 m cells, clamped 4..16 per edge
+// (1 km demo -> 4, --world large 4 km -> 16, huge 8 km -> 16
+// cells of 500 m). Cell edge is doc.size / grid exactly, so
+// cells always tile the document with no remainder strip.
+pub fn stream_grid_for(doc: StampDoc) -> u64 {
+    let cells = (doc.size / STREAM_CELL_M + 0.5).floor()
+    clampf(cells, 4.0, 16.0).to_u64()
+}
+
+// (full, hlod, horizon) ring radii in cells (Chebyshev).
+// Demo grid keeps the original FULL<=1 / HLOD<=2 exactly
+// (horizon == hlod, so no horizon tier is ever wanted);
+// large grids add the far horizon ring.
+pub fn stream_rings(grid: u64) -> (f64, f64, f64) {
+    if grid <= 4u64 { (1.0, 2.0, 2.0) }
+    else if grid <= 8u64 { (1.0, 2.0, 4.0) }
+    else { (1.0, 3.0, 7.0) }
+}
+
+// Residency budget for a document. Large grids carry the
+// horizon ring (~176 stride-16 cells at 16x16) inside this;
+// the cap in stream_cap_wants_to_budget still trims farthest
+// wants first if a bigger asset eats into it.
+pub fn stream_budget_for(doc: StampDoc) -> u64 {
+    let grid = stream_grid_for(doc)
+    if grid <= 4u64 { STREAM_BUDGET_BYTES }
+    else { STREAM_BUDGET_BYTES + grid * 2500000u64 }
+}
+
+// Approx terrain visible distance from the player cell centre
+// (horizon ring outer edge). Demo: 625 m. Large: ~1875 m.
+pub fn stream_visible_m(w: StreamWorld) -> f64 {
+    let (_full, _hlod, horizon) = stream_rings(w.grid)
+    (horizon + 0.5) * w.cell_m
+}
+
+pub fn stream_far_m(w: StreamWorld) -> f64 {
+    std.num.max(2500.0, stream_visible_m(w) + 900.0)
 }
 
 fn stream_empty_tile() -> TerrainTile {
@@ -168,32 +219,35 @@ fn stream_proxy_mesh() -> ClusterMesh {
 
 pub fn stream_world_new(doc: StampDoc, budget: u64,
     asset_bytes: u64) -> StreamWorld {
+    let grid = stream_grid_for(doc)
+    let cell_m = doc.size / grid.to_f64()
+    let half = doc.size * 0.5
     let docs = Vec.new<StampDoc>()
     docs.push(doc.clone())
     docs.push(stream_variant_doc(doc))
     let cells = Vec.new<StreamCell>()
     let chars = Vec.new<StreamChar>()
     for reg in 0..2u64 {
-        for cz in 0..STREAM_GRID {
-            for cx in 0..STREAM_GRID {
+        for cz in 0..grid {
+            for cx in 0..grid {
                 cells.push(StreamCell { reg: reg, cx: cx,
                     cz: cz, tier: STREAM_TIER_NONE,
                     want_tier: STREAM_TIER_NONE, prio: 99.0,
                     hash: 0u64, props: 0u64, bake_ms: 0.0,
                     tile: stream_empty_tile() })
                 for k in 0..STREAM_CHARS_PER_CELL {
-                    let id = reg * 1000u64 + cz * 40u64
+                    let id = reg * 100000u64 + cz * 1000u64
                         + cx * 4u64 + k
-                    let ox = -500.0 + cx.to_f64() * STREAM_CELL_M
-                    let oz = -500.0 + cz.to_f64() * STREAM_CELL_M
+                    let ox = -half + cx.to_f64() * cell_m
+                    let oz = -half + cz.to_f64() * cell_m
                     chars.push(StreamChar { reg: reg,
                         cx: cx, cz: cz,
-                        home_x: ox + 30.0
+                        home_x: ox + cell_m * 0.12
                             + stream_hash01(11u64, id, 1u64)
-                                * 190.0,
-                        home_z: oz + 30.0
+                                * cell_m * 0.76,
+                        home_z: oz + cell_m * 0.12
                             + stream_hash01(13u64, id, 2u64)
-                                * 190.0,
+                                * cell_m * 0.76,
                         phase: stream_hash01(17u64, id, 3u64)
                             * 6.28,
                         speed: 0.7
@@ -210,7 +264,8 @@ pub fn stream_world_new(doc: StampDoc, budget: u64,
         portal_x.push(px)
         portal_z.push(pz)
     }
-    StreamWorld { docs: docs, cells: cells, chars: chars,
+    StreamWorld { docs: docs, grid: grid, cell_m: cell_m,
+        half: half, cells: cells, chars: chars,
         reg: 0u64, budget: budget, asset_bytes: asset_bytes,
         asset_refs: 0u64, portal_x: portal_x,
         portal_z: portal_z, portal_inside: false,
@@ -220,10 +275,25 @@ pub fn stream_world_new(doc: StampDoc, budget: u64,
         tris_dirty: true, proxy: stream_proxy_mesh() }
 }
 
-pub fn stream_cell_index(reg: u64, cx: u64, cz: u64) -> u64 {
-    reg * STREAM_GRID * STREAM_GRID + cz * STREAM_GRID + cx
+pub fn stream_cell_index_in(grid: u64, reg: u64, cx: u64,
+    cz: u64) -> u64 {
+    reg * grid * grid + cz * grid + cx
 }
 
+// Demo-grid (4x4) wrapper; internal code uses _in with w.grid.
+pub fn stream_cell_index(reg: u64, cx: u64, cz: u64) -> u64 {
+    stream_cell_index_in(STREAM_GRID, reg, cx, cz)
+}
+
+pub fn stream_cell_at_in(w: StreamWorld, x: f64, z: f64)
+    -> (u64, u64) {
+    let hi = w.grid.to_f64() - 0.001
+    let cx = clampf((x + w.half) / w.cell_m, 0.0, hi)
+    let cz = clampf((z + w.half) / w.cell_m, 0.0, hi)
+    (cx.floor().to_u64(), cz.floor().to_u64())
+}
+
+// Demo-doc (1 km) wrapper for tests / external callers.
 pub fn stream_cell_at(x: f64, z: f64) -> (u64, u64) {
     let cx = clampf((x + 500.0) / STREAM_CELL_M, 0.0, 3.999)
     let cz = clampf((z + 500.0) / STREAM_CELL_M, 0.0, 3.999)
@@ -240,22 +310,24 @@ fn stream_cheb(ax: u64, az: u64, bx: u64, bz: u64) -> f64 {
 // portal destination ring when the player is near the doorway
 // (prefetch: crossing then needs no bake at all).
 fn stream_compute_wants(mut w: StreamWorld, px: f64, pz: f64) {
-    let (pcx, pcz) = stream_cell_at(px, pz)
+    let (pcx, pcz) = stream_cell_at_in(w, px, pz)
+    let (full_r, hlod_r, horizon_r) = stream_rings(w.grid)
     let dx = px - w.portal_x[w.reg]
     let dz = pz - w.portal_z[w.reg]
     let near_portal = dx * dx + dz * dz
         < STREAM_PORTAL_PREFETCH_M * STREAM_PORTAL_PREFETCH_M
     let other = 1u64 - w.reg
-    let (ocx, ocz) = stream_cell_at(w.portal_x[other],
+    let (ocx, ocz) = stream_cell_at_in(w, w.portal_x[other],
         w.portal_z[other] + 4.5)
     for i in 0..w.cells.len() {
         let c = w.cells[i]
         if c.reg == w.reg {
             let d = stream_cheb(c.cx, c.cz, pcx, pcz)
             w.cells[i].prio = d
-            w.cells[i].want_tier = if d <= 1.0 {
+            w.cells[i].want_tier = if d <= full_r {
                 STREAM_TIER_FULL
-            } else if d <= 2.0 { STREAM_TIER_HLOD }
+            } else if d <= hlod_r { STREAM_TIER_HLOD }
+            else if d <= horizon_r { STREAM_TIER_HORIZON }
             else { STREAM_TIER_NONE }
         } else if near_portal {
             let d = stream_cheb(c.cx, c.cz, ocx, ocz)
@@ -263,8 +335,12 @@ fn stream_compute_wants(mut w: StreamWorld, px: f64, pz: f64) {
             // Destination cell FULL, its ring HLOD: prefetch
             // must not steal the current ring's budget. Ring
             // upgrades after crossing (no bake, tile resident).
+            // Large grids prefetch a shallow horizon too, so
+            // crossing never faces a bare edge.
             w.cells[i].want_tier = if d < 0.5 {
                 STREAM_TIER_FULL
+            } else if w.grid > 4u64 && d > 1.0 && d <= 3.0 {
+                STREAM_TIER_HORIZON
             } else if d <= 2.0 { STREAM_TIER_HLOD }
             else { STREAM_TIER_NONE }
         } else {
@@ -282,15 +358,16 @@ pub fn stream_cell_stride(w: StreamWorld, cell: StreamCell,
         if cell.prio < 0.5 { return 1u64 }
         return 2u64
     }
-    let cx = -500.0 + cell.cx.to_f64() * STREAM_CELL_M
-        + STREAM_CELL_M * 0.5
-    let cz = -500.0 + cell.cz.to_f64() * STREAM_CELL_M
-        + STREAM_CELL_M * 0.5
+    if cell.tier == STREAM_TIER_HORIZON { return 16u64 }
+    let cx = -w.half + cell.cx.to_f64() * w.cell_m
+        + w.cell_m * 0.5
+    let cz = -w.half + cell.cz.to_f64() * w.cell_m
+        + w.cell_m * 0.5
     let cam = camera_look(eye, v3(cx, eye.y, cz), PLAY_FOV,
         1080u64)
     let view = cluster_view(cam, 1920u64, 1080u64, 1.0, false)
     let level = cluster_pick_level(w.proxy, view,
-        v3(cx, 0.0, cz), STREAM_CELL_M)
+        v3(cx, 0.0, cz), w.cell_m)
     let stride: u64 = 4
     for _i in 0..level {
         if stride < 8u64 { stride = stride * 2u64 }
@@ -301,7 +378,8 @@ pub fn stream_cell_stride(w: StreamWorld, cell: StreamCell,
 fn stream_cell_bytes(w: StreamWorld, cell: StreamCell) -> u64 {
     if cell.tier == STREAM_TIER_NONE { return 0u64 }
     let tile_bytes = STREAM_TILE_N * STREAM_TILE_N * 40u64
-    let stride = if cell.tier == STREAM_TIER_HLOD { 4u64 }
+    let stride = if cell.tier == STREAM_TIER_HORIZON { 16u64 }
+        else if cell.tier == STREAM_TIER_HLOD { 4u64 }
         else if cell.prio < 0.5 { 1u64 } else { 2u64 }
     let quads = (STREAM_TILE_N - 1u64) / stride
     let tri_bytes = quads * quads * 2u64 * 240u64
@@ -313,8 +391,8 @@ fn stream_cell_bytes(w: StreamWorld, cell: StreamCell) -> u64 {
 pub fn stream_resident_chars(w: StreamWorld) -> u64 {
     let n: u64 = 0
     for ch in w.chars {
-        let cell = w.cells[stream_cell_index(ch.reg, ch.cx,
-            ch.cz)]
+        let cell = w.cells[stream_cell_index_in(w.grid,
+            ch.reg, ch.cx, ch.cz)]
         if cell.tier == STREAM_TIER_FULL { n = n + 1u64 }
     }
     n
@@ -364,11 +442,11 @@ fn stream_count_props(tile: TerrainTile) -> u64 {
 
 fn stream_bake_cell(mut w: StreamWorld, i: u64) {
     let c = w.cells[i]
-    let ox = -500.0 + c.cx.to_f64() * STREAM_CELL_M
-    let oz = -500.0 + c.cz.to_f64() * STREAM_CELL_M
+    let ox = -w.half + c.cx.to_f64() * w.cell_m
+    let oz = -w.half + c.cz.to_f64() * w.cell_m
     let t0 = std.perf.now_ns()
     let tile = terrain_bake_at(w.docs[c.reg],
-        STREAM_TILE_N, ox, oz, STREAM_CELL_M)
+        STREAM_TILE_N, ox, oz, w.cell_m)
     let ms = (std.perf.now_ns() - t0).to_f64() / 1000000.0
     w.cells[i].props = stream_count_props(tile)
     w.cells[i].hash = stream_tile_hash(tile)
@@ -386,7 +464,9 @@ fn stream_bake_cell(mut w: StreamWorld, i: u64) {
 fn stream_want_bytes(cell: StreamCell) -> u64 {
     if cell.want_tier == STREAM_TIER_NONE { return 0u64 }
     let tile_bytes = STREAM_TILE_N * STREAM_TILE_N * 40u64
-    let stride = if cell.want_tier == STREAM_TIER_HLOD { 4u64 }
+    let stride = if cell.want_tier == STREAM_TIER_HORIZON {
+        16u64 }
+        else if cell.want_tier == STREAM_TIER_HLOD { 4u64 }
         else if cell.prio < 0.5 { 1u64 } else { 2u64 }
     let quads = (STREAM_TILE_N - 1u64) / stride
     let tri_bytes = quads * quads * 2u64 * 240u64
@@ -443,7 +523,7 @@ pub fn stream_update(mut w: StreamWorld, px: f64, pz: f64)
                 w.cells[i].tier = STREAM_TIER_NONE
                 w.evictions = w.evictions + 1u64
             } else {
-                w.cells[i].tier = STREAM_TIER_HLOD
+                w.cells[i].tier = w.cells[i].want_tier
                 w.downgrades = w.downgrades + 1u64
             }
             w.tris_dirty = true
@@ -471,37 +551,30 @@ pub fn stream_update(mut w: StreamWorld, px: f64, pz: f64)
         w.tris_dirty = true
     }
     stream_recount(mut w)
-    // Budget: downgrade farthest FULL, then evict farthest
-    // HLOD. The player cell (prio 0) is never touched.
+    // Budget: step the farthest resident cell down one tier
+    // at a time (FULL -> HLOD -> HORIZON -> evict). The player
+    // cell (prio 0) and portal destination (prio 0.5) are
+    // never touched.
     while w.resident_bytes > w.budget {
         let victim: u64 = w.cells.len()
         let victim_prio: f64 = -1.0
         for i in 0..w.cells.len() {
-            if w.cells[i].tier == STREAM_TIER_FULL
+            if w.cells[i].tier != STREAM_TIER_NONE
                 && w.cells[i].prio > 0.5
                 && w.cells[i].prio > victim_prio {
                 victim_prio = w.cells[i].prio
                 victim = i
             }
         }
-        if victim < w.cells.len() {
-            w.cells[victim].tier = STREAM_TIER_HLOD
-            w.downgrades = w.downgrades + 1u64
-            w.tris_dirty = true
-            stream_recount(mut w)
-            continue
-        }
-        for i in 0..w.cells.len() {
-            if w.cells[i].tier == STREAM_TIER_HLOD
-                && w.cells[i].prio > victim_prio {
-                victim_prio = w.cells[i].prio
-                victim = i
-            }
-        }
         if victim >= w.cells.len() { break }
-        w.cells[victim].tile = stream_empty_tile()
-        w.cells[victim].tier = STREAM_TIER_NONE
-        w.evictions = w.evictions + 1u64
+        if w.cells[victim].tier == STREAM_TIER_HORIZON {
+            w.cells[victim].tile = stream_empty_tile()
+            w.cells[victim].tier = STREAM_TIER_NONE
+            w.evictions = w.evictions + 1u64
+        } else {
+            w.cells[victim].tier = w.cells[victim].tier - 1u64
+            w.downgrades = w.downgrades + 1u64
+        }
         w.tris_dirty = true
         stream_recount(mut w)
     }
@@ -531,32 +604,59 @@ pub fn stream_pending(w: StreamWorld) -> u64 {
     n
 }
 
-// (full, hlod, pending, resident chars)
+// (full, hlod, horizon, pending, resident chars)
 pub fn stream_stats(w: StreamWorld)
-    -> (u64, u64, u64, u64) {
+    -> (u64, u64, u64, u64, u64) {
     let full: u64 = 0
     let hlod: u64 = 0
+    let horizon: u64 = 0
     for i in 0..w.cells.len() {
         if w.cells[i].tier == STREAM_TIER_FULL {
             full = full + 1u64
         } else if w.cells[i].tier == STREAM_TIER_HLOD {
             hlod = hlod + 1u64
+        } else if w.cells[i].tier == STREAM_TIER_HORIZON {
+            horizon = horizon + 1u64
         }
     }
-    (full, hlod, stream_pending(w), stream_resident_chars(w))
+    (full, hlod, horizon, stream_pending(w),
+        stream_resident_chars(w))
+}
+
+// Cells wanted resident / actually resident: loading-screen
+// progress while the spawn ring settles behind the bar.
+pub fn stream_wanted(w: StreamWorld) -> u64 {
+    let n: u64 = 0
+    for i in 0..w.cells.len() {
+        if w.cells[i].want_tier != STREAM_TIER_NONE {
+            n = n + 1u64
+        }
+    }
+    n
+}
+
+pub fn stream_resident(w: StreamWorld) -> u64 {
+    let n: u64 = 0
+    for i in 0..w.cells.len() {
+        if w.cells[i].tier != STREAM_TIER_NONE {
+            n = n + 1u64
+        }
+    }
+    n
 }
 
 pub fn stream_sample(w: StreamWorld, x: f64, z: f64) -> f64 {
-    let (cx, cz) = stream_cell_at(x, z)
-    let cell = w.cells[stream_cell_index(w.reg, cx, cz)]
+    let (cx, cz) = stream_cell_at_in(w, x, z)
+    let cell = w.cells[stream_cell_index_in(w.grid, w.reg,
+        cx, cz)]
     if cell.tier == STREAM_TIER_NONE { return 0.0 }
     tile_sample(cell.tile, x, z)
 }
 
 pub fn stream_hud_label(w: StreamWorld) -> str {
-    let (full, hlod, pending, chars) = stream_stats(w)
+    let (full, hlod, horizon, pending, chars) = stream_stats(w)
     let mb = w.resident_bytes.to_f64() / 1000000.0
-    "CELLS ${full + hlod}/32 FULL ${full} HLOD ${hlod} MEM ${ui_fmt_fixed(mb, 1u64)} MB R${w.reg} CHARS ${chars} PEND ${pending}"
+    "CELLS ${full + hlod + horizon}/${2u64 * w.grid * w.grid} FULL ${full} HLOD ${hlod} HOR ${horizon} VIS ${stream_visible_m(w).to_u64()}M MEM ${ui_fmt_fixed(mb, 1u64)} MB R${w.reg} CHARS ${chars} PEND ${pending}"
 }
 
 // ---- render tris for resident cells (current reg) --------
@@ -594,8 +694,14 @@ fn stream_cell_tris(w: StreamWorld, cell: StreamCell, eye: V3,
                 let c = clerp(biome_col(tile.biome[i]),
                     col(0.45, 0.38, 0.30),
                     clampf(tile.road_mask[i] * 1.4, 0.0, 1.0))
+                let fdx = x - eye.x
+                let fdz = z - eye.z
+                let fdist = (fdx * fdx + fdz * fdz).sqrt()
+                let fog = clampf((fdist - 700.0) / 1100.0,
+                    0.0, 0.8)
                 pts.push(v3(x, h, z))
-                cols.push(shade(normal, c))
+                cols.push(clerp(shade(normal, c),
+                    col(0.62, 0.68, 0.78), fog))
             }
             tris.push(Tri { a: pts[0u64], b: pts[2u64],
                 c: pts[1u64], ca: cols[0u64], cb: cols[2u64],
@@ -630,10 +736,10 @@ fn stream_cell_tris(w: StreamWorld, cell: StreamCell, eye: V3,
             let id = cell.reg * 10000u64 + cell.cz * 400u64
                 + cell.cx * 25u64 + iz * 16u64 + ix
             let x = tile.ox + (ix.to_f64() + 0.5)
-                * (STREAM_CELL_M / 16.0)
+                * (w.cell_m / 16.0)
                 + (stream_hash01(7u64, id, 1u64) - 0.5) * 8.0
             let z = tile.oz + (iz.to_f64() + 0.5)
-                * (STREAM_CELL_M / 16.0)
+                * (w.cell_m / 16.0)
                 + (stream_hash01(13u64, id, 2u64) - 0.5) * 8.0
             let fx = clampf((x - tile.ox) / tile.size, 0.0, 1.0)
                 * 64.0
@@ -659,7 +765,7 @@ fn stream_cell_tris(w: StreamWorld, cell: StreamCell, eye: V3,
     }
     // Town houses when this cell holds the pad centre.
     let (pad_x, pad_z) = stream_pad_centre(w.docs[cell.reg])
-    let (pcx, pcz) = stream_cell_at(pad_x, pad_z)
+    let (pcx, pcz) = stream_cell_at_in(w, pad_x, pad_z)
     if pcx == cell.cx && pcz == cell.cz {
         for hi in 0..9u64 {
             let hx = pad_x + (hi % 3u64).to_f64() * 26.0 - 26.0
@@ -751,8 +857,8 @@ pub fn stream_portal_check(mut w: StreamWorld,
 pub fn stream_chars_step(mut w: StreamWorld, dt: f64) {
     for i in 0..w.chars.len() {
         let ch = w.chars[i]
-        let cell = w.cells[stream_cell_index(ch.reg, ch.cx,
-            ch.cz)]
+        let cell = w.cells[stream_cell_index_in(w.grid,
+            ch.reg, ch.cx, ch.cz)]
         if cell.tier == STREAM_TIER_FULL {
             w.chars[i].phase = ch.phase + dt * ch.speed
         }
@@ -798,8 +904,9 @@ pub fn stream_step(mut w: StreamWorld, mut p: Player,
             * step
         let dz = (-p.yaw.cos() * fwd_in + p.yaw.sin() * right_in)
             * step
-        let nx = clampf(p.x + dx, -498.0, 498.0)
-        let nz = clampf(p.z + dz, -498.0, 498.0)
+        let lim = w.half - 2.0
+        let nx = clampf(p.x + dx, -lim, lim)
+        let nz = clampf(p.z + dz, -lim, lim)
         let ground_new = stream_sample(w, nx, nz)
         let run = (dx * dx + dz * dz).sqrt()
         let rise = ground_new - p.y
@@ -895,7 +1002,7 @@ pub fn stream_self_test(doc: StampDoc) -> (u64, u64, str) {
             used = used + 1u64
             if stream_pending(w) == 0u64 { break }
         }
-        let (full, hlod, pending, chars) = stream_stats(w)
+        let (full, hlod, _hor, pending, chars) = stream_stats(w)
         let resident = full + hlod
         if resident < resident_min { resident_min = resident }
         if resident > resident_max { resident_max = resident }
@@ -966,7 +1073,7 @@ pub fn stream_self_test(doc: StampDoc) -> (u64, u64, str) {
     // cell stays FULL.
     let tight = stream_world_new(doc, 4000000u64, 1000000u64)
     stream_settle(mut tight, -125.0, -125.0)
-    let (tfull, thlod, _tp, _tc) = stream_stats(tight)
+    let (tfull, thlod, _thor, _tp, _tc) = stream_stats(tight)
     let tight_player = tight.cells[stream_cell_index(0u64,
         1u64, 1u64)].tier
     log = "${log}  tight-budget mem=${tight.resident_bytes} budget=4000000 full=${tfull} hlod=${thlod} downgrades=${tight.downgrades} evictions=${tight.evictions}\n"
@@ -987,7 +1094,7 @@ pub fn stream_self_test(doc: StampDoc) -> (u64, u64, str) {
     player.x = pw.portal_x[0u64]
     player.z = pw.portal_z[0u64] + 20.0
     stream_settle(mut pw, player.x, player.z)
-    let (pfull, phlod, _pp, _pc) = stream_stats(pw)
+    let (pfull, phlod, _phor, _pp, _pc) = stream_stats(pw)
     let other_resident: u64 = 0
     for i in 0..pw.cells.len() {
         if pw.cells[i].reg == 1u64
@@ -1053,26 +1160,48 @@ pub fn stream_self_test(doc: StampDoc) -> (u64, u64, str) {
 // Resident characters draw through the crowd instances; the
 // nav NPC world is not part of stream mode (characters here
 // are residency records with deterministic wander).
+// `win` arrives already open with the loading frame up
+// (atrium opens it before any heavy load); this loop only
+// advances the bar. window_none (dpy == 0) = no display.
 pub fn stream_play_loop(doc: StampDoc, w: u64, h: u64,
     max_frames: u64, uncapped: bool, move model: GltfModel,
-    light_count: u64, hour: f64, cycle: bool)
+    light_count: u64, hour: f64, cycle: bool, move win: Window)
     needs { std.sys.Stdio, std.sys.Env, X11Lib, bgpu.Gpu,
         std.Log }
     fails { std.sys.IoError } {
     let hour = hour // owned copy; --cycle advances it
-    let (opened, why) = window_open(w, h, "Cannibal stream")
-    let .Some(win) = opened else {
-        out("play --stream unavailable: ${why}\n")?
+    if win.dpy == 0u64 {
+        out("play --stream unavailable: no display\n")?
         out("headless proof instead: ./bin/cannibal stream-test\n")?
+        window_close(move win)
         return
     }
+    window_loading(mut win, 0.58, "Streaming terrain")
     let asset_bytes = model.positions.len() * 32u64
         + model.indices.len() * 4u64
-    let world = stream_world_new(doc, STREAM_BUDGET_BYTES,
+    let world = stream_world_new(doc, stream_budget_for(doc),
         asset_bytes)
     let player = play_spawn(doc)
-    stream_update(mut world, player.x, player.z)
+    // Settle the spawn ring behind the loading bar: bakes stay
+    // amortised (<=2/update) and the bar advances on real
+    // resident/wanted counts, so first frame is complete and
+    // the wait is never a black or frozen screen.
+    let settle_updates: u64 = 0
+    loop {
+        stream_update(mut world, player.x, player.z)
+        settle_updates = settle_updates + 1u64
+        let wanted = stream_wanted(world)
+        let resident = stream_resident(world)
+        let frac = if wanted > 0u64 {
+            resident.to_f64() / wanted.to_f64()
+        } else { 1.0 }
+        window_loading(mut win, 0.58 + 0.27 * frac,
+            "Streaming terrain ${resident}/${wanted} cells")
+        if stream_pending(world) == 0u64
+            || settle_updates >= 160u64 { break }
+    }
     player.y = stream_sample(world, player.x, player.z)
+    window_loading(mut win, 0.88, "Building scene")
     let char_base = character_place(model, 0.5, 0.0)
     let has_model = !model.positions.is_empty()
     let scene = SceneDraw {
@@ -1081,7 +1210,7 @@ pub fn stream_play_loop(doc: StampDoc, w: u64, h: u64,
         eye: stream_eye(world, player),
         target: stream_target(world, player),
         fov_deg: PLAY_FOV,
-        far: 2500.0,
+        far: stream_far_m(world),
         set: stream_tris(world, stream_eye(world, player)),
         has_ground: false,
         ground_albedo: col(0.62, 0.65, 0.70),
@@ -1114,6 +1243,7 @@ pub fn stream_play_loop(doc: StampDoc, w: u64, h: u64,
     scene_set_lighting(mut scene,
         lighting_at_hour(hour, demo_lights, 140.0))
     let tris0 = scene.set.len()
+    window_loading(mut win, 0.93, "Opening GPU")
     let opened_gpu = try {
         gpu_play_open(move scene, win.dpy, win.win, win.w,
             win.h, uncapped, 32u64)?
@@ -1126,7 +1256,9 @@ pub fn stream_play_loop(doc: StampDoc, w: u64, h: u64,
     }
     let gpu = opened_gpu
     errdefer gpu_play_close(move gpu)
-    out("play --stream ${win.w}x${win.h} adapter=\"${gpu.adapter_label}\" msaa=${gpu.msaa_count} present=${gpu.present_label} tris=${tris0} lights=${light_count} time=${hour} cycle=${cycle} cells=4x4x2 portal at pad, WASD + mouse, Shift run, Space jump, V view, Esc mouse lock, Q quit\n")?
+    window_loading(mut win, 1.0, "Ready")
+    window_loading_done(mut win)
+    out("play --stream ${win.w}x${win.h} adapter=\"${gpu.adapter_label}\" msaa=${gpu.msaa_count} present=${gpu.present_label} tris=${tris0} lights=${light_count} time=${hour} cycle=${cycle} world=${doc.size}m cells=${world.grid}x${world.grid}x2 visible~${stream_visible_m(world)}m far=${stream_far_m(world)}m portal at pad, WASD + mouse, Shift run, Space jump, V view, Esc mouse lock, Q quit\n")?
     let input = win_input_new()
     let sim = sim_new()
     let frames: u64 = 0
@@ -1203,8 +1335,8 @@ pub fn stream_play_loop(doc: StampDoc, w: u64, h: u64,
         let instances = Vec.new<CrowdInstance>()
         if has_model {
             for ch in world.chars {
-                let cell = world.cells[stream_cell_index(
-                    ch.reg, ch.cx, ch.cz)]
+                let cell = world.cells[stream_cell_index_in(
+                    world.grid, ch.reg, ch.cx, ch.cz)]
                 if cell.tier != STREAM_TIER_FULL
                     || ch.reg != world.reg {
                     continue
@@ -1310,8 +1442,9 @@ pub fn stream_play_loop(doc: StampDoc, w: u64, h: u64,
         frame_total_ms / frames.to_f64() } else { 0.0 }
     let mode = if max_frames > 0u64 {
         "proof(synthetic-input)" } else { "interactive" }
-    let (full, hlod, pending, chars) = stream_stats(world)
-    out("play --stream exit mode=${mode} frames=${frames} ticks=${player.ticks} pos=(${player.x},${player.z}) reg=${world.reg} crossings=${world.crossings} dist=${player.dist} cells full=${full} hlod=${hlod} pending=${pending} chars=${chars} mem=${world.resident_bytes} bakes=${world.bakes} evictions=${world.evictions} rebuilds=${rebuilds} frame-mean ${mean} ms p95 ${frame_percentile(frame_times, 0.95)} frame-worst ${frame_worst_ms} ms present=${gpu.present_label} lights=${light_count} time=${hour} shadow-redraws=${gpu.shadow_redraws} shadow-skips=${gpu.shadow_skips} cluster-assign ${gpu.light_assign_ms} ms adapter=\"${gpu.adapter_label}\"\n")?
+    let (full, hlod, horizon, pending, chars) =
+        stream_stats(world)
+    out("play --stream exit mode=${mode} frames=${frames} ticks=${player.ticks} pos=(${player.x},${player.z}) reg=${world.reg} crossings=${world.crossings} dist=${player.dist} world=${doc.size}m grid=${world.grid} visible~${stream_visible_m(world)}m cells full=${full} hlod=${hlod} horizon=${horizon} pending=${pending} chars=${chars} mem=${world.resident_bytes} budget=${world.budget} bakes=${world.bakes} evictions=${world.evictions} rebuilds=${rebuilds} frame-mean ${mean} ms p95 ${frame_percentile(frame_times, 0.95)} frame-worst ${frame_worst_ms} ms present=${gpu.present_label} lights=${light_count} time=${hour} shadow-redraws=${gpu.shadow_redraws} shadow-skips=${gpu.shadow_skips} cluster-assign ${gpu.light_assign_ms} ms adapter=\"${gpu.adapter_label}\"\n")?
     gpu_play_close(move gpu)
     window_close(move win)
 }
@@ -1322,4 +1455,62 @@ test "stream residency, eviction, portal state preserved" {
     let (passed, failed, _log) = stream_self_test(doc)
     assert failed == 0u64
     assert passed >= 12u64
+}
+
+test "large world grid, rings, horizon wants, visible distance" {
+    let doc = stamp_doc_parse(move std.bytes.of_str(
+        "seed 42\nsize 1000\nwater 1.5\ndetail 11 55\npad 9 55 0 0 4 -150 90 30 70 55 205 -120 235\n"))
+    // Demo doc: original grid/rings/budget/visibility.
+    assert stream_grid_for(doc) == 4u64
+    assert stream_budget_for(doc) == STREAM_BUDGET_BYTES
+    let (df, dh, dhor) = stream_rings(4u64)
+    assert df == 1.0 && dh == 2.0 && dhor == 2.0
+    // --world large: 4 km doc, 16x16 cells of 250 m.
+    let big = stamp_doc_scaled(doc, world_scale("large"))
+    assert big.size == 4000.0
+    assert stream_grid_for(big) == 16u64
+    assert stream_budget_for(big) > STREAM_BUDGET_BYTES
+    let (lf, lh, lhor) = stream_rings(16u64)
+    assert lf == 1.0 && lh == 3.0 && lhor == 7.0
+    let w = stream_world_new(big, stream_budget_for(big),
+        1000000u64)
+    assert w.grid == 16u64 && w.cell_m == 250.0
+    assert w.half == 2000.0
+    assert w.cells.len() == 512u64
+    assert stream_visible_m(w) == 1875.0
+    assert stream_far_m(w) > stream_visible_m(w)
+    // Cell lookup corners + centre.
+    let (ax, az) = stream_cell_at_in(w, -1999.0, -1999.0)
+    assert ax == 0u64 && az == 0u64
+    let (bx, bz) = stream_cell_at_in(w, 1999.0, 1999.0)
+    assert bx == 15u64 && bz == 15u64
+    let (cx, cz) = stream_cell_at_in(w, 0.0, 0.0)
+    assert cx == 8u64 && cz == 8u64
+    assert stream_cell_index_in(16u64, 1u64, 15u64, 15u64)
+        == 511u64
+    // One update: player cell FULL (baked first), horizon ring
+    // wanted in force, budget cap keeps wants resident-able.
+    stream_update(mut w, 0.0, 0.0)
+    let player_tier = w.cells[stream_cell_index_in(w.grid,
+        0u64, cx, cz)].tier
+    assert player_tier == STREAM_TIER_FULL
+    let horizon_wants: u64 = 0
+    let full_wants: u64 = 0
+    for i in 0..w.cells.len() {
+        if w.cells[i].want_tier == STREAM_TIER_HORIZON {
+            horizon_wants = horizon_wants + 1u64
+        }
+        if w.cells[i].want_tier == STREAM_TIER_FULL {
+            full_wants = full_wants + 1u64
+        }
+    }
+    assert full_wants == 9u64
+    assert horizon_wants >= 100u64
+    assert stream_wanted(w) >= 190u64
+    assert stream_resident(w) >= 1u64
+    assert w.resident_bytes <= w.budget
+    // Horizon stride is the cheap far tile.
+    let far = w.cells[stream_cell_index_in(w.grid, 0u64,
+        1u64, 8u64)]
+    assert far.want_tier == STREAM_TIER_HORIZON
 }

@@ -52,6 +52,17 @@ pub extern service X11Lib {
         time: u64) -> i32
     @indirect fn query_keymap(fp: u64, dpy: u64,
         @ptr mut keys: [u8]) -> i32
+    @indirect fn create_gc(fp: u64, dpy: u64, win: u64,
+        mask: u64, values: u64) -> u64
+    @indirect fn free_gc(fp: u64, dpy: u64, gc: u64) -> i32
+    @indirect fn set_foreground(fp: u64, dpy: u64, gc: u64,
+        pixel: u64) -> i32
+    @indirect fn fill_rect(fp: u64, dpy: u64, win: u64,
+        gc: u64, x: i32, y: i32, w: u32, h: u32) -> i32
+    @indirect fn draw_string(fp: u64, dpy: u64, win: u64,
+        gc: u64, x: i32, y: i32, @ptr text: [u8],
+        len: i32) -> i32
+    @indirect fn sync(fp: u64, dpy: u64, discard: i32) -> i32
 }
 
 // Function-pointer table indices.
@@ -77,6 +88,28 @@ const X_FOCUS: u64 = 18
 const X_GRAB_KB: u64 = 19
 const X_UNGRAB_KB: u64 = 20
 const X_KEYMAP: u64 = 21
+const X_CREATE_GC: u64 = 22
+const X_FREE_GC: u64 = 23
+const X_SET_FG: u64 = 24
+const X_FILL_RECT: u64 = 25
+const X_DRAW_STRING: u64 = 26
+const X_SYNC: u64 = 27
+
+// Loading frame palette (0xRRGGBB pixels, TrueColor assumed --
+// the same assumption the GPU surface path already makes).
+// Never black: the window background itself is LOADING_BG, so
+// even before the first GC draw lands the mapped window is a
+// deep blue, not the old black void (user Jan 1: loading
+// screen must never be black / hitch).
+pub const LOADING_BG: u64 = 0x16283f
+const LOADING_SKY_HI: u64 = 0x2a4a75
+const LOADING_SKY_LO: u64 = 0x1d3557
+const LOADING_GROUND: u64 = 0x24402e
+const LOADING_PANEL: u64 = 0x1f3a5c
+const LOADING_TRACK: u64 = 0x33517d
+const LOADING_FILL: u64 = 0xf2b25c
+const LOADING_TEXT: u64 = 0xe8f2ff
+const LOADING_DIM: u64 = 0x9db8d8
 
 pub struct Window {
     fp: Vec<u64>
@@ -103,6 +136,10 @@ pub struct Window {
     code_f5: u32
     code_f9: u32
     lock_wanted: bool
+    gc: u64            // loading-frame GC (0 = none / dummy)
+    load_active: bool  // redraw loading frame on Expose
+    load_frac: f64
+    load_label: str
     prev_keys: Vec<u8>
     action_held: u64 // latch bitmask, see window_poll
 }
@@ -187,6 +224,14 @@ fn x_sym(lib: u64, name: str) -> u64 needs { X11Lib } {
             X11Lib.dlsym(lib, c"XUngrabKeyboard"),
         "XQueryKeymap" => X11Lib.dlsym(lib, c"XQueryKeymap"),
         "XSetWMProtocols" => X11Lib.dlsym(lib, c"XSetWMProtocols"),
+        "XCreateGC" => X11Lib.dlsym(lib, c"XCreateGC"),
+        "XFreeGC" => X11Lib.dlsym(lib, c"XFreeGC"),
+        "XSetForeground" =>
+            X11Lib.dlsym(lib, c"XSetForeground"),
+        "XFillRectangle" =>
+            X11Lib.dlsym(lib, c"XFillRectangle"),
+        "XDrawString" => X11Lib.dlsym(lib, c"XDrawString"),
+        "XSync" => X11Lib.dlsym(lib, c"XSync"),
         _ => 0u64,
     }
 }
@@ -204,7 +249,9 @@ pub fn window_open(w: u64, h: u64, title: str)
         "XPending", "XNextEvent", "XKeysymToKeycode",
         "XWarpPointer", "XGrabPointer", "XUngrabPointer",
         "XInternAtom", "XSetWMProtocols", "XSetInputFocus",
-        "XGrabKeyboard", "XUngrabKeyboard", "XQueryKeymap"]
+        "XGrabKeyboard", "XUngrabKeyboard", "XQueryKeymap",
+        "XCreateGC", "XFreeGC", "XSetForeground",
+        "XFillRectangle", "XDrawString", "XSync"]
     let fp = Vec.new<u64>()
     for name in names {
         let addr = x_sym(lib, name)
@@ -221,7 +268,8 @@ pub fn window_open(w: u64, h: u64, title: str)
     let scr = X11Lib.default_screen(fp[X_SCREEN], dpy)
     let root = X11Lib.root_window(fp[X_ROOT], dpy, scr)
     let win = X11Lib.create_window(fp[X_CREATE], dpy, root,
-        0i32, 0i32, w.to_u32(), h.to_u32(), 0u32, 0u64, 0u64)
+        0i32, 0i32, w.to_u32(), h.to_u32(), 0u32, LOADING_BG,
+        LOADING_BG)
     if win == 0u64 {
         let _ = X11Lib.close_display(fp[X_CLOSE], dpy)
         return (.None, "XCreateSimpleWindow failed")
@@ -261,13 +309,131 @@ pub fn window_open(w: u64, h: u64, title: str)
         code_f5: X11Lib.keysym_to_keycode(kc, dpy, 0xffc2u64),
         code_f9: X11Lib.keysym_to_keycode(kc, dpy, 0xffc6u64),
         lock_wanted: true,
+        gc: X11Lib.create_gc(fp[X_CREATE_GC], dpy, win,
+            0u64, 0u64),
+        load_active: true, load_frac: 0.02,
+        load_label: "Opening window",
         prev_keys: Vec.filled<u8>(32u64, 0u8), action_held: 0u64,
     }
+    // First loading frame before anything heavy runs; XSync
+    // inside window_loading guarantees it is painted, not
+    // merely queued, before the caller blocks on load work.
+    window_loading(mut window, 0.02, "Opening window")
     window_grab(mut window)
     (.Some(window), "")
 }
 
+// Inert window for the no-display path: callers open first,
+// load behind the loading frame, and hand the window to the
+// play loop; on failure they hand this instead and the loop
+// prints the unavailable line. dpy == 0 is the test.
+pub fn window_none(w: u64, h: u64) -> Window {
+    Window {
+        fp: Vec.new<u64>(), dpy: 0u64, win: 0u64, w: w, h: h,
+        grabbed: false, wm_delete: 0u64,
+        code_w: 0u32, code_a: 0u32, code_s: 0u32, code_d: 0u32,
+        code_shift_l: 0u32, code_shift_r: 0u32, code_esc: 0u32,
+        code_q: 0u32, code_space: 0u32, code_v: 0u32,
+        code_o: 0u32, code_e: 0u32, code_f: 0u32, code_p: 0u32,
+        code_f5: 0u32, code_f9: 0u32, lock_wanted: false,
+        gc: 0u64, load_active: false, load_frac: 0.0,
+        load_label: "",
+        prev_keys: Vec.filled<u8>(32u64, 0u8), action_held: 0u64,
+    }
+}
+
+pub fn loading_frac_clamp(frac: f64) -> f64 {
+    if frac < 0.0 { 0.0 } else if frac > 1.0 { 1.0 }
+    else { frac }
+}
+
+// (bar_x, bar_y, bar_w, bar_h, fill_w) for a w x h window.
+// Pure so the geometry is unit-testable headless.
+pub fn loading_layout(w: u64, h: u64, frac: f64)
+    -> (u64, u64, u64, u64, u64) {
+    let bar_w = std.num.min(720u64,
+        std.num.max(80u64, w * 3u64 / 5u64))
+    let bar_x = if w > bar_w { (w - bar_w) / 2u64 } else { 0u64 }
+    let bar_h: u64 = 18
+    let bar_y = std.num.min(h * 62u64 / 100u64,
+        if h > bar_h + 8u64 { h - bar_h - 8u64 } else { 0u64 })
+    let fill_w = (bar_w.to_f64()
+        * loading_frac_clamp(frac)).to_u64()
+    (bar_x, bar_y, bar_w, bar_h, fill_w)
+}
+
+fn loading_rect(win: Window, pixel: u64, x: u64, y: u64,
+    w: u64, h: u64) needs { X11Lib } {
+    if w == 0u64 || h == 0u64 { return }
+    let _ = X11Lib.set_foreground(win.fp[X_SET_FG], win.dpy,
+        win.gc, pixel)
+    let _ = X11Lib.fill_rect(win.fp[X_FILL_RECT], win.dpy,
+        win.win, win.gc, x.to_i32(), y.to_i32(), w.to_u32(),
+        h.to_u32())
+}
+
+fn loading_text(win: Window, pixel: u64, x: u64, y: u64,
+    text: str) needs { X11Lib } {
+    let _ = X11Lib.set_foreground(win.fp[X_SET_FG], win.dpy,
+        win.gc, pixel)
+    let _ = X11Lib.draw_string(win.fp[X_DRAW_STRING], win.dpy,
+        win.win, win.gc, x.to_i32(), y.to_i32(), c_bytes(text),
+        text.len().to_i32())
+}
+
+// Paint one loading frame NOW (sky bands, ground, title,
+// stage label, progress bar + percent) and XSync so it is on
+// screen before the caller starts the next heavy load step.
+// Call between load steps; each call is a handful of rects,
+// far under a millisecond, so the bar itself never hitches.
+// No-op on the dummy window. Stored frac/label let Expose /
+// ConfigureNotify redraw the same frame (window_poll).
+pub fn window_loading(mut win: Window, frac: f64, label: str)
+    needs { X11Lib } {
+    win.load_active = true
+    win.load_frac = loading_frac_clamp(frac)
+    win.load_label = label.clone()
+    if win.dpy == 0u64 || win.gc == 0u64 { return }
+    let w = win.w
+    let h = win.h
+    loading_rect(win, LOADING_SKY_HI, 0u64, 0u64, w, h / 3u64)
+    loading_rect(win, LOADING_SKY_LO, 0u64, h / 3u64, w,
+        h / 3u64)
+    loading_rect(win, LOADING_BG, 0u64, h * 2u64 / 3u64, w,
+        h - h * 2u64 / 3u64)
+    loading_rect(win, LOADING_GROUND, 0u64, h * 3u64 / 4u64,
+        w, h - h * 3u64 / 4u64)
+    let (bar_x, bar_y, bar_w, bar_h, fill_w) =
+        loading_layout(w, h, win.load_frac)
+    // Panel behind label + bar.
+    let panel_y = if bar_y > 64u64 { bar_y - 64u64 } else { 0u64 }
+    loading_rect(win, LOADING_PANEL,
+        if bar_x > 24u64 { bar_x - 24u64 } else { 0u64 },
+        panel_y, bar_w + 48u64, bar_h + 96u64)
+    loading_text(win, LOADING_TEXT, bar_x,
+        if bar_y > 40u64 { bar_y - 40u64 } else { 16u64 },
+        "CANNIBAL")
+    loading_text(win, LOADING_DIM, bar_x,
+        if bar_y > 16u64 { bar_y - 16u64 } else { 32u64 },
+        label)
+    loading_rect(win, LOADING_TRACK, bar_x, bar_y, bar_w, bar_h)
+    loading_rect(win, LOADING_FILL, bar_x, bar_y, fill_w, bar_h)
+    let pct = (win.load_frac * 100.0).to_u64()
+    loading_text(win, LOADING_TEXT, bar_x, bar_y + bar_h + 20u64,
+        "${pct}%")
+    let _ = X11Lib.flush(win.fp[X_FLUSH], win.dpy)
+    let _ = X11Lib.sync(win.fp[X_SYNC], win.dpy, 0i32)
+}
+
+// Loading finished: stop Expose redraws; the GPU present
+// takes over the surface (never cleared to black between).
+pub fn window_loading_done(mut win: Window) {
+    win.load_active = false
+    win.load_frac = 1.0
+}
+
 pub fn window_grab(mut win: Window) needs { X11Lib } {
+    if win.dpy == 0u64 { return }
     // GrabAsync=1 both modes; confine to the window; CurrentTime=0.
     let mask: u32 = 4 + 8 + 64 // ButtonPress|Release|Motion
     let rc = X11Lib.grab_pointer(win.fp[X_GRAB], win.dpy, win.win,
@@ -291,6 +457,11 @@ pub fn window_ungrab(mut win: Window) needs { X11Lib } {
 }
 
 pub fn window_close(move win: Window) needs { X11Lib } {
+    if win.dpy == 0u64 { return }
+    if win.gc != 0u64 {
+        let _ = X11Lib.free_gc(win.fp[X_FREE_GC], win.dpy,
+            win.gc)
+    }
     if win.grabbed {
         let _ = X11Lib.ungrab_pointer(win.fp[X_UNGRAB], win.dpy,
             0u64)
@@ -420,6 +591,12 @@ pub fn window_poll(mut win: Window, mut input: WinInput)
             if win.lock_wanted && !win.grabbed {
                 window_grab(mut win)
             }
+        } else if kind == 12i32 { // Expose
+            if win.load_active {
+                let frac = win.load_frac
+                let label = win.load_label.clone()
+                window_loading(mut win, frac, label)
+            }
         } else if kind == 22i32 { // ConfigureNotify
             let nw = ev_i32(ev, 64u64)
             let nh = ev_i32(ev, 68u64)
@@ -428,6 +605,11 @@ pub fn window_poll(mut win: Window, mut input: WinInput)
                 win.w = nw.to_u64()
                 win.h = nh.to_u64()
                 input.resized = true
+                if win.load_active {
+                    let frac = win.load_frac
+                    let label = win.load_label.clone()
+                    window_loading(mut win, frac, label)
+                }
             }
         } else if kind == 33i32 { // ClientMessage (WM close)
             if ev_u64(ev, 56u64) == win.wm_delete {
@@ -547,4 +729,27 @@ test "action latch catches sub-frame tap, debounces repeat" {
     assert f5
     let (_h6, f6) = action_latch(h5, 7u64, true)
     assert !f6
+}
+
+test "loading layout clamps, fills monotonic, stays in window" {
+    assert LOADING_BG != 0u64
+    assert loading_frac_clamp(-0.5) == 0.0
+    assert loading_frac_clamp(1.5) == 1.0
+    assert loading_frac_clamp(0.25) == 0.25
+    let (x0, y0, w0, h0, f0) = loading_layout(1920u64, 1080u64,
+        0.0)
+    let (_x1, _y1, _w1, _h1, f1) = loading_layout(1920u64,
+        1080u64, 0.5)
+    let (_x2, _y2, w2, _h2, f2) = loading_layout(1920u64,
+        1080u64, 1.0)
+    assert f0 == 0u64 && f1 > f0 && f2 == w2 && w0 == w2
+    assert x0 + w0 <= 1920u64 && y0 + h0 <= 1080u64
+    // Small window: bar still inside, fill never exceeds it.
+    let (sx, sy, sw, sh, sf) = loading_layout(320u64, 200u64,
+        2.0)
+    assert sx + sw <= 320u64 && sy + sh <= 200u64 && sf == sw
+    // Dummy window is inert (no display, no GC).
+    let dummy = window_none(800u64, 600u64)
+    assert dummy.dpy == 0u64 && dummy.gc == 0u64
+    assert !dummy.load_active
 }

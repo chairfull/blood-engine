@@ -246,8 +246,14 @@ pub fn cascade_fit(eye: V3, target: V3, fov_deg: f64,
         let hx = mid * tan_h
         let hy = mid * tan_v
         let hz = (split - prev) * 0.5
+        // 1.25 margin (was 1.05): the slack is the static
+        // cache's drift budget -- a cached cascade may lag
+        // the camera by shadow_drift_tol and still cover
+        // its whole frustum slice. Costs ~19% coarser
+        // texels, buys redraws only every metres of travel
+        // instead of every texel crossing.
         let radius = (hx * hx + hy * hy + hz * hz).sqrt()
-            * 1.05 + 0.05
+            * 1.25 + 0.05
         let texel = radius * 2.0 / SHADOW_MAP_SIZE.to_f64()
         let centre = cascade_snap(centre0, sun_dir, texel)
         let dist = radius * 2.5 + 2.0
@@ -266,36 +272,69 @@ pub fn cascade_fit(eye: V3, target: V3, fov_deg: f64,
 // ---- static shadow cache + staggered redraw --------------------
 
 // Per-cascade cache state. A cascade redraws when its inputs
-// changed (sun moved, snapped centre moved, static caster
+// changed materially (sun moved, centre drifted past the
+// margin cascade_fit paid for, radius changed, static caster
 // signature changed) or, for cascades containing dynamic
-// casters, on its stagger interval (1/2/4 frames). A cascade
-// with no dynamic casters and unchanged inputs is a cache
-// hit forever -- terrain/set shadows cost nothing per frame
-// until the sun moves. This is the ThreeBlood static-cache
-// organ, adapted: dynamic casters share the map, so their
-// cascade refreshes on the stagger instead of every frame.
+// casters, on its stagger interval (1/2/4 frames). Centre
+// drift alone must NOT invalidate: the snapped centre moves
+// a texel every few centimetres of camera travel, and
+// treating that as "changed" redrew ~2.4 cascades/frame in
+// play (R9, 50 NPCs) -- the stagger never got to apply.
+// Skipped cascades keep sampling through their CACHED
+// cascade (shadow_cache_effective), so the map and the VP
+// that reads it always agree; the 1.25 fit margin keeps the
+// lagging box covering its slice. A cascade with no dynamic
+// casters redraws only every shadow_drift_tol of travel --
+// terrain/set shadows are near-free until the sun moves.
+// This is the ThreeBlood static-cache organ, adapted:
+// dynamic casters share the map, so their cascade refreshes
+// on the stagger instead of every frame.
 pub struct ShadowCache {
     valid: Vec<bool>
     sun_dir: Vec<V3>
-    centre: Vec<V3>
-    radius: Vec<f64>
+    // The cascade as last drawn (VP/centre/radius/split/
+    // texel); sampling must use this, not the fresh fit,
+    // for any cascade the plan skips.
+    cached: Vec<Cascade>
     static_sig: Vec<u64>
     last_frame: Vec<u64>
     redraws: Vec<u64>
     skips: u64
 }
 
+fn cascade_clone(c: Cascade) -> Cascade {
+    Cascade { vp: c.vp.clone(), centre: c.centre,
+        radius: c.radius, split_far: c.split_far,
+        texel: c.texel }
+}
+
 pub fn shadow_cache_new() -> ShadowCache {
+    let dummy = Cascade { vp: mat_identity(),
+        centre: v3(0.0, 0.0, 0.0), radius: 0.0,
+        split_far: 0.0, texel: 0.0 }
+    let cached = Vec.new<Cascade>()
+    for _i in 0..CASCADE_COUNT {
+        cached.push(cascade_clone(dummy))
+    }
     ShadowCache {
         valid: Vec.filled<bool>(CASCADE_COUNT, false),
         sun_dir: Vec.filled<V3>(CASCADE_COUNT, v3(0.0, 1.0, 0.0)),
-        centre: Vec.filled<V3>(CASCADE_COUNT, v3(0.0, 0.0, 0.0)),
-        radius: Vec.filled<f64>(CASCADE_COUNT, 0.0),
+        cached: cached,
         static_sig: Vec.filled<u64>(CASCADE_COUNT, 0u64),
         last_frame: Vec.filled<u64>(CASCADE_COUNT, 0u64),
         redraws: Vec.filled<u64>(CASCADE_COUNT, 0u64),
         skips: 0u64,
     }
+}
+
+// How far a cached centre may lag the fresh fit before a
+// redraw: 0.15 * radius stays inside the fit margin
+// (1.25 vs the 1.05 the slice needs: (1.25-1.05)/1.25 =
+// 0.16), so coverage is never lost. At shadow_far 140 the
+// radii are ~14/45/151 m, so tolerances are ~2.1/6.8/23 m
+// of camera travel between static redraws.
+pub fn shadow_drift_tol(radius: f64) -> f64 {
+    radius * 0.15
 }
 
 pub fn shadow_stagger(cascade: u64) -> u64 {
@@ -306,28 +345,30 @@ pub fn shadow_stagger(cascade: u64) -> u64 {
 // Decide this frame's cascade redraws. dynamic_mask bit i =
 // cascade i contains a moving caster this frame. Returns
 // [redraw0, redraw1, redraw2]; updates the cache for the
-// cascades it schedules.
+// cascades it schedules. Callers must then sample through
+// shadow_cache_effective, never the fresh fit directly.
 pub fn shadow_cache_plan(mut cache: ShadowCache, frame: u64,
     sun_dir: V3, cascades: Vec<Cascade>, static_sig: u64,
     dynamic_mask: u64) -> Vec<bool> {
     let plan = Vec.filled<bool>(CASCADE_COUNT, false)
     for i in 0..CASCADE_COUNT {
+        let drift = vlen(vsub(cache.cached[i].centre,
+            cascades[i].centre))
         let changed = !cache.valid[i]
             || vdot(cache.sun_dir[i], sun_dir) < 0.99995
-            || vlen(vsub(cache.centre[i],
-                cascades[i].centre)) > 0.000001
-            || (cache.radius[i] - cascades[i].radius).abs()
-                > 0.000001
+            || drift > shadow_drift_tol(cascades[i].radius)
+            || (cache.cached[i].radius - cascades[i].radius)
+                .abs() > cascades[i].radius * 0.005
             || cache.static_sig[i] != static_sig
         let dynamic = (dynamic_mask >> i) & 1u64 == 1u64
-        let due = frame - cache.last_frame[i]
-            >= shadow_stagger(i)
+        let due = frame < cache.last_frame[i]
+            || frame - cache.last_frame[i]
+                >= shadow_stagger(i)
         if changed || (dynamic && due) {
             plan[i] = true
             cache.valid[i] = true
             cache.sun_dir[i] = sun_dir
-            cache.centre[i] = cascades[i].centre
-            cache.radius[i] = cascades[i].radius
+            cache.cached[i] = cascade_clone(cascades[i])
             cache.static_sig[i] = static_sig
             cache.last_frame[i] = frame
             cache.redraws[i] = cache.redraws[i] + 1u64
@@ -336,6 +377,25 @@ pub fn shadow_cache_plan(mut cache: ShadowCache, frame: u64,
         }
     }
     plan
+}
+
+// The cascades to upload/sample with after a plan: redrawn
+// cascades are the fresh fit, skipped ones are the cached
+// fit their map was drawn with. Uploading the fresh VP for
+// a skipped cascade would slide the shadow image against
+// the world -- the bug the drift tolerance must not trade
+// for.
+pub fn shadow_cache_effective(cache: ShadowCache,
+    fresh: Vec<Cascade>) -> Vec<Cascade> {
+    let out = Vec.new<Cascade>()
+    for i in 0..CASCADE_COUNT {
+        if cache.valid[i] {
+            out.push(cascade_clone(cache.cached[i]))
+        } else {
+            out.push(cascade_clone(fresh[i]))
+        }
+    }
+    out
 }
 
 // Static caster signature over a tri stream (sampled, cheap):
@@ -856,6 +916,71 @@ test "static shadow cache invalidation and stagger" {
     assert sig_a == lighting_static_sig(tris.clone())
     tris[0u64].a = v3(5.0, 0.0, 0.0)
     assert lighting_static_sig(tris) != sig_a
+}
+
+test "shadow cache redraws bounded over 240 frames" {
+    let sun = vnorm(v3(0.45, 0.75, 0.65))
+    // Static scene, static camera: one cold redraw each,
+    // then pure hits for 240 frames.
+    let still = cascade_fit(v3(0.0, 2.0, 30.0),
+        v3(0.0, 1.0, 0.0), 62.0, 16.0 / 9.0, sun, 140.0)
+    let cache = shadow_cache_new()
+    for frame in 0..240u64 {
+        let _p = shadow_cache_plan(mut cache, frame, sun,
+            still, 42u64, 0u64)
+    }
+    assert cache.redraws[0u64] == 1u64
+    assert cache.redraws[1u64] == 1u64
+    assert cache.redraws[2u64] == 1u64
+    assert cache.skips == 717u64
+    // Dynamic casters near only (mask bit 0), static
+    // camera: near redraws every frame, mid/far never
+    // leave the cache after the cold frame.
+    let cache2 = shadow_cache_new()
+    for frame in 0..240u64 {
+        let _p = shadow_cache_plan(mut cache2, frame, sun,
+            still, 42u64, 1u64)
+    }
+    assert cache2.redraws[0u64] == 240u64
+    assert cache2.redraws[1u64] == 1u64
+    assert cache2.redraws[2u64] == 1u64
+    assert cache2.skips == 478u64
+    // Static scene, camera walking 0.08 m/frame (~4.8 m/s
+    // at 60 fps) for 240 frames = 19.2 m of travel: drift
+    // tolerance bounds redraws to a handful per cascade
+    // (tolerances ~2.1/6.8/23 m), never per-frame. This is
+    // the R9 play regression: snapped-centre motion used
+    // to invalidate every cascade nearly every frame.
+    let cache3 = shadow_cache_new()
+    for frame in 0..240u64 {
+        let x = frame.to_f64() * 0.08
+        let moving = cascade_fit(v3(x, 2.0, 30.0),
+            v3(x, 1.0, 0.0), 62.0, 16.0 / 9.0, sun, 140.0)
+        let _p = shadow_cache_plan(mut cache3, frame, sun,
+            moving, 42u64, 0u64)
+        // Effective (sampled) centre never lags the fresh
+        // fit by more than the drift tolerance.
+        let eff = shadow_cache_effective(cache3, moving)
+        for i in 0..CASCADE_COUNT {
+            assert vlen(vsub(eff[i].centre,
+                moving[i].centre))
+                <= shadow_drift_tol(moving[i].radius)
+                    + 0.000001
+        }
+    }
+    let total = cache3.redraws[0u64] + cache3.redraws[1u64]
+        + cache3.redraws[2u64]
+    assert cache3.redraws[2u64] <= 2u64
+    assert cache3.redraws[1u64] <= 5u64
+    assert cache3.redraws[0u64] <= 12u64
+    assert total <= 19u64
+    assert cache3.skips == 720u64 - total
+    // Teleport: drift far past tolerance redraws at once.
+    let far_away = cascade_fit(v3(200.0, 2.0, 30.0),
+        v3(200.0, 1.0, 0.0), 62.0, 16.0 / 9.0, sun, 140.0)
+    let p = shadow_cache_plan(mut cache3, 240u64, sun,
+        far_away, 42u64, 0u64)
+    assert p[0u64] && p[1u64] && p[2u64]
 }
 
 test "day night sun sky and ambient" {

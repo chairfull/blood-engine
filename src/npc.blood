@@ -892,8 +892,9 @@ pub fn npc_world_step(mut w: NpcWorld, tile: TerrainTile) {
         if moved > 0.0001 {
             // Face travel; model forward is +Z at yaw 0.
             npc.yaw = vel.x.atan2(vel.z)
-            npc.phase = npc.phase
-                + dt * (npc.speed / 1.45)
+            // Stride-matched: one cycle per ~2.2 m travelled,
+            // not per second (walk looked frantic).
+            npc.phase = npc.phase + moved / 2.2
         }
         w.npcs[i] = npc
     }

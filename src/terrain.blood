@@ -160,6 +160,48 @@ pub fn stamp_doc_parse(move data: Vec<u8>) -> StampDoc {
     doc
 }
 
+// World scale for `play --world <name>`: large = 4x edge
+// (1 km demo doc -> 4 km), huge = 8x. Unknown/normal = 1.
+pub fn world_scale(name: str) -> f64 {
+    if name == "large" { 4.0 }
+    else if name == "huge" { 8.0 }
+    else { 1.0 }
+}
+
+// Same stamp document at `factor`x world edge: stamp/road
+// points, falloffs, road widths and detail scale grow;
+// heights, water and detail amplitude do not (a 4x world is
+// the same landforms spread wider, pads stay at pad height).
+// Streaming cells stay 250 m, so a scaled doc simply has
+// more cells (stream.blood derives grid from doc.size).
+pub fn stamp_doc_scaled(doc: StampDoc, factor: f64)
+    -> StampDoc {
+    if factor <= 0.0 || factor == 1.0 { return doc.clone() }
+    let stamps = Vec.new<Stamp>()
+    for st in doc.stamps {
+        let pts = Vec.new<f64>()
+        for k in 0..st.pts.len() {
+            pts.push(st.pts[k] * factor)
+        }
+        stamps.push(Stamp { kind: st.kind, height: st.height,
+            falloff: st.falloff * factor, detail: st.detail,
+            biome: st.biome, pts: pts })
+    }
+    let roads = Vec.new<Road>()
+    for r in doc.roads {
+        let pts = Vec.new<f64>()
+        for k in 0..r.pts.len() {
+            pts.push(r.pts[k] * factor)
+        }
+        roads.push(Road { width: r.width * factor,
+            grade: r.grade, pts: pts })
+    }
+    StampDoc { seed: doc.seed, size: doc.size * factor,
+        water: doc.water, detail_amp: doc.detail_amp,
+        detail_scale: doc.detail_scale * factor,
+        stamps: stamps, roads: roads }
+}
+
 // ---- deterministic value noise ------------------------------------
 @overflow(wrap)
 fn hash2(seed: u64, x: i64, z: i64) -> f64 {
@@ -504,7 +546,9 @@ fn terrain_vertex(tile: TerrainTile, ix: u64, iz: u64,
     let dx = x - eye.x
     let dz = z - eye.z
     let dist = (dx * dx + dz * dz).sqrt()
-    let fog = clampf((dist - 350.0) / 900.0, 0.0, 0.75)
+    let fog_scale = std.num.max(1.0, tile.size / 1000.0)
+    let fog = clampf((dist - 350.0 * fog_scale)
+        / (900.0 * fog_scale), 0.0, 0.75)
     (v3(x, h, z), clerp(lit, col(0.62, 0.68, 0.78), fog))
 }
 
@@ -581,12 +625,16 @@ pub fn terrain_tris(doc: StampDoc, tile: TerrainTile, eye: V3,
     }
     // Scatter: deterministic pines on forest/grass, off road/water.
     let trees: u64 = 0
+    let extent = doc.size * 0.48
+    let spacing = extent * 2.0 / 64.0
     for iz in 0..64u64 {
         for ix in 0..64u64 {
-            let x = -480.0 + ix.to_f64() * 15.0
-                + hash2(7u64, ix.to_i64(), iz.to_i64()) * 9.0
-            let z = -480.0 + iz.to_f64() * 15.0
-                + hash2(13u64, ix.to_i64(), iz.to_i64()) * 9.0
+            let x = -extent + ix.to_f64() * spacing
+                + hash2(7u64, ix.to_i64(), iz.to_i64())
+                    * spacing * 0.6
+            let z = -extent + iz.to_f64() * spacing
+                + hash2(13u64, ix.to_i64(), iz.to_i64())
+                    * spacing * 0.6
             let h = tile_sample(tile, x, z)
             if h < doc.water + 1.5 || h > 52.0 { continue }
             let fx = clampf((x - tile.ox) / tile.size,
@@ -673,4 +721,25 @@ test "stamp doc parses and bake is deterministic" {
     // Pad is flat at its stamp height.
     let pad_h = tile_sample(a, 80.0, 80.0)
     assert pad_h > 7.5 && pad_h < 8.5
+}
+
+test "stamp doc scaled grows world, keeps heights" {
+    assert world_scale("large") == 4.0
+    assert world_scale("normal") == 1.0
+    assert world_scale("bogus") == 1.0
+    let doc = stamp_doc_parse(move std.bytes.of_str(
+        "seed 42\nsize 1000\nwater 1.5\ndetail 11 55\npad 9 55 0 0 4 -150 90 30 70 55 205 -120 235\nroad 9 0.07 2 -500 330 470 300\n"))
+    let big = stamp_doc_scaled(doc, 4.0)
+    assert big.size == 4000.0
+    assert big.stamps[0u64].height == 9.0
+    assert big.stamps[0u64].falloff == 220.0
+    assert big.stamps[0u64].pts[0u64] == -600.0
+    assert big.stamps[0u64].pts[1u64] == 360.0
+    assert big.roads[0u64].width == 36.0
+    assert big.detail_scale == 220.0
+    assert big.water == 1.5
+    // Factor 1 is an exact copy.
+    let same = stamp_doc_scaled(big, 1.0)
+    assert same.size == 4000.0
+    assert same.stamps[0u64].pts[0u64] == -600.0
 }

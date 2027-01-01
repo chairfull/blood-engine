@@ -64,3 +64,4 @@ validation errors, wrong image, or CPU-validation-dominated frame.
 See docs/GPU.md.
 
 - NPC brains v1 + input fix (Esc lock toggle, keymap-edge V/O): docs/NPC.md. AAA audit: docs/AAA-ROADMAP.md (buildings/interiors per-game, not engine priority).
+- Lighting/PBR state: GGX direct + procedural-sky env, one sampled map set, 3 shadow cascades to 140 m in play, 256 clustered lights to 256 m, camera far 2500 m; set is baked-colour modulation, no baked GI/probes yet (docs/PBR.md, docs/LIGHTING.md). Volumetric cloud/smoke v1 landed as CPU reference + standalone WGSL (`src/cloud.blood`): fbm slab raymarch, HG phase, sun transmittance march, soft-depth smoke fade, 16/32/64-step quarter/half-res tiers. Next is the wiring slice (half-res pass + temporal reprojection + depth-aware upsample) judged on the R9; kill criteria in docs/LIGHTING.md. No cloud render or GPU number exists yet.

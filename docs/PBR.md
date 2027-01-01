@@ -135,6 +135,25 @@ software fallback for comparison.
   does three GGX direct terms + env, so crowd-500
   wait-bound numbers will move; measure, don't assume.
 
+## Current state, plainly
+
+Characters/props shade with GGX direct (sun key/fill/rim
+plus clustered lights, docs/LIGHTING.md) and procedural-sky
+env; one material's map set samples on GPU, other
+materials use factors only (their maps survive in the
+bake). Terrain/set is baked colour modulated by day/
+shadow/cluster terms, not PBR albedo relighting. Shadows:
+3 cascades to 140 m in play, clustered lights unshadowed.
+Draw distance: camera far 2500 m; PBR detail (maps, env)
+is a near/mid-field read, shadows end at 140 m, clustered
+lights at 256 m. Volumetric cloud/smoke v1
+(`src/cloud.blood`, docs/LIGHTING.md) is CPU reference +
+standalone WGSL, not wired: its inscatter takes sun/ambient
+from the same lighting cycle as this BRDF (phase scaled so
+sun radiance keeps its meaning), but cloud cover does not
+yet dim the sun or feed probe ambient -- that coupling is
+roadmap, and no R9 cloud number exists.
+
 ## Roadmap
 
 1. BC7 bank pixels (format 1) + mip chains at bake — the
