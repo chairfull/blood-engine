@@ -37,6 +37,11 @@ pub const NPC_TALK: u64 = 1
 pub const NPC_REST: u64 = 2
 pub const NPC_GREET: u64 = 3
 pub const NPC_IDLE: u64 = 4
+// Combat states (src/combat.blood): flee/aggro are timed by
+// combat_until, dead is terminal (fall tilt in instances).
+pub const NPC_FLEE: u64 = 5
+pub const NPC_AGGRO: u64 = 6
+pub const NPC_DEAD: u64 = 7
 pub const NPC_PROMOTE_R: f64 = 180.0
 
 // Root-brain depth v1: types on the shared brain (per-game
@@ -52,6 +57,16 @@ pub const MEM_SAW_RUNNING: u64 = 2
 pub const MEM_SAW_AIR: u64 = 3
 pub const MEM_TALKED: u64 = 4
 pub const MEM_WARNED: u64 = 5
+pub const MEM_SHOT: u64 = 6
+// Stealth senses (src/stealth.blood): spotted a conspicuous
+// target, witnessed a crime (identity known), heard a loud
+// noise (no identity attached).
+pub const MEM_SPOTTED: u64 = 7
+pub const MEM_WITNESSED_CRIME: u64 = 8
+pub const MEM_HEARD_NOISE: u64 = 9
+pub const MEM_REPORTED_CRIME: u64 = 10
+pub const MEM_SAW_SURRENDER: u64 = 11
+pub const MEM_SAW_DOWNED: u64 = 12
 pub const NPC_MEM_CAP: u64 = 16
 
 pub fn npc_kind_name(kind: u64) -> str {
@@ -126,6 +141,17 @@ pub struct Npc {
     mem_who: Vec<u64>
     mem_tick: Vec<u64>
     mem_salience: Vec<f64>
+    // Combat v1 (src/combat.blood).
+    health: f64
+    dead: bool
+    flinch_until: u64
+    flinch_x: f64
+    flinch_z: f64
+    combat_until: u64 // flee/aggro expiry (world ticks)
+    shot_next: u64    // guard return-fire cooldown
+    death_tick: u64
+    fall: f64         // 0 standing .. 1 fallen (corpse tilt)
+    fall_sign: f64
 }
 
 pub struct NpcWorld {
@@ -401,6 +427,12 @@ pub fn npc_world_new(move grid: NavGrid, count: u64, seed: u64,
                 mem_who: Vec.new<u64>(),
                 mem_tick: Vec.new<u64>(),
                 mem_salience: Vec.new<f64>(),
+                health: COMBAT_NPC_HEALTH,
+                dead: false,
+                flinch_until: 0u64,
+                flinch_x: 0.0, flinch_z: 0.0,
+                combat_until: 0u64, shot_next: 0u64,
+                death_tick: 0u64, fall: 0.0, fall_sign: 1.0,
             })
         }
         // First goal; if the spawn component has no reachable
@@ -537,6 +569,26 @@ pub fn npc_rel_adjust(mut w: NpcWorld, idx: u64,
 pub fn npc_dialogue_line(w: NpcWorld, idx: u64) -> str {
     if idx >= w.npcs.len() { return "..." }
     let npc = w.npcs[idx]
+    if npc_memory_salience(w, idx, MEM_WITNESSED_CRIME)
+        > 0.35 {
+        return if npc.kind == NPC_KIND_GUARD {
+            "I saw what you did. Hands where I can see them."
+        } else { "I saw that. Stay away from me." }
+    }
+    if npc_memory_salience(w, idx, MEM_REPORTED_CRIME)
+        > 0.35 && npc.kind == NPC_KIND_GUARD {
+        return "A crime was reported. We are looking into it."
+    }
+    if npc_memory_salience(w, idx, MEM_SPOTTED) > 0.4
+        && npc.dialogue_stage % 2u64 == 0u64 {
+        return if npc.kind == NPC_KIND_GUARD {
+            "There you are. I have my eye on you."
+        } else { "You startled me earlier." }
+    }
+    if npc_memory_salience(w, idx, MEM_HEARD_NOISE) > 0.4
+        && npc.dialogue_stage % 2u64 == 0u64 {
+        return "Did you hear something earlier?"
+    }
     if npc_memory_salience(w, idx, MEM_SAW_RUNNING) > 0.4
         && npc.dialogue_stage % 2u64 == 0u64 {
         return if npc.kind == NPC_KIND_GUARD {
@@ -599,10 +651,32 @@ fn npc_bark(mut w: NpcWorld, idx: u64, line: str) {
     w.bark_until = w.ticks + 300u64 // 5 s panel
 }
 
+// Body telegraph (docs/STEALTH.md): suspicion is read off
+// the body, never a detection meter UI. The NPC stops, turns
+// to face the player (NPC_GREET facing) and barks the state
+// for `ticks`; the brain resumes on state expiry. Combat
+// states outrank suspicion: a fleeing civilian or aggro
+// guard only barks -- overwriting FLEE/AGGRO with GREET
+// silently cancelled return fire (merged stealth+combat).
+pub fn npc_telegraph(mut w: NpcWorld, idx: u64, line: str,
+    ticks: u64) {
+    if idx >= w.npcs.len() { return }
+    let npc = w.npcs[idx].clone()
+    if npc.dead || npc.mounted || npc.possessed { return }
+    if npc.state != NPC_FLEE && npc.state != NPC_AGGRO {
+        npc.state = NPC_GREET
+        npc.state_until = w.ticks + ticks
+        w.npcs[idx] = npc
+    }
+    npc_bark(mut w, idx, line)
+}
+
 // Player interaction (E prompt): group greets, speaker barks.
 // Returns false for a stale index.
 pub fn npc_interact(mut w: NpcWorld, idx: u64) -> bool {
     if idx >= w.npcs.len() { return false }
+    if w.npcs[idx].dead || w.npcs[idx].state == NPC_FLEE
+        || w.npcs[idx].state == NPC_AGGRO { return false }
     // Interact with the group leader's state so pairs turn.
     let group = w.npcs[idx].group
     let leader = idx
@@ -629,6 +703,12 @@ pub fn npc_interact(mut w: NpcWorld, idx: u64) -> bool {
 // group goals use; false when unreachable.
 pub fn npc_order_to(mut w: NpcWorld, i: u64, goal: V3) -> bool {
     if i >= w.npcs.len() { return false }
+    // An aggro guard is not orderable (shelter/seat/report
+    // orders must not cancel combat); fleeing civilians are,
+    // that is the run-to-a-guard path.
+    if w.npcs[i].dead || w.npcs[i].state == NPC_AGGRO {
+        return false
+    }
     let npc = w.npcs[i].clone()
     npc.state = NPC_WALK
     npc.state_until = 0u64
@@ -641,6 +721,12 @@ fn npc_set_group_state(mut w: NpcWorld, leader: u64,
     let group = w.npcs[leader].group
     for i in 0..w.npcs.len() {
         if w.npcs[i].group != group { continue }
+        if w.npcs[i].dead { continue }
+        if state != NPC_FLEE && state != NPC_AGGRO
+            && (w.npcs[i].state == NPC_FLEE
+                || w.npcs[i].state == NPC_AGGRO) {
+            continue
+        }
         let npc = w.npcs[i].clone()
         npc.state = state
         npc.state_until = w.ticks + ticks
@@ -706,6 +792,8 @@ fn npc_brain_tick(mut w: NpcWorld, i: u64) {
             -100.0, 100.0)
     }
     w.npcs[i] = npc.clone()
+    if npc.dead || npc.state == NPC_FLEE
+        || npc.state == NPC_AGGRO { return }
     if npc.slot != 0u64 { return }
     // Perception (promoted leaders only): greet / notice.
     if npc.promoted {
@@ -779,6 +867,7 @@ pub fn npc_world_step(mut w: NpcWorld, tile: TerrainTile) {
     if w.hour >= 24.0 { w.hour = w.hour - 24.0 }
     for i in 0..w.npcs.len() {
         if w.npcs[i].mounted || w.npcs[i].possessed { continue }
+        if w.npcs[i].dead { continue }
         if w.ticks >= w.npcs[i].brain_next {
             let period = if w.npcs[i].promoted {
                 15u64 + (i * 13u64) % 46u64 } else { 240u64 }
@@ -793,6 +882,8 @@ pub fn npc_world_step(mut w: NpcWorld, tile: TerrainTile) {
     for i in 0..w.npcs.len() {
         if w.npcs[i].slot != 0u64 { continue }
         if w.npcs[i].mounted || w.npcs[i].possessed { continue }
+        if w.npcs[i].dead || w.npcs[i].state == NPC_FLEE
+            || w.npcs[i].state == NPC_AGGRO { continue }
         let agent = w.npcs[i].agent
         // Arrived: path exhausted, or standing on the goal
         // (avoidance can orbit the final waypoint). Empty path
@@ -824,6 +915,7 @@ pub fn npc_world_step(mut w: NpcWorld, tile: TerrainTile) {
     for i in 0..w.npcs.len() {
         if w.npcs[i].slot == 0u64 { continue }
         if w.npcs[i].mounted || w.npcs[i].possessed { continue }
+        if w.npcs[i].dead { continue }
         if w.npcs[i].state != NPC_WALK { continue }
         let agent = w.npcs[i].agent
         if !nav_agent_finished(agent) { continue }
@@ -851,10 +943,32 @@ pub fn npc_world_step(mut w: NpcWorld, tile: TerrainTile) {
     for i in 0..w.npcs.len() { positions.push(w.npcs[i].pos) }
     for i in 0..w.npcs.len() {
         if w.npcs[i].mounted || w.npcs[i].possessed { continue }
+        if w.npcs[i].dead { continue }
         let npc = w.npcs[i].clone()
         let agent = npc.agent.clone()
         let walking = npc.state == NPC_WALK
-        let desired = if walking {
+            || npc.state == NPC_FLEE || npc.state == NPC_AGGRO
+        // Combat steering is direct (no nav): flee runs away
+        // from the player, aggro closes to 9 m then holds.
+        // Terrain grounding below still applies; nav resumes
+        // when combat_step expires the state to idle.
+        let combat_vel = if npc.state == NPC_FLEE
+            || npc.state == NPC_AGGRO {
+            let dx = npc.pos.x - w.player_pos.x
+            let dz = npc.pos.z - w.player_pos.z
+            let d = (dx * dx + dz * dz).sqrt()
+            if npc.state == NPC_FLEE {
+                if d > 0.01 && d < 45.0 {
+                    v3(dx / d * 4.4, 0.0, dz / d * 4.4)
+                } else { v3(0.0, 0.0, 0.0) }
+            } else if d > 9.0 {
+                v3(-dx / d * 3.6, 0.0, -dz / d * 3.6)
+            } else { v3(0.0, 0.0, 0.0) }
+        } else { v3(0.0, 0.0, 0.0) }
+        let desired = if npc.state == NPC_FLEE
+            || npc.state == NPC_AGGRO {
+            combat_vel
+        } else if walking {
             nav_agent_next_velocity(mut agent, npc.pos)
         } else { v3(0.0, 0.0, 0.0) }
         npc.agent = agent
@@ -868,7 +982,8 @@ pub fn npc_world_step(mut w: NpcWorld, tile: TerrainTile) {
         } else { desired }
         if !walking {
             // Face partner (talk/idle/rest) or player (greet).
-            let look = if npc.state == NPC_GREET {
+            let look = if npc.state == NPC_GREET
+                || npc.state == NPC_AGGRO {
                 w.player_pos
             } else {
                 let other = positions[if i + 1u64
@@ -889,9 +1004,18 @@ pub fn npc_world_step(mut w: NpcWorld, tile: TerrainTile) {
             npc.pos.z + step_z)
         let moved = (step_x * step_x + step_z * step_z).sqrt()
         npc.dist = npc.dist + moved
+        if npc.state == NPC_AGGRO {
+            let lx = w.player_pos.x - npc.pos.x
+            let lz = w.player_pos.z - npc.pos.z
+            if lx * lx + lz * lz > 0.04 {
+                npc.yaw = lx.atan2(lz)
+            }
+        }
         if moved > 0.0001 {
             // Face travel; model forward is +Z at yaw 0.
-            npc.yaw = vel.x.atan2(vel.z)
+            if npc.state != NPC_AGGRO {
+                npc.yaw = vel.x.atan2(vel.z)
+            }
             // Stride-matched: one cycle per ~2.2 m travelled,
             // not per second (walk looked frantic).
             npc.phase = npc.phase + moved / 2.2
@@ -910,7 +1034,18 @@ pub fn npc_world_step(mut w: NpcWorld, tile: TerrainTile) {
 pub fn npc_face_pose(npc: Npc, ticks: u64) -> FacePose {
     let t = ticks.to_f64() / 60.0
     let seed = npc.name_idx + npc.group * 7u64 + 1u64
-    let expr = if npc.state == NPC_GREET {
+    let expr = if npc.dead {
+        Vec.filled<f64>(FACE_EXPR_COUNT, 0.0)
+    } else if npc.state == NPC_AGGRO {
+        let e = Vec.filled<f64>(FACE_EXPR_COUNT, 0.0)
+        e[FACE_ANGRY] = 0.9
+        e
+    } else if npc.state == NPC_FLEE
+        || ticks < npc.flinch_until {
+        let e = Vec.filled<f64>(FACE_EXPR_COUNT, 0.0)
+        e[FACE_SURPRISED] = 0.9
+        e
+    } else if npc.state == NPC_GREET {
         let e = Vec.filled<f64>(FACE_EXPR_COUNT, 0.0)
         let left = if npc.state_until > ticks {
             (npc.state_until - ticks).to_f64() } else { 0.0 }
@@ -954,11 +1089,42 @@ pub fn npc_instances_face(w: NpcWorld, base_place: Mat4,
         rot.m[2u64] = -s
         rot.m[8u64] = s
         rot.m[10u64] = c
-        let place = mat_mul(rot, base_place.clone())
+        // Ragdoll-lite: dead bodies pitch over around the
+        // feet (fall 0..1 eased, ~83 deg) with a decaying
+        // flop wobble after landing; a live flinch leans
+        // back briefly. Idle joints keep breathing under
+        // the tilt, which reads as limb flop at this scale.
+        let npc_i = w.npcs[i]
+        let tilt = if npc_i.dead {
+            let f = npc_i.fall
+            let ease = 1.0 - (1.0 - f) * (1.0 - f)
+            let since = if w.ticks > npc_i.death_tick {
+                (w.ticks - npc_i.death_tick).to_f64()
+            } else { 0.0 }
+            let flop = if since > 40.0 && since < 110.0 {
+                ((since - 40.0) * 0.35).sin()
+                    * 0.05 * (1.0 - (since - 40.0) / 70.0)
+            } else { 0.0 }
+            npc_i.fall_sign * (ease * 1.45 + flop)
+        } else if w.ticks < npc_i.flinch_until {
+            let remain = (npc_i.flinch_until - w.ticks)
+                .to_f64() / 18.0
+            -0.20 * (remain * 3.14159265).sin()
+        } else { 0.0 }
+        let pitch = mat_identity()
+        if tilt != 0.0 {
+            pitch.m[5u64] = tilt.cos()
+            pitch.m[6u64] = tilt.sin()
+            pitch.m[9u64] = -tilt.sin()
+            pitch.m[10u64] = tilt.cos()
+        }
+        let place = mat_mul(mat_mul(rot, pitch),
+            base_place.clone())
         place.m[12u64] = place.m[12u64] + npc_pos.x
         place.m[13u64] = place.m[13u64] + npc_pos.y
             - if w.npcs[i].pose_drop > 0.0 {
                 w.npcs[i].pose_drop }
+              else if w.npcs[i].dead { 0.06 }
               else if w.npcs[i].state == NPC_REST { 0.45 }
               else { 0.0 }
         place.m[14u64] = place.m[14u64] + npc_pos.z
@@ -1072,6 +1238,36 @@ test "npc leader arrival picks a new reachable goal" {
     assert w.arrivals >= 1u64
     assert w.goals_picked > goals_before
     assert w.npcs[0u64].dist > 0.5
+}
+
+test "telegraph and orders never stomp combat states" {
+    let grid = nav_grid_new(100u64, 100u64, 4.0, -200.0, -200.0)
+    let w = npc_world_new(move grid, 2u64, 42u64, v3(0.0, 0.0, 0.0))
+    // Aggro guard: stealth telegraph barks but keeps AGGRO,
+    // and seat/shelter orders refuse.
+    let g = w.npcs[0u64].clone()
+    g.state = NPC_AGGRO
+    g.combat_until = w.ticks + 900u64
+    w.npcs[0u64] = g
+    npc_telegraph(mut w, 0u64, "Stop!", 240u64)
+    assert w.npcs[0u64].state == NPC_AGGRO
+    assert w.barks == 1u64
+    assert !npc_order_to(mut w, 0u64, v3(0.0, 0.0, 0.0))
+    assert w.npcs[0u64].state == NPC_AGGRO
+    // Fleeing civilian: telegraph keeps FLEE; the run-to-a-
+    // guard order still applies.
+    let f = w.npcs[1u64].clone()
+    f.state = NPC_FLEE
+    f.combat_until = w.ticks + 420u64
+    w.npcs[1u64] = f
+    npc_telegraph(mut w, 1u64, "Help!", 240u64)
+    assert w.npcs[1u64].state == NPC_FLEE
+    // Calm NPC: telegraph still stops and faces (GREET).
+    let c = w.npcs[1u64].clone()
+    c.state = NPC_WALK
+    w.npcs[1u64] = c
+    npc_telegraph(mut w, 1u64, "Hmm?", 90u64)
+    assert w.npcs[1u64].state == NPC_GREET
 }
 
 test "npc zero count is an empty no-op world" {

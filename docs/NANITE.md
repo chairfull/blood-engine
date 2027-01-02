@@ -206,8 +206,24 @@ Honest read:
 - **Tests**: WGSL validated + SPIR-V 1.0 written headless
   (bnaga, capabilities 0), packing/index-range tiling,
   CPU cull == `cluster_select` kept clusters/tris, Hi-Z CPU
-  pyramid max + occlusion rule. No VM render: first GPU
-  compile/run is the R9.
+  pyramid max + occlusion rule, params lanes decoded as
+  the WGSL struct sees them (below).
+
+Hi-Z culled 0 on the R9 (Jan 1): `screen`/`hiz` are
+`vec4<f32>` in WGSL but `hiz_w`/`hiz_h`/`mips` were packed
+as u32 lanes. 480's bits read as f32 ≈ 7e-43, the shader's
+`u32()` conversion read 0, `cs_hiz` built a 1×1 pyramid
+(top-left 4×4 block only), and `hiz_occluded` compared
+every cluster against `hiz[0]` — sky depth 1.0, so nothing
+was ever behind it. Frustum/cone lanes were correctly
+typed, which is why only Hi-Z read zero. Fixed by packing
+every `screen`/`hiz` lane f32 (bias stays the one bitcast
+lane in `misc.w`, now actually read by the shader);
+occlusion sampling also walks the whole mip rect instead
+of corners only. R9 retest owed:
+`bench-cluster-gpu ... 1` should now report `hiz>0` in an
+occluded view; `validate-gpu` cluster arm exercises the
+pyramid build on lavapipe (64×64, 2 frames).
 
 Still open from the v2 shape: DAG bake (group-simplify-split,
 locked boundaries, quadric error) serialized into

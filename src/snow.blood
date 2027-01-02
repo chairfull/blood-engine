@@ -1,0 +1,1108 @@
+// Snow: ground accumulation, footprints, snowfall, breath,
+// clearing, wind drift. CPU reference + Tri-stream emission
+// (same contract as particles.blood: play's dynamic Tri stream
+// and the software rasteriser consume it; no new GPU pipeline,
+// so validate-gpu surface is unchanged). The grid arrays are
+// the upload shape a future GPU snow pass would consume:
+// depth / cleared / indent / obstacle per cell.
+//
+// Model, per cell over a square field:
+//   depth    metres of snow (visual lift = depth * 0.55)
+//   cleared  0..1 cleared-path mask (interaction hook writes
+//            it; fresh snowfall slowly refills it)
+//   indent   0..1 footprint/trample depression, filled by
+//            falling snow and time
+//   obstacle 0..1 wind shelter source (fence/wall/rock): snow
+//            sheds slowly in its lee, so drifts pile there
+// Wind drift conserves mass (boundary cells keep theirs).
+namespace atrium
+
+pub const SNOW_PRINT_MAX: u64 = 512
+pub const SNOW_DEPTH_MAX: f64 = 0.9
+
+pub struct Footprint {
+    x: f64
+    z: f64
+    yaw: f64       // facing, radians, 0 = +z
+    side: f64      // -1 left, +1 right
+    age: f64
+    life: f64
+    strength: f64  // 0..1 indent depth at birth
+}
+
+pub struct SnowField {
+    n: u64             // cells per edge
+    size: f64          // metres per edge, centred on origin
+    base: Vec<f64>     // ground height under the snow
+    depth: Vec<f64>
+    cleared: Vec<f64>
+    indent: Vec<f64>
+    obstacle: Vec<f64>
+    wind: V3           // m/s, y ignored
+    rate: f64          // accumulation m/s at full exposure
+    melt: f64          // melt m/s (warm spell / thaw)
+    time: f64
+    prints: Vec<Footprint>
+    print_head: u64    // ring overwrite cursor at capacity
+    cleared_total: f64 // m^3 moved by clearing, lifetime
+}
+
+@overflow(wrap)
+fn snow_hash(seed: u64, x: i64, z: i64) -> f64 {
+    let h = seed ^ (x.to_u64() * 374761393u64)
+        ^ (z.to_u64() * 668265263u64)
+    let h2 = (h ^ (h / 8192u64)) * 1274126177u64
+    (h2 % 100000u64).to_f64() / 100000.0
+}
+
+@overflow(wrap)
+fn snow_rand(mut state: u64) -> f64 {
+    state = (state * 1103515245u64 + 12345u64) % 2147483648u64
+    state.to_f64() / 2147483648.0
+}
+
+pub fn snow_new(n: u64, size: f64, depth0: f64) -> SnowField {
+    let cells = n * n
+    SnowField {
+        n: n, size: size,
+        base: Vec.filled<f64>(cells, 0.0),
+        depth: Vec.filled<f64>(cells, clampf(depth0, 0.0,
+            SNOW_DEPTH_MAX)),
+        cleared: Vec.filled<f64>(cells, 0.0),
+        indent: Vec.filled<f64>(cells, 0.0),
+        obstacle: Vec.filled<f64>(cells, 0.0),
+        wind: v3(1.5, 0.0, 0.4), rate: 0.0, melt: 0.0,
+        time: 0.0, prints: Vec.new<Footprint>(),
+        print_head: 0u64, cleared_total: 0.0,
+    }
+}
+
+// Seat the field on baked terrain heights.
+pub fn snow_seat_on_tile(mut f: SnowField, tile: TerrainTile) {
+    let step = f.size / (f.n - 1u64).to_f64()
+    for iz in 0..f.n {
+        for ix in 0..f.n {
+            let x = -f.size * 0.5 + ix.to_f64() * step
+            let z = -f.size * 0.5 + iz.to_f64() * step
+            f.base[iz * f.n + ix] = tile_sample(tile, x, z)
+        }
+    }
+}
+
+fn snow_sample(f: SnowField, arr: Vec<f64>, x: f64, z: f64)
+    -> f64 {
+    let fx = clampf((x + f.size * 0.5) / f.size, 0.0, 1.0)
+        * (f.n - 1u64).to_f64()
+    let fz = clampf((z + f.size * 0.5) / f.size, 0.0, 1.0)
+        * (f.n - 1u64).to_f64()
+    let ix = fx.floor().to_u64()
+    let iz = fz.floor().to_u64()
+    let jx = std.num.min(ix + 1u64, f.n - 1u64)
+    let jz = std.num.min(iz + 1u64, f.n - 1u64)
+    let tx = fx - ix.to_f64()
+    let tz = fz - iz.to_f64()
+    let n = f.n
+    lerpf(lerpf(arr[iz * n + ix], arr[iz * n + jx], tx),
+        lerpf(arr[jz * n + ix], arr[jz * n + jx], tx), tz)
+}
+
+pub fn snow_depth_at(f: SnowField, x: f64, z: f64) -> f64 {
+    snow_sample(f, f.depth, x, z)
+}
+pub fn snow_cleared_at(f: SnowField, x: f64, z: f64) -> f64 {
+    snow_sample(f, f.cleared, x, z)
+}
+pub fn snow_indent_at(f: SnowField, x: f64, z: f64) -> f64 {
+    snow_sample(f, f.indent, x, z)
+}
+// Walkable surface: base + snow lift - footprint depression.
+// Gameplay (foot IK, step height, drag) reads this.
+pub fn snow_surface_y(f: SnowField, x: f64, z: f64) -> f64 {
+    snow_sample(f, f.base, x, z)
+        + snow_depth_at(f, x, z) * 0.55
+        - snow_indent_at(f, x, z) * 0.035
+            * (1.0 - snow_cleared_at(f, x, z))
+}
+// Movement cost hook: deep uncleared snow slows, cleared is
+// near-normal. 1 = normal speed.
+pub fn snow_speed_factor(f: SnowField, x: f64, z: f64) -> f64 {
+    let d = snow_depth_at(f, x, z)
+        * (1.0 - snow_cleared_at(f, x, z))
+    clampf(1.0 - d * 1.1, 0.45, 1.0)
+}
+
+pub fn snow_set_obstacle(mut f: SnowField, x: f64, z: f64,
+    radius: f64, strength: f64) {
+    let step = f.size / (f.n - 1u64).to_f64()
+    for iz in 0..f.n {
+        for ix in 0..f.n {
+            let cx = -f.size * 0.5 + ix.to_f64() * step
+            let cz = -f.size * 0.5 + iz.to_f64() * step
+            let dx = cx - x
+            let dz = cz - z
+            let d = (dx * dx + dz * dz).sqrt()
+            if d < radius {
+                let i = iz * f.n + ix
+                let k = strength * (1.0 - d / radius)
+                if k > f.obstacle[i] { f.obstacle[i] = k }
+            }
+        }
+    }
+}
+
+// Neighbour exchange (drift relaxation / creep): spreads a
+// bank peak into a wedge instead of a one-cell wall with a
+// scoured trough behind it. Capped by donor snow and
+// recipient room (including queued delta), so it conserves
+// mass and never pushes a cell out of [0, SNOW_DEPTH_MAX].
+fn snow_slump(f: SnowField, mut delta: Vec<f64>, i: u64,
+    j: u64, diff: f64) {
+    let hi = std.num.min(f.depth[i] + delta[i],
+        SNOW_DEPTH_MAX - f.depth[j] - delta[j])
+    let lo = -std.num.min(f.depth[j] + delta[j],
+        SNOW_DEPTH_MAX - f.depth[i] - delta[i])
+    let m = clampf(diff * (f.depth[i] - f.depth[j]), lo, hi)
+    delta[i] = delta[i] - m
+    delta[j] = delta[j] + m
+}
+
+// Wind drift: each cell sheds a fraction of its depth
+// downwind; sheltered cells (obstacle upwind, shelter
+// decaying over ~2.5 m of lee) shed far less, so drifts pile
+// there. Snow blows over obstacle cells to the first lee
+// cell rather than banking only windward and starving the
+// lee. Mass-conserving: boundary cells keep theirs, and
+// every transfer is capped by recipient room so the depth
+// clamp below never destroys snow.
+pub fn snow_drift(mut f: SnowField, dt: f64) {
+    let speed = (f.wind.x * f.wind.x
+        + f.wind.z * f.wind.z).sqrt()
+    if speed < 0.05 || dt <= 0.0 { return }
+    let step = f.size / (f.n - 1u64).to_f64()
+    // Neighbour offset: dominant wind direction, cell units.
+    let ox = if f.wind.x > speed * 0.38 { 1i64 }
+        else if f.wind.x < -speed * 0.38 { -1i64 } else { 0i64 }
+    let oz = if f.wind.z > speed * 0.38 { 1i64 }
+        else if f.wind.z < -speed * 0.38 { -1i64 } else { 0i64 }
+    if ox == 0i64 && oz == 0i64 { return }
+    // Shelter field by downwind recurrence: shelter here is
+    // the strongest obstacle upwind, decayed by distance.
+    // (Checking only the upwind neighbour left most of the
+    // lee unsheltered, so it scoured instead of piling.)
+    let shelter = Vec.filled<f64>(f.n * f.n, 0.0)
+    let dstep = step
+        * (ox * ox + oz * oz).to_f64().sqrt()
+    let decay = (-dstep / 2.5).exp()
+    for kz in 0..f.n {
+        let iz = if oz < 0i64 { f.n - 1u64 - kz }
+            else { kz }
+        for kx in 0..f.n {
+            let ix = if ox < 0i64 { f.n - 1u64 - kx }
+                else { kx }
+            let ux = ix.to_i64() - ox
+            let uz = iz.to_i64() - oz
+            if ux >= 0i64 && uz >= 0i64
+                && ux < f.n.to_i64() && uz < f.n.to_i64() {
+                let ui = uz.to_u64() * f.n + ux.to_u64()
+                shelter[iz * f.n + ix] = std.num.max(
+                    f.obstacle[ui], shelter[ui] * decay)
+            }
+        }
+    }
+    let delta = Vec.filled<f64>(f.n * f.n, 0.0)
+    // Aeolian transport grows ~speed^3: light air barely
+    // moves snow, a storm drifts in minutes. Exp form keeps
+    // large dt stable; loose surface snow only.
+    let k = 1.0
+        - (-0.0007 * speed * speed * speed * dt).exp()
+    for iz in 0..f.n {
+        for ix in 0..f.n {
+            let i = iz * f.n + ix
+            let loose = clampf(f.depth[i] / 0.25, 0.0, 1.0)
+            // Cleared ground and obstacle tops hold little
+            // loose snow to shed.
+            let shed = f.depth[i] * k * loose
+                * (1.0 - 0.85 * shelter[i])
+                * (1.0 - 0.85 * f.obstacle[i])
+                * (1.0 - 0.7 * f.cleared[i])
+            if shed <= 0.0 { continue }
+            let tx = ix.to_i64() + ox
+            let tz = iz.to_i64() + oz
+            // Blow over obstacle cells to the first lee cell
+            // (bounded hop; a wider obstacle banks windward).
+            let hops: u64 = 0
+            while tx >= 0i64 && tz >= 0i64
+                && tx < f.n.to_i64() && tz < f.n.to_i64()
+                && f.obstacle[tz.to_u64() * f.n
+                    + tx.to_u64()] > 0.6
+                && hops < 12u64 {
+                tx = tx + ox
+                tz = tz + oz
+                hops = hops + 1u64
+            }
+            if tx < 0i64 || tz < 0i64 || tx >= f.n.to_i64()
+                || tz >= f.n.to_i64() {
+                continue // boundary keeps its snow: conserved
+            }
+            let ti = tz.to_u64() * f.n + tx.to_u64()
+            if f.obstacle[ti] > 0.6 { continue }
+            // Cap by room left after deposits already queued
+            // here, or the depth clamp would eat the excess.
+            let room = SNOW_DEPTH_MAX - f.depth[ti]
+                - delta[ti]
+            if room <= 0.0 { continue }
+            if shed > room { shed = room }
+            delta[i] = delta[i] - shed
+            delta[ti] = delta[ti] + shed
+        }
+    }
+    // Relaxation: D = 0.0016 m^2/s neighbour exchange,
+    // fraction capped for explicit-step stability.
+    let diff = std.num.min(0.0016 * dt / (step * step),
+        0.12)
+    if diff > 0.0 {
+        for iz in 0..f.n {
+            for ix in 0..f.n {
+                let i = iz * f.n + ix
+                if ix + 1u64 < f.n {
+                    snow_slump(f, mut delta, i, i + 1u64,
+                        diff)
+                }
+                if iz + 1u64 < f.n {
+                    snow_slump(f, mut delta, i, i + f.n,
+                        diff)
+                }
+            }
+        }
+    }
+    for i in 0..(f.n * f.n) {
+        f.depth[i] = clampf(f.depth[i] + delta[i], 0.0,
+            SNOW_DEPTH_MAX)
+    }
+}
+
+// One sim step: accumulation, melt, drift, footprint ageing,
+// cleared-path refill. rate/melt are field fields so weather
+// systems just set them; dt in seconds (game-time, so a storm
+// can run accelerated accumulation honestly).
+pub fn snow_step(mut f: SnowField, dt: f64) {
+    if dt <= 0.0 { return }
+    f.time = f.time + dt
+    let fill = clampf(dt * (0.004 + f.rate * 6.0), 0.0, 0.5)
+    for i in 0..(f.n * f.n) {
+        // Cleared ground re-whitens slower (packed, salted,
+        // trampled); obstacle tops shed most of what lands.
+        let gain = f.rate * dt * (1.0 - 0.85 * f.cleared[i])
+            * (1.0 - 0.5 * f.obstacle[i])
+        f.depth[i] = clampf(f.depth[i] + gain - f.melt * dt,
+            0.0, SNOW_DEPTH_MAX)
+        f.indent[i] = f.indent[i] * (1.0 - fill)
+        if f.rate > 0.0 {
+            f.cleared[i] = clampf(f.cleared[i]
+                - f.rate * dt * 1.5, 0.0, 1.0)
+        }
+    }
+    snow_drift(mut f, dt)
+    let i: u64 = 0
+    while i < f.prints.len() {
+        f.prints[i].age = f.prints[i].age + dt
+        if f.prints[i].age >= f.prints[i].life {
+            let last = f.prints.len() - 1u64
+            f.prints[i] = f.prints[last]
+            let _p = try f.prints.pop()
+            continue
+        }
+        i = i + 1u64
+    }
+}
+
+// Clearing interaction hook: shovel / plough / trample brush
+// along a segment (a point brush is a degenerate segment).
+// Writes the cleared mask, removes depth, banks the removed
+// snow on the rim. Returns m^3 moved (effort / sound hook).
+// One pass over distance-to-segment: stamping overlapping
+// point brushes along a path banked snow back onto the
+// already-cleared path behind the brush and re-counted it.
+fn snow_clear_brush(mut f: SnowField, x0: f64, z0: f64,
+    x1: f64, z1: f64, radius: f64, strength: f64) -> f64 {
+    if radius <= 0.0 || strength <= 0.0 { return 0.0 }
+    let step = f.size / (f.n - 1u64).to_f64()
+    let cell_area = step * step
+    // Bank width at least ~2 cells: a narrower annulus can
+    // fall between grid rows, and the bank vanishes.
+    let rim_w = std.num.max(radius, step * 2.0)
+    let dx = x1 - x0
+    let dz = z1 - z0
+    let len2 = dx * dx + dz * dz
+    let removed: f64 = 0.0
+    let rim_weight: f64 = 0.0
+    for iz in 0..f.n {
+        for ix in 0..f.n {
+            let cx = -f.size * 0.5 + ix.to_f64() * step
+            let cz = -f.size * 0.5 + iz.to_f64() * step
+            let t = if len2 > 0.0 {
+                clampf(((cx - x0) * dx + (cz - z0) * dz)
+                    / len2, 0.0, 1.0)
+            } else { 0.0 }
+            let px = cx - (x0 + dx * t)
+            let pz = cz - (z0 + dz * t)
+            let d = (px * px + pz * pz).sqrt()
+            let i = iz * f.n + ix
+            if d < radius {
+                let k = clampf(strength
+                    * (1.0 - 0.35 * d / radius), 0.0, 1.0)
+                removed = removed + f.depth[i] * k * cell_area
+                f.depth[i] = f.depth[i] * (1.0 - k)
+                if k > f.cleared[i] { f.cleared[i] = k }
+                f.indent[i] = f.indent[i] * (1.0 - k)
+            } else if d < radius + rim_w {
+                // Weight by falloff and by how uncleared the
+                // cell is: banking onto cleared ground just
+                // refills the path being cleared.
+                rim_weight = rim_weight
+                    + (1.0 - (d - radius) / rim_w)
+                    * (1.0 - f.cleared[i])
+            }
+        }
+    }
+    if removed > 0.0 && rim_weight > 0.0 {
+        // Normalised by total rim weight, so the banked
+        // volume equals the removed volume (the old
+        // per-cell average times falloff lost ~half).
+        for iz in 0..f.n {
+            for ix in 0..f.n {
+                let cx = -f.size * 0.5 + ix.to_f64() * step
+                let cz = -f.size * 0.5 + iz.to_f64() * step
+                let t = if len2 > 0.0 {
+                    clampf(((cx - x0) * dx
+                        + (cz - z0) * dz) / len2, 0.0, 1.0)
+                } else { 0.0 }
+                let px = cx - (x0 + dx * t)
+                let pz = cz - (z0 + dz * t)
+                let d = (px * px + pz * pz).sqrt()
+                if d >= radius && d < radius + rim_w {
+                    let i = iz * f.n + ix
+                    let w = (1.0 - (d - radius) / rim_w)
+                        * (1.0 - f.cleared[i])
+                    if w > 0.0 {
+                        f.depth[i] = clampf(f.depth[i]
+                            + removed * w
+                            / (rim_weight * cell_area),
+                            0.0, SNOW_DEPTH_MAX)
+                    }
+                }
+            }
+        }
+    }
+    f.cleared_total = f.cleared_total + removed
+    removed
+}
+
+pub fn snow_clear(mut f: SnowField, x: f64, z: f64,
+    radius: f64, strength: f64) -> f64 {
+    snow_clear_brush(mut f, x, z, x, z, radius, strength)
+}
+
+// Cleared path along a segment (plough line, shovelled walk).
+pub fn snow_clear_path(mut f: SnowField, x0: f64, z0: f64,
+    x1: f64, z1: f64, radius: f64, strength: f64) -> f64 {
+    snow_clear_brush(mut f, x0, z0, x1, z1, radius,
+        strength)
+}
+
+// One footprint: decal record + indent stamped into the grid
+// (ellipse along facing). Strength scales with snow depth:
+// no print on cleared/hard ground.
+pub fn snow_footprint(mut f: SnowField, x: f64, z: f64,
+    yaw: f64, side: f64, weight: f64) -> f64 {
+    let depth = snow_depth_at(f, x, z)
+    let cleared = snow_cleared_at(f, x, z)
+    let strength = clampf(weight
+        * clampf(depth / 0.10, 0.0, 1.0)
+        * (1.0 - cleared), 0.0, 1.0)
+    if strength < 0.03 { return 0.0 }
+    let print = Footprint {
+        x: x, z: z, yaw: yaw, side: side, age: 0.0,
+        life: 240.0, strength: strength,
+    }
+    if f.prints.len() < SNOW_PRINT_MAX {
+        f.prints.push(print)
+    } else {
+        f.prints[f.print_head] = print
+        f.print_head = (f.print_head + 1u64) % SNOW_PRINT_MAX
+    }
+    // Stamp indent: boot ellipse 0.30 x 0.13 m, toe deeper,
+    // widened to grid scale on coarse fields: a stamp
+    // smaller than the cell spacing can fall entirely
+    // between nodes and leave no indent at all. The decal
+    // record keeps true boot size for rendering.
+    let step = f.size / (f.n - 1u64).to_f64()
+    let hl = std.num.max(0.16, step)
+    let hw = std.num.max(0.075, step * 0.85)
+    let fx = yaw.sin()
+    let fz = yaw.cos()
+    let rx = fz
+    let rz = -fx
+    for iz in 0..f.n {
+        for ix in 0..f.n {
+            let cx = -f.size * 0.5 + ix.to_f64() * step
+            let cz = -f.size * 0.5 + iz.to_f64() * step
+            let dx = cx - x
+            let dz = cz - z
+            if dx * dx + dz * dz > hl * hl { continue }
+            let along = dx * fx + dz * fz
+            let across = dx * rx + dz * rz
+            let e = (along / hl) * (along / hl)
+                + (across / hw) * (across / hw)
+            if e < 1.0 {
+                let i = iz * f.n + ix
+                let toe = 0.75 + 0.45 * clampf(along / hl,
+                    -1.0, 1.0)
+                let k = strength * (1.0 - e) * toe
+                if k > f.indent[i] { f.indent[i] = k }
+                f.depth[i] = f.depth[i] * (1.0 - 0.35 * k)
+            }
+        }
+    }
+    strength
+}
+
+// Alternating trail step: lateral offset from body centre.
+// Caller owns stride timing (anim footfall events).
+pub fn snow_walk_step(mut f: SnowField, x: f64, z: f64,
+    yaw: f64, side: f64, weight: f64) -> f64 {
+    let rx = yaw.cos()
+    let rz = -yaw.sin()
+    snow_footprint(mut f, x + rx * side * 0.11,
+        z + rz * side * 0.11, yaw, side, weight)
+}
+
+// ---- ground mesh ------------------------------------------------
+
+fn snow_vertex(f: SnowField, ix: u64, iz: u64) -> (V3, Col) {
+    let step = f.size / (f.n - 1u64).to_f64()
+    let x = -f.size * 0.5 + ix.to_f64() * step
+    let z = -f.size * 0.5 + iz.to_f64() * step
+    let i = iz * f.n + ix
+    let depth = f.depth[i]
+    let cleared = f.cleared[i]
+    let indent = f.indent[i]
+    let y = f.base[i] + depth * 0.55
+        - indent * 0.035 * (1.0 - cleared)
+    // Slope shading from base+depth gradient.
+    let xm = if ix == 0u64 { ix } else { ix - 1u64 }
+    let xp = std.num.min(ix + 1u64, f.n - 1u64)
+    let zm = if iz == 0u64 { iz } else { iz - 1u64 }
+    let zp = std.num.min(iz + 1u64, f.n - 1u64)
+    let n = f.n
+    let dhx = ((f.base[iz * n + xp] + f.depth[iz * n + xp])
+        - (f.base[iz * n + xm] + f.depth[iz * n + xm]))
+        / (step * 2.0)
+    let dhz = ((f.base[zp * n + ix] + f.depth[zp * n + ix])
+        - (f.base[zm * n + ix] + f.depth[zm * n + ix]))
+        / (step * 2.0)
+    let normal = vnorm(v3(-dhx, 1.0, -dhz))
+    // Albedo: earth -> snow by cover; cleared shows packed
+    // grey-brown; indent reads blue-shadowed (sky-lit hollow).
+    let earth = col(0.17, 0.14, 0.11)
+    let packed = col(0.38, 0.36, 0.34)
+    let snow_c = col(0.84, 0.88, 0.99)
+    let cover = clampf(depth / 0.055, 0.0, 1.0)
+        * (1.0 - cleared * 0.92)
+    let ground = clerp(earth, packed, cleared)
+    let albedo = clerp(ground, snow_c, cover)
+    let hollow = col(0.42, 0.50, 0.68)
+    let albedo2 = clerp(albedo, hollow,
+        clampf(indent * 0.85, 0.0, 0.85) * cover)
+    // Sparkle: sparse deterministic glints on fresh snow.
+    let glint = if cover > 0.7
+        && snow_hash(77u64, ix.to_i64(), iz.to_i64()) > 0.985 {
+        1.35 } else { 1.0 }
+    (v3(x, y, z), cscale(shade(normal, albedo2), glint))
+}
+
+// Ground tris at grid stride (1 = full). Footprint decals are
+// in the indent shading; print records also emit a darker
+// boot quad so trails read at stride > 1 / far LOD.
+pub fn snow_ground_tris(f: SnowField, mut tris: Vec<Tri>,
+    stride: u64, print_decals: bool) -> u64 {
+    let emitted: u64 = 0
+    let s = std.num.max(stride, 1u64)
+    let gz: u64 = 0
+    while gz + s < f.n {
+        let gx: u64 = 0
+        while gx + s < f.n {
+            let (a, ca) = snow_vertex(f, gx, gz)
+            let (b, cb) = snow_vertex(f, gx + s, gz)
+            let (c, cc) = snow_vertex(f, gx + s, gz + s)
+            let (d, cd) = snow_vertex(f, gx, gz + s)
+            tris.push(Tri { a: a, b: c, c: b,
+                ca: ca, cb: cc, cc: cb })
+            tris.push(Tri { a: a, b: d, c: c,
+                ca: ca, cb: cd, cc: cc })
+            emitted = emitted + 2u64
+            gx = gx + s
+        }
+        gz = gz + s
+    }
+    if print_decals {
+        for p in f.prints {
+            let fade = clampf(1.0 - p.age / p.life, 0.0, 1.0)
+            let k = p.strength * fade
+            if k < 0.04 { continue }
+            let fx = p.yaw.sin()
+            let fz = p.yaw.cos()
+            let rx = fz
+            let rz = -fx
+            let y = snow_surface_y(f, p.x, p.z) + 0.006
+            let hl = 0.15
+            let hw = 0.06
+            let corners = [
+                v3(p.x - fx * hl - rx * hw, y,
+                    p.z - fz * hl - rz * hw),
+                v3(p.x - fx * hl + rx * hw, y,
+                    p.z - fz * hl + rz * hw),
+                v3(p.x + fx * hl + rx * hw, y,
+                    p.z + fz * hl + rz * hw),
+                v3(p.x + fx * hl - rx * hw, y,
+                    p.z + fz * hl - rz * hw),
+            ]
+            // Toe darker than heel; fades into the snow colour
+            // as the print fills (no alpha in Tri stream).
+            let heel = clerp(col(0.80, 0.85, 0.97),
+                col(0.50, 0.57, 0.74), k)
+            let toe = clerp(col(0.80, 0.85, 0.97),
+                col(0.36, 0.44, 0.62), k)
+            let cols = [heel, heel, toe, toe]
+            tris.push(Tri { a: corners[0u64], b: corners[2u64],
+                c: corners[1u64], ca: cols[0u64],
+                cb: cols[2u64], cc: cols[1u64] })
+            tris.push(Tri { a: corners[0u64], b: corners[3u64],
+                c: corners[2u64], ca: cols[0u64],
+                cb: cols[3u64], cc: cols[2u64] })
+            emitted = emitted + 2u64
+        }
+    }
+    emitted
+}
+
+// ---- snowfall ---------------------------------------------------
+
+pub struct Snowfall {
+    pos: Vec<V3>
+    phase: Vec<f64>   // sway phase per flake
+    size: Vec<f64>    // billboard half-size, metres
+    extent: f64       // box half-edge around centre, metres
+    height: f64       // box height above centre
+    fall: f64         // terminal fall speed m/s
+    rng: u64
+}
+
+pub fn snowfall_new(count: u64, centre: V3, extent: f64,
+    height: f64, seed: u64) -> Snowfall {
+    let s = Snowfall {
+        pos: Vec.new<V3>(), phase: Vec.new<f64>(),
+        size: Vec.new<f64>(), extent: extent, height: height,
+        fall: 0.85, rng: seed,
+    }
+    for _i in 0..count {
+        let x = centre.x + (snow_rand(mut s.rng) * 2.0 - 1.0)
+            * extent
+        let y = centre.y + snow_rand(mut s.rng) * height
+        let z = centre.z + (snow_rand(mut s.rng) * 2.0 - 1.0)
+            * extent
+        s.pos.push(v3(x, y, z))
+        s.phase.push(snow_rand(mut s.rng) * 6.283185307)
+        s.size.push(0.008 + snow_rand(mut s.rng) * 0.016)
+    }
+    s
+}
+
+// Flakes fall at terminal speed, sway, ride the wind, and
+// wrap inside the box around `centre` (camera-following volume,
+// count constant: no spawn/die churn).
+pub fn snowfall_step(mut s: Snowfall, dt: f64, centre: V3,
+    wind: V3, time: f64) {
+    for i in 0..s.pos.len() {
+        let p = s.pos[i]
+        let sway = (time * 1.7 + s.phase[i]).sin() * 0.35
+        let sway_z = (time * 1.3 + s.phase[i] * 1.7).cos()
+            * 0.25
+        let nx = p.x + (wind.x + sway) * dt
+        let ny = p.y - s.fall * dt
+            * (0.75 + s.size[i] * 12.0)
+        let nz = p.z + (wind.z + sway_z) * dt
+        // Wrap each axis into the box.
+        let wx = centre.x + wrap_rel(nx - centre.x, s.extent)
+        let wz = centre.z + wrap_rel(nz - centre.z, s.extent)
+        let wy = if ny < centre.y {
+            centre.y + s.height
+                - (centre.y - ny) % s.height
+        } else if ny > centre.y + s.height {
+            centre.y + (ny - centre.y) % s.height
+        } else { ny }
+        s.pos[i] = v3(wx, wy, wz)
+    }
+}
+
+fn wrap_rel(v: f64, extent: f64) -> f64 {
+    let span = extent * 2.0
+    let r = (v + extent) % span
+    (if r < 0.0 { r + span } else { r }) - extent
+}
+
+// Billboard flakes; colour fades toward sky with distance
+// (Tri stream has no alpha, distance fade is the contract).
+pub fn snowfall_emit_tris(s: Snowfall, eye: V3, sky: Col,
+    mut tris: Vec<Tri>) -> u64 {
+    let emitted: u64 = 0
+    for i in 0..s.pos.len() {
+        let p = s.pos[i]
+        let dist = vlen(vsub(p, eye))
+        if dist < 0.25 { continue }
+        let fwd = vnorm(vsub(eye, p))
+        let right_raw = vcross(v3(0.0, 1.0, 0.0), fwd)
+        let right = if vlen(right_raw) < 0.01 {
+            v3(1.0, 0.0, 0.0) } else { vnorm(right_raw) }
+        let up = vcross(fwd, right)
+        let fade = clampf(1.0 - dist / (s.extent * 1.6),
+            0.0, 1.0)
+        let c = clerp(sky, col(1.05, 1.07, 1.12), fade)
+        let sz = s.size[i]
+        let a = vadd(p, vadd(vscale(right, -sz),
+            vscale(up, -sz)))
+        let b = vadd(p, vadd(vscale(right, sz),
+            vscale(up, -sz)))
+        let cc = vadd(p, vadd(vscale(right, sz),
+            vscale(up, sz)))
+        let d = vadd(p, vadd(vscale(right, -sz),
+            vscale(up, sz)))
+        tris.push(Tri { a: a, b: b, c: cc, ca: c, cb: c,
+            cc: c })
+        tris.push(Tri { a: a, b: cc, c: d, ca: c, cb: c,
+            cc: c })
+        emitted = emitted + 2u64
+    }
+    emitted
+}
+
+// ---- breath -----------------------------------------------------
+
+pub struct Breath {
+    pos: Vec<V3>
+    vel: Vec<V3>
+    size: Vec<f64>
+    life: Vec<f64>
+    life0: Vec<f64>
+    timer: f64       // breath cycle clock
+    acc: f64         // puff spawn accumulator
+    rng: u64
+    emitted: u64
+}
+
+pub fn breath_new(seed: u64) -> Breath {
+    Breath {
+        pos: Vec.new<V3>(), vel: Vec.new<V3>(),
+        size: Vec.new<f64>(), life: Vec.new<f64>(),
+        life0: Vec.new<f64>(), timer: 0.0, acc: 0.0,
+        rng: seed, emitted: 0u64,
+    }
+}
+
+// Exhale puffs in cold air. exertion 0..1 shortens the cycle
+// and strengthens the jet; above ~8 C breath is invisible.
+// Returns puffs spawned this step.
+pub fn breath_step(mut b: Breath, dt: f64, mouth: V3,
+    dir: V3, wind: V3, temp_c: f64, exertion: f64) -> u64 {
+    let spawned: u64 = 0
+    let period = lerpf(4.2, 1.6, clampf(exertion, 0.0, 1.0))
+    b.timer = b.timer + dt
+    if b.timer >= period { b.timer = b.timer - period }
+    let exhaling = b.timer < period * 0.32
+    if exhaling && temp_c < 8.0 {
+        // Colder = denser visible plume.
+        let density = clampf((8.0 - temp_c) / 18.0, 0.15, 1.0)
+        b.acc = b.acc + dt * 26.0 * density
+            * (0.6 + exertion)
+        let n = b.acc.floor().to_u64()
+        b.acc = b.acc - n.to_f64()
+        let jet = vnorm(dir)
+        for _i in 0..n {
+            if b.pos.len() >= 256u64 { break }
+            let spread = v3(
+                (snow_rand(mut b.rng) - 0.5) * 0.14,
+                (snow_rand(mut b.rng) - 0.5) * 0.10,
+                (snow_rand(mut b.rng) - 0.5) * 0.14)
+            let speed = 0.55 + exertion * 0.9
+                + snow_rand(mut b.rng) * 0.2
+            b.pos.push(vadd(mouth, vscale(spread, 0.3)))
+            b.vel.push(vadd(vscale(jet, speed), spread))
+            b.size.push(0.035 + snow_rand(mut b.rng) * 0.03)
+            let life = 0.9 + snow_rand(mut b.rng) * 0.7
+            b.life.push(life)
+            b.life0.push(life)
+            spawned = spawned + 1u64
+            b.emitted = b.emitted + 1u64
+        }
+    }
+    // Puffs expand, decelerate, rise slightly, ride wind.
+    let i: u64 = 0
+    while i < b.pos.len() {
+        b.life[i] = b.life[i] - dt
+        if b.life[i] <= 0.0 {
+            let last = b.pos.len() - 1u64
+            b.pos[i] = b.pos[last]
+            b.vel[i] = b.vel[last]
+            b.size[i] = b.size[last]
+            b.life[i] = b.life[last]
+            b.life0[i] = b.life0[last]
+            let _a = try b.pos.pop()
+            let _c = try b.vel.pop()
+            let _d = try b.size.pop()
+            let _e = try b.life.pop()
+            let _g = try b.life0.pop()
+            continue
+        }
+        let damp = clampf(1.0 - 1.6 * dt, 0.0, 1.0)
+        let v = b.vel[i]
+        b.vel[i] = v3(v.x * damp + wind.x * dt * 0.7,
+            v.y * damp + 0.10 * dt,
+            v.z * damp + wind.z * dt * 0.7)
+        b.pos[i] = vadd(b.pos[i], vscale(b.vel[i], dt))
+        b.size[i] = b.size[i] + dt * 0.16
+        i = i + 1u64
+    }
+    spawned
+}
+
+// Soft billboards: colour blends sky->pale by puff age curve
+// (bright core early, dissolving late; no alpha available).
+pub fn breath_emit_tris(b: Breath, eye: V3, sky: Col,
+    mut tris: Vec<Tri>) -> u64 {
+    let emitted: u64 = 0
+    for i in 0..b.pos.len() {
+        let p = b.pos[i]
+        let fwd = vnorm(vsub(eye, p))
+        let right_raw = vcross(v3(0.0, 1.0, 0.0), fwd)
+        let right = if vlen(right_raw) < 0.01 {
+            v3(1.0, 0.0, 0.0) } else { vnorm(right_raw) }
+        let up = vcross(fwd, right)
+        let t = clampf(1.0 - b.life[i] / b.life0[i], 0.0, 1.0)
+        let alpha = (t * 3.14159265).sin()
+        let c = clerp(sky, col(0.92, 0.95, 1.02),
+            clampf(alpha * 0.85, 0.0, 1.0))
+        let sz = b.size[i]
+        let a = vadd(p, vadd(vscale(right, -sz),
+            vscale(up, -sz)))
+        let bb = vadd(p, vadd(vscale(right, sz),
+            vscale(up, -sz)))
+        let cc = vadd(p, vadd(vscale(right, sz),
+            vscale(up, sz)))
+        let d = vadd(p, vadd(vscale(right, -sz),
+            vscale(up, sz)))
+        tris.push(Tri { a: a, b: bb, c: cc, ca: c, cb: c,
+            cc: c })
+        tris.push(Tri { a: a, b: cc, c: d, ca: c, cb: c,
+            cc: c })
+        emitted = emitted + 2u64
+    }
+    emitted
+}
+
+// ---- demo scene (shot-snow) -------------------------------------
+
+// Night field: drift banked on a fence, cleared path, footprint
+// trail crossing it, pines with snow caps, warm lamp. Returns
+// tris + (prints, cleared m^3, mean depth).
+pub fn snow_demo_tris() -> (Vec<Tri>, u64, f64, f64) {
+    let f = snow_new(129u64, 44.0, 0.16)
+    f.wind = v3(2.2, 0.0, 0.5)
+    // Rolling base + varied starting depth.
+    let step = f.size / (f.n - 1u64).to_f64()
+    for iz in 0..f.n {
+        for ix in 0..f.n {
+            let x = -f.size * 0.5 + ix.to_f64() * step
+            let z = -f.size * 0.5 + iz.to_f64() * step
+            let i = iz * f.n + ix
+            f.base[i] = (x * 0.055).sin() * 0.55
+                + (z * 0.04).cos() * 0.45
+                + snow_hash(5u64, ix.to_i64() / 6i64,
+                    iz.to_i64() / 6i64) * 0.22
+            f.depth[i] = 0.11
+                + snow_hash(9u64, ix.to_i64() / 4i64,
+                    iz.to_i64() / 4i64) * 0.10
+        }
+    }
+    // Fence line across the wind: obstacle cells + posts/rails.
+    for k in 0..17u64 {
+        let x = -4.0 + k.to_f64() * 0.02
+        let z = -13.0 + k.to_f64() * 1.6
+        snow_set_obstacle(mut f, x, z, 1.1, 1.0)
+    }
+    // Let drift work (accelerated game-time, 40 min storm).
+    f.rate = 0.00004
+    for _s in 0..240u64 { snow_step(mut f, 10.0) }
+    f.rate = 0.0
+    // Cleared path crossing the field, then a footprint trail
+    // leaving it into deep snow toward the fence gap.
+    let moved = snow_clear_path(mut f, -16.0, 9.0, 15.0, -7.0,
+        0.85, 0.95)
+    let side: f64 = -1.0
+    for k in 0..26u64 {
+        let t = k.to_f64() / 25.0
+        let x = lerpf(2.0, -3.4, t)
+        let z = lerpf(1.6, -11.5, t)
+        let yaw_dx: f64 = -5.4
+        let yaw_dz: f64 = -13.1
+        let yaw = yaw_dx.atan2(yaw_dz)
+        let _s = snow_walk_step(mut f, x, z, yaw, side, 1.0)
+        side = -side
+    }
+    let tris = Vec.new<Tri>()
+    let _g = snow_ground_tris(f, mut tris, 1u64, true)
+    // Fence posts + rails, snow-capped.
+    for k in 0..17u64 {
+        let z = -13.0 + k.to_f64() * 1.6
+        let y = snow_surface_y(f, -4.0, z)
+        push_box(mut tris, -4.0, y - 0.15, z, 0.14, 1.15,
+            0.14, col(0.23, 0.16, 0.11))
+        push_box(mut tris, -4.0, y + 0.98, z, 0.20, 0.07,
+            0.20, col(0.88, 0.91, 1.0))
+    }
+    for k in 0..16u64 {
+        let z = -12.2 + k.to_f64() * 1.6
+        let y = snow_surface_y(f, -4.0, z)
+        push_box(mut tris, -4.0, y + 0.62, z, 0.06, 0.16,
+            1.62, col(0.27, 0.19, 0.13))
+        push_box(mut tris, -4.0, y + 0.24, z, 0.06, 0.16,
+            1.62, col(0.25, 0.17, 0.12))
+    }
+    // Pines with snow-loaded branches (dark cone + pale cone).
+    let pine_x = [-11.0f64, -8.5, 9.0, 13.0, 6.5, -14.0,
+        16.0, -6.0]
+    let pine_z = [-8.0f64, 5.0, -11.0, 3.0, 10.5, -2.0,
+        -4.0, -15.0]
+    let pine_s = [1.15f64, 0.9, 1.3, 1.0, 0.8, 1.25, 0.85,
+        1.0]
+    for pi in 0..8u64 {
+        let px = pine_x[pi]
+        let pz = pine_z[pi]
+        let ps = pine_s[pi]
+        let y = snow_surface_y(f, px, pz)
+        push_box(mut tris, px, y - 0.1, pz, 0.32, 1.6 * ps,
+            0.32, col(0.20, 0.13, 0.09))
+        push_cone(mut tris, px, y + 1.0 * ps, pz,
+            1.9 * ps, 4.6 * ps, col(0.05, 0.14, 0.10))
+        push_cone(mut tris, px, y + 2.5 * ps, pz,
+            1.25 * ps, 3.1 * ps, col(0.55, 0.62, 0.78))
+        push_cone(mut tris, px, y + 4.1 * ps, pz,
+            0.55 * ps, 1.5 * ps, col(0.88, 0.91, 1.0))
+    }
+    // Lamp by the path: post + warm head (HDR colour > 1).
+    let ly = snow_surface_y(f, 3.2, 2.6)
+    push_box(mut tris, 3.2, ly, 2.6, 0.12, 2.6, 0.12,
+        col(0.10, 0.10, 0.11))
+    push_box(mut tris, 3.2, ly + 2.6, 2.6, 0.34, 0.34, 0.34,
+        col(2.6, 1.55, 0.62))
+    // Falling snow + breath plume near the trail head.
+    let centre = v3(0.0, 0.4, -2.0)
+    let fall = snowfall_new(2600u64, centre, 17.0, 11.0,
+        4242u64)
+    for _s in 0..90u64 {
+        snowfall_step(mut fall, 1.0 / 30.0, centre, f.wind,
+            _s.to_f64() / 30.0)
+    }
+    let eye = v3(7.5, 3.1, 12.5)
+    let _fl = snowfall_emit_tris(fall, eye,
+        col(0.05, 0.08, 0.16), mut tris)
+    let breath = breath_new(99u64)
+    let mouth = v3(2.0, snow_surface_y(f, 2.0, 1.6) + 1.62,
+        1.6)
+    for _s in 0..70u64 {
+        let _b = breath_step(mut breath, 1.0 / 30.0, mouth,
+            v3(-0.38, 0.02, -0.92), f.wind, -6.0, 0.35)
+    }
+    let _bt = breath_emit_tris(breath, eye,
+        col(0.05, 0.08, 0.16), mut tris)
+    let mean: f64 = 0.0
+    for i in 0..(f.n * f.n) { mean = mean + f.depth[i] }
+    (tris, f.prints.len(), moved,
+        mean / (f.n * f.n).to_f64())
+}
+
+// ---- self test ----------------------------------------------------
+
+pub fn snow_self_test() -> (u64, u64, str) {
+    let passed: u64 = 0
+    let failed: u64 = 0
+    let log = ""
+    // Accumulation grows, caps, melt reverses; cleared ground
+    // re-whitens slower than open ground.
+    let f = snow_new(33u64, 20.0, 0.05)
+    f.wind = v3(0.0, 0.0, 0.0)
+    let _m = snow_clear(mut f, 5.0, 5.0, 2.0, 1.0)
+    f.rate = 0.001
+    for _s in 0..100u64 { snow_step(mut f, 1.0) }
+    let open_d = snow_depth_at(f, -6.0, -6.0)
+    let cleared_d = snow_depth_at(f, 5.0, 5.0)
+    if open_d > 0.14 && cleared_d < open_d * 0.5
+        && snow_cleared_at(f, 5.0, 5.0) > 0.5 {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+    log = "${log}accum-open=${open_d} cleared=${cleared_d} "
+    f.rate = 0.0
+    f.melt = 0.002
+    for _s in 0..100u64 { snow_step(mut f, 1.0) }
+    if snow_depth_at(f, -6.0, -6.0) < open_d - 0.1 {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+    // Clearing: mask set, depth cut, rim banked, volume > 0,
+    // speed factor recovers on the path.
+    let g = snow_new(65u64, 24.0, 0.22)
+    g.wind = v3(0.0, 0.0, 0.0)
+    let slow = snow_speed_factor(g, 0.0, 0.0)
+    let moved = snow_clear_path(mut g, -8.0, 0.0, 8.0, 0.0,
+        0.8, 0.95)
+    let path_d = snow_depth_at(g, 0.0, 0.0)
+    let rim_d = snow_depth_at(g, 0.0, 1.05)
+    if moved > 0.5 && path_d < 0.05 && rim_d > 0.24
+        && snow_cleared_at(g, 0.0, 0.0) > 0.8
+        && slow < 0.8 && snow_speed_factor(g, 0.0, 0.0) > 0.95 {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+    log = "${log}clear-m3=${moved} path=${path_d} rim=${rim_d} "
+    // Footprints: indent stamped, trail alternates, no print
+    // on cleared ground, indent fills under snowfall + time,
+    // records expire.
+    let h = snow_new(65u64, 24.0, 0.20)
+    h.wind = v3(0.0, 0.0, 0.0)
+    let _c = snow_clear(mut h, 6.0, 6.0, 1.5, 1.0)
+    let side: f64 = -1.0
+    for k in 0..12u64 {
+        let _s = snow_walk_step(mut h, 0.0,
+            -4.0 + k.to_f64() * 0.72, 0.0, side, 1.0)
+        side = -side
+    }
+    let on_cleared = snow_footprint(mut h, 6.0, 6.0, 0.0,
+        1.0, 1.0)
+    let indent0 = snow_indent_at(h, -0.11, -4.0)
+    if h.prints.len() == 12u64 && indent0 > 0.25
+        && on_cleared == 0.0 {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+    h.rate = 0.002
+    for _s in 0..60u64 { snow_step(mut h, 1.0) }
+    let indent1 = snow_indent_at(h, -0.11, -4.0)
+    if indent1 < indent0 * 0.55 {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+    log = "${log}indent=${indent0}->${indent1} prints=${h.prints.len()} "
+    for _s in 0..30u64 { snow_step(mut h, 10.0) }
+    if h.prints.len() == 0u64 {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+    // Drift: mass conserved, lee of obstacle piles deeper
+    // than windward, windward face scours.
+    let d = snow_new(65u64, 32.0, 0.20)
+    d.wind = v3(3.0, 0.0, 0.0)
+    for k in 0..21u64 {
+        snow_set_obstacle(mut d, 0.0,
+            -10.0 + k.to_f64() * 1.0, 0.8, 1.0)
+    }
+    let mass0: f64 = 0.0
+    for i in 0..(d.n * d.n) { mass0 = mass0 + d.depth[i] }
+    for _s in 0..600u64 { snow_step(mut d, 1.0) }
+    let mass1: f64 = 0.0
+    for i in 0..(d.n * d.n) { mass1 = mass1 + d.depth[i] }
+    let lee = snow_depth_at(d, 1.5, 0.0)
+    let windward = snow_depth_at(d, -2.5, 0.0)
+    if (mass1 - mass0).abs() < mass0 * 0.01
+        && lee > windward + 0.03 && lee > 0.21 {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+    log = "${log}drift-lee=${lee} windward=${windward} mass=${mass0}->${mass1} "
+    // Snowfall: count constant, stays in box, wind moves the
+    // centroid downwind, flakes emitted as billboards.
+    let centre = v3(0.0, 0.0, 0.0)
+    let fall = snowfall_new(4000u64, centre, 15.0, 10.0,
+        7u64)
+    let cx0: f64 = 0.0
+    for i in 0..fall.pos.len() { cx0 = cx0 + fall.pos[i].x }
+    for s in 0..120u64 {
+        snowfall_step(mut fall, 1.0 / 30.0, centre,
+            v3(2.0, 0.0, 0.0), s.to_f64() / 30.0)
+    }
+    let inside = true
+    let cx1: f64 = 0.0
+    for i in 0..fall.pos.len() {
+        cx1 = cx1 + fall.pos[i].x
+        if fall.pos[i].x.abs() > 15.01
+            || fall.pos[i].y < -0.01
+            || fall.pos[i].y > 10.01 { inside = false }
+    }
+    let tris = Vec.new<Tri>()
+    let emitted = snowfall_emit_tris(fall, v3(0.0, 1.6, 8.0),
+        col(0.05, 0.08, 0.16), mut tris)
+    if inside && fall.pos.len() == 4000u64
+        && emitted > 6000u64 && tris.len() == emitted {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+    log = "${log}flakes=${fall.pos.len()} cx=${cx0 / 4000.0}->${cx1 / 4000.0} "
+    // Breath: cold exhales spawn expanding puffs that die;
+    // warm air spawns none; exertion breathes more.
+    let breath = breath_new(3u64)
+    let mouth = v3(0.0, 1.6, 0.0)
+    let max_size: f64 = 0.0
+    for _s in 0..240u64 {
+        let _b = breath_step(mut breath, 1.0 / 30.0, mouth,
+            v3(0.0, 0.0, -1.0), v3(0.5, 0.0, 0.0), -8.0, 0.2)
+        for i in 0..breath.size.len() {
+            if breath.size[i] > max_size {
+                max_size = breath.size[i]
+            }
+        }
+    }
+    let cold_emitted = breath.emitted
+    let warm = breath_new(3u64)
+    for _s in 0..240u64 {
+        let _b = breath_step(mut warm, 1.0 / 30.0, mouth,
+            v3(0.0, 0.0, -1.0), v3(0.5, 0.0, 0.0), 18.0, 0.2)
+    }
+    if cold_emitted > 40u64 && warm.emitted == 0u64
+        && max_size > 0.09 && breath.pos.len() < 120u64 {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+    log = "${log}breath=${cold_emitted} warm=${warm.emitted} max-size=${max_size} "
+    // Ground mesh: stride counts, cleared vertex darker than
+    // snow vertex, surface height follows depth.
+    let m = snow_new(33u64, 16.0, 0.18)
+    m.wind = v3(0.0, 0.0, 0.0)
+    let _c2 = snow_clear(mut m, 0.0, 0.0, 2.0, 1.0)
+    let gtris = Vec.new<Tri>()
+    let gemitted = snow_ground_tris(m, mut gtris, 2u64, true)
+    let (_pv, snow_col) = snow_vertex(m, 2u64, 2u64)
+    let (_cv, clear_col) = snow_vertex(m, 16u64, 16u64)
+    if gemitted == 512u64 && gtris.len() == gemitted
+        && clear_col.r < snow_col.r * 0.7
+        && snow_surface_y(m, -7.0, -7.0) > 0.05
+        && snow_surface_y(m, 0.0, 0.0)
+            < snow_surface_y(m, -7.0, -7.0) {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+    log = "${log}ground-tris=${gemitted} "
+    // Step cost census: 129x129 field + 4k flakes, 60 steps.
+    let big = snow_new(129u64, 64.0, 0.15)
+    big.rate = 0.0002
+    let t0 = std.perf.now_ns()
+    for _s in 0..60u64 { snow_step(mut big, 1.0 / 60.0) }
+    let step_ms = (std.perf.now_ns() - t0).to_f64()
+        / 60.0 / 1000000.0
+    log = "${log}step-129=${step_ms}ms "
+    (passed, failed, log)
+}
+
+test "snow accumulation footprints clearing drift breath" {
+    let (passed, failed, _log) = snow_self_test()
+    assert failed == 0u64
+    assert passed >= 9u64
+}

@@ -123,7 +123,7 @@ pub struct WlShared {
     keymap_fd: i32
     // Input accumulation.
     held: u64          // WL_HELD_* bits
-    action_edges: u64  // action_latch indices 0..9, pending
+    action_edges: u64  // action_latch indices 0..10, pending
     action_held: u64   // action keys currently down (debounce)
     mouse_dx: f64
     mouse_dy: f64
@@ -180,6 +180,13 @@ pub fn wl_action_index(code: u32) -> u64 {
     if code == 1u32 { return 7u64 }
     if code == 16u32 { return 8u64 }
     if code == 34u32 { return 9u64 } // G fly
+    if code == 19u32 { return 10u64 } // R reload
+    if code >= 2u32 && code <= 6u32 {
+        return 9u64 + code.to_u64() // 1-5 hotbar -> 11-15
+    }
+    if code == 22u32 { return 16u64 } // U use item
+    if code == 45u32 { return 17u64 } // X drop
+    if code == 20u32 { return 18u64 } // T give
     99u64
 }
 
@@ -1146,6 +1153,23 @@ pub fn wayland_poll(mut wl: WlWindow, mut input: WinInput)
     if s.action_edges & 256u64 != 0u64 { input.quit = true }
     if s.action_edges & 512u64 != 0u64 {
         input.toggle_fly = true
+    }
+    if s.action_edges & 1024u64 != 0u64 {
+        input.reload = true
+    }
+    for slot in 0..5u64 {
+        if s.action_edges & (2048u64 << slot.to_u32()) != 0u64 {
+            input.hotbar = slot + 1u64
+        }
+    }
+    if s.action_edges & 65536u64 != 0u64 {
+        input.use_item = true
+    }
+    if s.action_edges & 131072u64 != 0u64 {
+        input.drop_item = true
+    }
+    if s.action_edges & 262144u64 != 0u64 {
+        input.give_item = true
     }
     if s.closed { input.quit = true }
     input.mouse_dx = input.mouse_dx + s.mouse_dx

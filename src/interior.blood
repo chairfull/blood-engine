@@ -1,0 +1,1016 @@
+// Interiors: portal rooms in a real building shell
+// (docs/INTERIORS.md). One generic demo house: exterior walls
+// with a hinged front door and glazed windows, three furnished
+// rooms (living / kitchen / bedroom) joined by door-gap
+// portals, interior lamps as clustered point/spot lights, a
+// resident NPC who lives there (waypoint routine through the
+// portals), and portal-graph occlusion culling: from the
+// kitchen the bedroom's props are not drawn, from far outside
+// no interior is drawn at all. Entering is seamless -- same
+// world, same step, door swings open as you approach, no load,
+// no teleport, no separate interior scene. Walls, glass and
+// furniture are AABB colliders fed to the same push-out the
+// town boxes use, so the player capsule and the resident both
+// respect them. Everything is data (rooms/portals/props), so a
+// game authors its own house by building the same structs.
+namespace atrium
+
+pub const ROOM_OUTSIDE: u64 = 0
+pub const ROOM_LIVING: u64 = 1
+pub const ROOM_KITCHEN: u64 = 2
+pub const ROOM_BEDROOM: u64 = 3
+
+pub const PORTAL_DOOR: u64 = 0   // passable, hinged panel
+pub const PORTAL_GAP: u64 = 1    // passable interior opening
+pub const PORTAL_WINDOW: u64 = 2 // sight/light only, glazed
+
+pub const PROP_SOFA: u64 = 0
+pub const PROP_TABLE: u64 = 1
+pub const PROP_CHAIR: u64 = 2
+pub const PROP_RUG: u64 = 3
+pub const PROP_SHELF: u64 = 4
+pub const PROP_COUNTER: u64 = 5
+pub const PROP_STOVE: u64 = 6
+pub const PROP_FRIDGE: u64 = 7
+pub const PROP_BED: u64 = 8
+pub const PROP_WARDROBE: u64 = 9
+pub const PROP_DESK: u64 = 10
+pub const PROP_LAMP_FLOOR: u64 = 11
+pub const PROP_LAMP_CEIL: u64 = 12
+pub const PROP_PLANT: u64 = 13
+pub const PROP_FIREPLACE: u64 = 14
+pub const PROP_CRATE: u64 = 15
+
+pub struct HouseRoom {
+    id: u64
+    name: str
+    min: V3 // world, floor level
+    max: V3 // world, ceiling level
+}
+
+pub struct Portal {
+    a: u64
+    b: u64
+    kind: u64 // PORTAL_*
+    centre: V3
+    width: f64
+    height: f64
+}
+
+pub struct HouseProp {
+    kind: u64 // PROP_*
+    room: u64
+    centre: V3 // world, centre of footprint at floor
+    size: V3   // footprint x/z, height y
+    color: Col
+    collider: bool
+}
+
+pub struct WallSeg {
+    min: V3
+    max: V3
+    color: Col
+}
+
+pub struct House {
+    origin: V3 // footprint centre, y ignored
+    floor_y: f64
+    rooms: Vec<HouseRoom>
+    portals: Vec<Portal>
+    props: Vec<HouseProp>
+    door_open: f64 // 0 shut .. 1 swung in
+    lamps_on: bool
+    player_room: u64
+    entries: u64     // outside -> inside crossings
+    transitions: u64 // any room change
+    // Resident: lives here, routine through the portals.
+    resident_pos: V3
+    resident_yaw: f64 // pawn frame: fwd = (sin, -cos)
+    resident_room: u64
+    resident_wp: u64
+    resident_wait: f64
+    resident_dist: f64
+    resident_rooms_seen: u64 // bitmask of rooms visited
+    ticks: u64
+}
+
+pub fn house_room_name(id: u64) -> str {
+    if id == ROOM_LIVING { "living" }
+    else if id == ROOM_KITCHEN { "kitchen" }
+    else if id == ROOM_BEDROOM { "bedroom" }
+    else { "outside" }
+}
+
+fn house_local(h: House, x: f64, y: f64, z: f64) -> V3 {
+    v3(h.origin.x + x, h.floor_y + y, h.origin.z + z)
+}
+
+// Demo house, 12 x 9 m, front (+Z) door into the living room,
+// kitchen back-east, bedroom front-east. Origin is footprint
+// centre; floor_y is the slab top the player stands on.
+pub fn house_demo(origin: V3, floor_y: f64) -> House {
+    let h = House {
+        origin: origin, floor_y: floor_y,
+        rooms: Vec.new<HouseRoom>(),
+        portals: Vec.new<Portal>(),
+        props: Vec.new<HouseProp>(),
+        door_open: 0.0, lamps_on: true,
+        player_room: ROOM_OUTSIDE,
+        entries: 0u64, transitions: 0u64,
+        resident_pos: v3(origin.x - 3.0, floor_y,
+            origin.z + 1.5),
+        resident_yaw: 3.14159265,
+        resident_room: ROOM_LIVING,
+        resident_wp: 0u64, resident_wait: 2.0,
+        resident_dist: 0.0,
+        resident_rooms_seen: 2u64, // living bit
+        ticks: 0u64,
+    }
+    // Rooms (local bounds; living west, kitchen/bedroom east).
+    h.rooms.push(HouseRoom { id: ROOM_LIVING,
+        name: "living".clone(),
+        min: house_local(h, -6.0, 0.0, -4.5),
+        max: house_local(h, 0.5, 3.2, 4.5) })
+    h.rooms.push(HouseRoom { id: ROOM_KITCHEN,
+        name: "kitchen".clone(),
+        min: house_local(h, 0.5, 0.0, -4.5),
+        max: house_local(h, 6.0, 3.2, 0.5) })
+    h.rooms.push(HouseRoom { id: ROOM_BEDROOM,
+        name: "bedroom".clone(),
+        min: house_local(h, 0.5, 0.0, 0.5),
+        max: house_local(h, 6.0, 3.2, 4.5) })
+    // Portals: front door, two interior gaps, windows.
+    h.portals.push(Portal { a: ROOM_OUTSIDE, b: ROOM_LIVING,
+        kind: PORTAL_DOOR,
+        centre: house_local(h, -3.0, 1.05, 4.5),
+        width: 1.1, height: 2.15 })
+    h.portals.push(Portal { a: ROOM_LIVING, b: ROOM_KITCHEN,
+        kind: PORTAL_GAP,
+        centre: house_local(h, 0.5, 1.05, -1.5),
+        width: 1.0, height: 2.1 })
+    h.portals.push(Portal { a: ROOM_LIVING, b: ROOM_BEDROOM,
+        kind: PORTAL_GAP,
+        centre: house_local(h, 0.5, 1.05, 2.5),
+        width: 1.0, height: 2.1 })
+    for w in [
+        // (room, x, z) window centres on each facade.
+        (ROOM_LIVING, -4.55f64, 4.5f64), (ROOM_BEDROOM, 3.3f64, 4.5f64),
+        (ROOM_LIVING, -3.9f64, -4.5f64), (ROOM_KITCHEN, 3.3f64, -4.5f64),
+    ] {
+        h.portals.push(Portal { a: ROOM_OUTSIDE, b: w.0,
+            kind: PORTAL_WINDOW,
+            centre: house_local(h, w.1, 1.65, w.2),
+            width: 1.6, height: 1.3 })
+    }
+    // Furniture / props, per room. centre = footprint centre.
+    let wood = col(0.42, 0.28, 0.16)
+    let dark_wood = col(0.30, 0.19, 0.11)
+    // Living.
+    house_prop(mut h, PROP_RUG, ROOM_LIVING, -3.0, 0.4,
+        3.6, 0.04, 2.6, col(0.45, 0.16, 0.14), false)
+    house_prop(mut h, PROP_SOFA, ROOM_LIVING, -3.0, -0.9,
+        2.4, 0.95, 1.0, col(0.20, 0.32, 0.38), true)
+    house_prop(mut h, PROP_TABLE, ROOM_LIVING, -3.0, 0.5,
+        1.3, 0.45, 0.7, wood, true)
+    house_prop(mut h, PROP_FIREPLACE, ROOM_LIVING, -5.55,
+        0.4, 0.7, 1.5, 1.8, col(0.38, 0.30, 0.28), true)
+    house_prop(mut h, PROP_SHELF, ROOM_LIVING, -1.2, -4.05,
+        1.8, 2.0, 0.45, dark_wood, true)
+    house_prop(mut h, PROP_CHAIR, ROOM_LIVING, -4.6, 2.2,
+        0.55, 0.95, 0.55, col(0.55, 0.36, 0.20), true)
+    house_prop(mut h, PROP_LAMP_FLOOR, ROOM_LIVING, -1.1,
+        -0.9, 0.4, 1.6, 0.4, col(0.25, 0.22, 0.20), true)
+    house_prop(mut h, PROP_LAMP_CEIL, ROOM_LIVING, -2.75,
+        0.0, 0.5, 0.35, 0.5, col(0.30, 0.28, 0.25), false)
+    house_prop(mut h, PROP_PLANT, ROOM_LIVING, -5.3, 3.7,
+        0.5, 1.1, 0.5, col(0.16, 0.38, 0.18), true)
+    house_prop(mut h, PROP_CRATE, ROOM_LIVING, -0.2, 3.9,
+        0.7, 0.7, 0.7, wood, true)
+    // Kitchen.
+    house_prop(mut h, PROP_COUNTER, ROOM_KITCHEN, 3.3, -4.0,
+        4.4, 0.95, 0.8, col(0.62, 0.60, 0.56), true)
+    house_prop(mut h, PROP_STOVE, ROOM_KITCHEN, 5.45, -2.6,
+        0.8, 0.95, 1.1, col(0.18, 0.18, 0.20), true)
+    house_prop(mut h, PROP_FRIDGE, ROOM_KITCHEN, 1.15, -4.0,
+        0.9, 1.9, 0.8, col(0.72, 0.74, 0.76), true)
+    house_prop(mut h, PROP_TABLE, ROOM_KITCHEN, 3.2, -1.2,
+        1.5, 0.78, 0.95, wood, true)
+    house_prop(mut h, PROP_CHAIR, ROOM_KITCHEN, 2.3, -0.35,
+        0.5, 0.95, 0.5, dark_wood, true)
+    house_prop(mut h, PROP_CHAIR, ROOM_KITCHEN, 4.1, -0.35,
+        0.5, 0.95, 0.5, dark_wood, true)
+    house_prop(mut h, PROP_LAMP_CEIL, ROOM_KITCHEN, 3.25,
+        -2.0, 0.5, 0.35, 0.5, col(0.30, 0.28, 0.25), false)
+    house_prop(mut h, PROP_RUG, ROOM_KITCHEN, 3.2, -2.6,
+        2.6, 0.04, 1.4, col(0.30, 0.34, 0.30), false)
+    // Bedroom.
+    house_prop(mut h, PROP_BED, ROOM_BEDROOM, 4.2, 2.6,
+        1.7, 0.75, 2.4, col(0.55, 0.62, 0.72), true)
+    house_prop(mut h, PROP_WARDROBE, ROOM_BEDROOM, 5.5, 0.95,
+        0.7, 2.2, 1.6, dark_wood, true)
+    house_prop(mut h, PROP_DESK, ROOM_BEDROOM, 1.6, 4.0,
+        1.5, 0.78, 0.65, wood, true)
+    house_prop(mut h, PROP_CHAIR, ROOM_BEDROOM, 2.75, 3.95,
+        0.5, 0.95, 0.5, dark_wood, true)
+    house_prop(mut h, PROP_LAMP_FLOOR, ROOM_BEDROOM, 5.35,
+        4.0, 0.4, 1.5, 0.4, col(0.25, 0.22, 0.20), true)
+    house_prop(mut h, PROP_RUG, ROOM_BEDROOM, 3.2, 2.4,
+        2.2, 0.04, 2.8, col(0.34, 0.28, 0.42), false)
+    house_prop(mut h, PROP_SHELF, ROOM_BEDROOM, 1.0, 1.1,
+        0.45, 1.8, 1.4, dark_wood, true)
+    h
+}
+
+fn house_prop(mut h: House, kind: u64, room: u64,
+    x: f64, z: f64, sx: f64, sy: f64, sz: f64,
+    color: Col, collider: bool) {
+    h.props.push(HouseProp { kind: kind, room: room,
+        centre: house_local(h, x, 0.0, z),
+        size: v3(sx, sy, sz), color: color,
+        collider: collider })
+}
+
+pub fn house_room_at(h: House, pos: V3) -> u64 {
+    for r in h.rooms {
+        if pos.x >= r.min.x && pos.x < r.max.x
+            && pos.z >= r.min.z && pos.z < r.max.z
+            && pos.y < r.max.y + 0.5 {
+            return r.id
+        }
+    }
+    ROOM_OUTSIDE
+}
+
+// Portal-graph visibility from an eye point: the eye's room
+// plus everything one portal away (door, gap or window).
+// From outside beyond 30 m the interior is culled whole --
+// shell + lit windows carry the read. This is the occlusion
+// set play draws props/resident from.
+pub fn house_visible_rooms(h: House, eye: V3) -> Vec<u64> {
+    let here = house_room_at(h, eye)
+    let vis = Vec.new<u64>()
+    vis.push(here)
+    if here == ROOM_OUTSIDE {
+        let dx = eye.x - h.origin.x
+        let dz = eye.z - h.origin.z
+        if dx * dx + dz * dz > 900.0 { return vis }
+    }
+    for p in h.portals {
+        let other = if p.a == here { p.b }
+            else if p.b == here { p.a }
+            else { 999u64 }
+        if other == 999u64 { continue }
+        let seen = false
+        for v in vis { if v == other { seen = true } }
+        if !seen { vis.push(other) }
+    }
+    vis
+}
+
+pub fn house_room_visible(vis: Vec<u64>, room: u64) -> bool {
+    for v in vis { if v == room { return true } }
+    false
+}
+
+// Wall segments: the single source for shell tris AND
+// colliders, so what you see is what blocks you. Openings
+// (door/windows/gaps) are simply absent segments; sills and
+// headers close the rest.
+pub fn house_wall_segments(h: House) -> Vec<WallSeg> {
+    let segs = Vec.new<WallSeg>()
+    let ext = col(0.72, 0.62, 0.48)   // warm plaster
+    let int_c = col(0.78, 0.72, 0.62)
+    let trim = col(0.36, 0.24, 0.15)
+    // Front wall z=4.5 (door x[-3.55,-2.45] h2.15, windows
+    // x[-5.35,-3.75] + x[2.5,4.1], y[1.0,2.3]).
+    house_seg(mut segs, h, -6.0, -5.35, 0.0, 3.2, 4.38, 4.62, ext)
+    house_seg(mut segs, h, -5.35, -3.75, 0.0, 1.0, 4.38, 4.62, ext)
+    house_seg(mut segs, h, -5.35, -3.75, 2.3, 3.2, 4.38, 4.62, ext)
+    house_seg(mut segs, h, -3.75, -3.55, 0.0, 3.2, 4.38, 4.62, ext)
+    house_seg(mut segs, h, -3.55, -2.45, 2.15, 3.2, 4.38, 4.62, ext)
+    house_seg(mut segs, h, -2.45, 2.5, 0.0, 3.2, 4.38, 4.62, ext)
+    house_seg(mut segs, h, 2.5, 4.1, 0.0, 1.0, 4.38, 4.62, ext)
+    house_seg(mut segs, h, 2.5, 4.1, 2.3, 3.2, 4.38, 4.62, ext)
+    house_seg(mut segs, h, 4.1, 6.0, 0.0, 3.2, 4.38, 4.62, ext)
+    // Back wall z=-4.5 (windows x[-4.7,-3.1], x[2.5,4.1]).
+    house_seg(mut segs, h, -6.0, -4.7, 0.0, 3.2, -4.62, -4.38, ext)
+    house_seg(mut segs, h, -4.7, -3.1, 0.0, 1.0, -4.62, -4.38, ext)
+    house_seg(mut segs, h, -4.7, -3.1, 2.3, 3.2, -4.62, -4.38, ext)
+    house_seg(mut segs, h, -3.1, 2.5, 0.0, 3.2, -4.62, -4.38, ext)
+    house_seg(mut segs, h, 2.5, 4.1, 0.0, 1.0, -4.62, -4.38, ext)
+    house_seg(mut segs, h, 2.5, 4.1, 2.3, 3.2, -4.62, -4.38, ext)
+    house_seg(mut segs, h, 4.1, 6.0, 0.0, 3.2, -4.62, -4.38, ext)
+    // West wall x=-6 (window z[-1.0,0.6]).
+    house_seg(mut segs, h, -6.12, -5.88, 0.0, 3.2, -4.5, -1.0, ext)
+    house_seg(mut segs, h, -6.12, -5.88, 0.0, 1.0, -1.0, 0.6, ext)
+    house_seg(mut segs, h, -6.12, -5.88, 2.3, 3.2, -1.0, 0.6, ext)
+    house_seg(mut segs, h, -6.12, -5.88, 0.0, 3.2, 0.6, 4.5, ext)
+    // East wall x=6 (windows z[-3.1,-1.5], z[1.7,3.3]).
+    house_seg(mut segs, h, 5.88, 6.12, 0.0, 3.2, -4.5, -3.1, ext)
+    house_seg(mut segs, h, 5.88, 6.12, 0.0, 1.0, -3.1, -1.5, ext)
+    house_seg(mut segs, h, 5.88, 6.12, 2.3, 3.2, -3.1, -1.5, ext)
+    house_seg(mut segs, h, 5.88, 6.12, 0.0, 3.2, -1.5, 1.7, ext)
+    house_seg(mut segs, h, 5.88, 6.12, 0.0, 1.0, 1.7, 3.3, ext)
+    house_seg(mut segs, h, 5.88, 6.12, 2.3, 3.2, 1.7, 3.3, ext)
+    house_seg(mut segs, h, 5.88, 6.12, 0.0, 3.2, 3.3, 4.5, ext)
+    // Partition x=0.5, gaps z[-2,-1] + z[2,3] h2.1.
+    house_seg(mut segs, h, 0.42, 0.58, 0.0, 3.2, -4.5, -2.0, int_c)
+    house_seg(mut segs, h, 0.42, 0.58, 2.1, 3.2, -2.0, -1.0, int_c)
+    house_seg(mut segs, h, 0.42, 0.58, 0.0, 3.2, -1.0, 2.0, int_c)
+    house_seg(mut segs, h, 0.42, 0.58, 2.1, 3.2, 2.0, 3.0, int_c)
+    house_seg(mut segs, h, 0.42, 0.58, 0.0, 3.2, 3.0, 4.5, int_c)
+    // Partition z=0.5 (kitchen | bedroom), solid.
+    house_seg(mut segs, h, 0.5, 6.0, 0.0, 3.2, 0.42, 0.58, int_c)
+    // Corner posts / trim read at distance.
+    for cx in [-6.0f64, 6.0] {
+        for cz in [-4.5f64, 4.5] {
+            house_seg(mut segs, h, cx - 0.16, cx + 0.16,
+                0.0, 3.2, cz - 0.16, cz + 0.16, trim)
+        }
+    }
+    segs
+}
+
+fn house_seg(mut segs: Vec<WallSeg>, h: House,
+    x0: f64, x1: f64, y0: f64, y1: f64,
+    z0: f64, z1: f64, color: Col) {
+    segs.push(WallSeg {
+        min: house_local(h, x0, y0, z0),
+        max: house_local(h, x1, y1, z1), color: color })
+}
+
+// Colliders: walls + glass panes + furniture footprints.
+// The door gap and interior gaps have no collider -- walking
+// through them is the seamless enter.
+pub fn house_colliders(h: House) -> Vec<PhysBox> {
+    let boxes = Vec.new<PhysBox>()
+    for s in house_wall_segments(h) {
+        boxes.push(PhysBox { min: s.min, max: s.max })
+    }
+    // Glass: thin pane in each window opening.
+    for g in [
+        (-5.35f64, -3.75f64, 4.44f64, 4.56f64), (2.5f64, 4.1f64, 4.44f64, 4.56f64),
+        (-4.7f64, -3.1f64, -4.56f64, -4.44f64), (2.5f64, 4.1f64, -4.56f64, -4.44f64),
+    ] {
+        boxes.push(PhysBox {
+            min: house_local(h, g.0, 1.0, g.2),
+            max: house_local(h, g.1, 2.3, g.3) })
+    }
+    for g in [(-1.0f64, 0.6f64), (-3.1f64, -1.5f64), (1.7f64, 3.3f64)] {
+        let x0 = if g.0 == -1.0 { -6.06 } else { 5.94 }
+        boxes.push(PhysBox {
+            min: house_local(h, x0, 1.0, g.0),
+            max: house_local(h, x0 + 0.12, 2.3, g.1) })
+    }
+    for p in h.props {
+        if !p.collider { continue }
+        boxes.push(PhysBox {
+            min: v3(p.centre.x - p.size.x * 0.5, h.floor_y,
+                p.centre.z - p.size.z * 0.5),
+            max: v3(p.centre.x + p.size.x * 0.5,
+                h.floor_y + p.size.y,
+                p.centre.z + p.size.z * 0.5) })
+    }
+    boxes
+}
+
+// Interior lamps: clustered lights, warm, radius-bounded so
+// they light their room and spill through portals/windows.
+pub fn house_lights(h: House) -> Vec<Light> {
+    let lights = Vec.new<Light>()
+    if !h.lamps_on { return lights }
+    let warm = col(1.0, 0.78, 0.50)
+    lights.push(light_point(
+        house_local(h, -2.75, 2.75, 0.0), warm, 22.0, 11.0))
+    lights.push(light_point(
+        house_local(h, 3.25, 2.75, -2.0), warm, 18.0, 10.0))
+    lights.push(light_point(
+        house_local(h, 5.35, 1.65, 4.0), warm, 12.0, 8.0))
+    lights.push(light_point(
+        house_local(h, -1.1, 1.7, -0.9), warm, 10.0, 7.0))
+    // Porch spot over the front door.
+    lights.push(light_spot(
+        house_local(h, -3.0, 2.6, 5.1), v3(0.0, -1.0, 0.35),
+        warm, 30.0, 12.0, 35.0, 60.0))
+    lights
+}
+
+// Shell tris (static set): slab, walls, ceiling, roof,
+// gables, chimney, porch, window glass+frames. Glass is
+// emissive-warm when lamps are on (vertex colour > 1.05 =
+// unlit in the GPU mesh builder), so lit windows read at
+// night and from far outside where interior props cull.
+pub fn house_shell_tris(h: House) -> Vec<Tri> {
+    let tris = Vec.new<Tri>()
+    let slab = col(0.46, 0.34, 0.22)
+    add_box(mut tris, house_local(h, 0.0, -0.09, 0.0),
+        v3(12.7, 0.18, 9.7), slab, 0.0)
+    // Floor boards inside, tiled: one huge quad loses the
+    // whole tri in the software rasteriser when a vertex is
+    // behind the camera (green ground showed through).
+    for fx in 0..6u64 {
+        for fz in 0..5u64 {
+            let tone = if (fx + fz) % 2u64 == 0u64 {
+                col(0.52, 0.38, 0.24)
+            } else { col(0.48, 0.35, 0.22) }
+            add_box(mut tris, house_local(h,
+                -5.0 + fx.to_f64() * 2.0, 0.015,
+                -3.6 + fz.to_f64() * 1.8),
+                v3(2.0, 0.03, 1.8), tone, 0.0)
+        }
+    }
+    for s in house_wall_segments(h) {
+        let c = vscale(vadd(s.min, s.max), 0.5)
+        let size = vsub(s.max, s.min)
+        add_box(mut tris, c, size, s.color, 0.0)
+    }
+    // Ceiling (seen from inside; roof hides it outside),
+    // tiled for the same near-plane reason as the floor.
+    for fx in 0..6u64 {
+        for fz in 0..5u64 {
+            add_box(mut tris, house_local(h,
+                -5.0 + fx.to_f64() * 2.0, 3.28,
+                -3.6 + fz.to_f64() * 1.8),
+                v3(2.05, 0.16, 1.85),
+                col(0.80, 0.76, 0.68), 0.0)
+        }
+    }
+    // Pitched roof: two slabs, ridge along X at y 5.0.
+    let roof = col(0.34, 0.20, 0.16)
+    for side in [-1.0f64, 1.0] {
+        let centre = house_local(h, 0.0, 4.18, side * 2.55)
+        let slope = vnorm(v3(0.0, -1.82, side * 5.1))
+        let normal = vnorm(v3(0.0, 5.1, side * 1.82))
+        add_obox(mut tris, centre, v3(6.7, 0.0, 0.0),
+            vscale(normal, 0.09), vscale(slope, 2.85), roof)
+    }
+    // Gable triangles at both ends.
+    for gx in [-6.0f64, 6.0] {
+        let a = house_local(h, gx, 3.2, -4.5)
+        let b = house_local(h, gx, 3.2, 4.5)
+        let c = house_local(h, gx, 5.0, 0.0)
+        let gable = col(0.68, 0.57, 0.44)
+        tris.push(Tri { a: a, b: b, c: c,
+            ca: gable, cb: gable, cc: gable })
+        tris.push(Tri { a: b, b: a, c: c,
+            ca: gable, cb: gable, cc: gable })
+    }
+    // Chimney over the fireplace.
+    add_box(mut tris, house_local(h, -5.55, 4.6, 0.4),
+        v3(0.8, 2.2, 0.8), col(0.42, 0.30, 0.26), 0.0)
+    // Porch: deck, posts, flat roof over the door.
+    add_box(mut tris, house_local(h, -3.0, 0.05, 5.6),
+        v3(3.4, 0.1, 2.2), col(0.44, 0.32, 0.20), 0.0)
+    add_box(mut tris, house_local(h, -3.0, 2.75, 5.55),
+        v3(3.6, 0.12, 2.3), roof, 0.0)
+    for px in [-4.55f64, -1.45] {
+        add_box(mut tris, house_local(h, px, 1.35, 6.45),
+            v3(0.16, 2.7, 0.16), col(0.36, 0.24, 0.15), 0.0)
+    }
+    // Path from porch toward the player side.
+    add_box(mut tris, house_local(h, -3.0, 0.02, 9.5),
+        v3(1.6, 0.04, 6.0), col(0.55, 0.52, 0.48), 0.0)
+    // Windows: glass + frame + mullions on all facades.
+    let glass = if h.lamps_on {
+        col(2.2, 1.55, 0.75) } else { col(0.10, 0.16, 0.24) }
+    let frame = col(0.30, 0.20, 0.13)
+    for w in [
+        (-4.55f64, 4.5f64, 0u64), (3.3f64, 4.5f64, 0u64),
+        (-3.9f64, -4.5f64, 0u64), (3.3f64, -4.5f64, 0u64),
+    ] {
+        house_window(mut tris, h, w.0, w.1, true, glass, frame)
+    }
+    house_window(mut tris, h, -6.0, -0.2, false, glass, frame)
+    house_window(mut tris, h, 6.0, -2.3, false, glass, frame)
+    house_window(mut tris, h, 6.0, 2.5, false, glass, frame)
+    tris
+}
+
+fn house_window(mut tris: Vec<Tri>, h: House,
+    x: f64, z: f64, along_x: bool, glass: Col, frame: Col) {
+    let c = house_local(h, x, 1.65, z)
+    let gsize = if along_x { v3(1.6, 1.3, 0.06) }
+        else { v3(0.06, 1.3, 1.6) }
+    add_box(mut tris, c, gsize, glass, 0.0)
+    // Frame border + cross mullions.
+    let t: f64 = 0.09
+    if along_x {
+        add_box(mut tris, v3(c.x, c.y + 0.7, c.z),
+            v3(1.78, t, 0.14), frame, 0.0)
+        add_box(mut tris, v3(c.x, c.y - 0.7, c.z),
+            v3(1.78, t, 0.14), frame, 0.0)
+        add_box(mut tris, v3(c.x - 0.85, c.y, c.z),
+            v3(t, 1.48, 0.14), frame, 0.0)
+        add_box(mut tris, v3(c.x + 0.85, c.y, c.z),
+            v3(t, 1.48, 0.14), frame, 0.0)
+        add_box(mut tris, c, v3(0.06, 1.3, 0.1), frame, 0.0)
+        add_box(mut tris, c, v3(1.6, 0.06, 0.1), frame, 0.0)
+    } else {
+        add_box(mut tris, v3(c.x, c.y + 0.7, c.z),
+            v3(0.14, t, 1.78), frame, 0.0)
+        add_box(mut tris, v3(c.x, c.y - 0.7, c.z),
+            v3(0.14, t, 1.78), frame, 0.0)
+        add_box(mut tris, v3(c.x, c.y, c.z - 0.85),
+            v3(0.14, 1.48, t), frame, 0.0)
+        add_box(mut tris, v3(c.x, c.y, c.z + 0.85),
+            v3(0.14, 1.48, t), frame, 0.0)
+        add_box(mut tris, c, v3(0.1, 1.3, 0.06), frame, 0.0)
+        add_box(mut tris, c, v3(0.1, 0.06, 1.6), frame, 0.0)
+    }
+}
+
+// Room tris for the visible set: furniture, lamp fixtures
+// (emissive shades), fireplace glow, and the swinging door
+// panel. Dynamic stream in play (door moves, culling set
+// changes); software shot uses the same list.
+pub fn house_room_tris(h: House, vis: Vec<u64>) -> Vec<Tri> {
+    let tris = Vec.new<Tri>()
+    for p in h.props {
+        if !house_room_visible(vis, p.room) { continue }
+        house_prop_tris(mut tris, h, p)
+    }
+    if house_room_visible(vis, ROOM_LIVING)
+        || house_room_visible(vis, ROOM_OUTSIDE) {
+        house_door_tris(mut tris, h)
+    }
+    tris
+}
+
+fn house_door_tris(mut tris: Vec<Tri>, h: House) {
+    // Hinged at x=-3.55, swings inward (toward -Z) by up to
+    // 100 degrees as door_open goes 0..1.
+    let hinge = house_local(h, -3.55, 0.0, 4.5)
+    let ang = h.door_open * 1.75
+    let dir = v3(ang.cos(), 0.0, -ang.sin())
+    let centre = vadd(hinge, vscale(dir, 0.55))
+    centre.y = h.floor_y + 1.075
+    let panel = col(0.40, 0.16, 0.12)
+    add_obox(mut tris, centre, vscale(dir, 0.55),
+        v3(0.0, 1.075, 0.0),
+        vscale(v3(ang.sin(), 0.0, ang.cos()), 0.035), panel)
+    // Handle + small window in the door.
+    let handle = vadd(hinge, vscale(dir, 0.98))
+    add_box(mut tris,
+        v3(handle.x, h.floor_y + 1.05, handle.z),
+        v3(0.09, 0.09, 0.09), col(0.75, 0.62, 0.30), 0.0)
+    let win = vadd(hinge, vscale(dir, 0.55))
+    add_box(mut tris,
+        v3(win.x, h.floor_y + 1.65, win.z),
+        v3(0.5, 0.55, 0.05),
+        if h.lamps_on { col(2.0, 1.4, 0.7) }
+        else { col(0.10, 0.16, 0.24) }, -ang)
+}
+
+fn house_prop_tris(mut tris: Vec<Tri>, h: House,
+    p: HouseProp) {
+    let c = p.centre
+    let sx = p.size.x
+    let sy = p.size.y
+    let sz = p.size.z
+    let y0 = h.floor_y
+    let glow = if h.lamps_on { col(2.4, 1.85, 1.05) }
+        else { col(0.55, 0.52, 0.46) }
+    if p.kind == PROP_RUG {
+        add_box(mut tris, v3(c.x, y0 + 0.035, c.z),
+            v3(sx, 0.03, sz), p.color, 0.0)
+        add_box(mut tris, v3(c.x, y0 + 0.045, c.z),
+            v3(sx * 0.82, 0.02, sz * 0.82),
+            cscale(p.color, 1.35), 0.0)
+    } else if p.kind == PROP_SOFA {
+        add_box(mut tris, v3(c.x, y0 + 0.32, c.z),
+            v3(sx, 0.5, sz), p.color, 0.0)
+        add_box(mut tris, v3(c.x, y0 + 0.62, c.z - sz * 0.38),
+            v3(sx, sy, 0.24), cscale(p.color, 0.85), 0.0)
+        for s in [-1.0f64, 1.0] {
+            add_box(mut tris,
+                v3(c.x + s * (sx * 0.5 - 0.14), y0 + 0.55, c.z),
+                v3(0.28, 0.75, sz), cscale(p.color, 0.9), 0.0)
+        }
+        for s in [-0.55f64, 0.55] {
+            add_box(mut tris,
+                v3(c.x + s, y0 + 0.58, c.z + 0.05),
+                v3(0.95, 0.14, 0.7), cscale(p.color, 1.25), 0.0)
+        }
+    } else if p.kind == PROP_TABLE || p.kind == PROP_DESK {
+        add_box(mut tris, v3(c.x, y0 + sy - 0.04, c.z),
+            v3(sx, 0.08, sz), p.color, 0.0)
+        for lx in [-1.0f64, 1.0] {
+            for lz in [-1.0f64, 1.0] {
+                add_box(mut tris,
+                    v3(c.x + lx * (sx * 0.5 - 0.07),
+                        y0 + sy * 0.5,
+                        c.z + lz * (sz * 0.5 - 0.07)),
+                    v3(0.09, sy, 0.09),
+                    cscale(p.color, 0.8), 0.0)
+            }
+        }
+        if p.kind == PROP_DESK {
+            // Books + a mug on the desk.
+            add_box(mut tris, v3(c.x - 0.4, y0 + sy + 0.06,
+                c.z), v3(0.34, 0.12, 0.26),
+                col(0.55, 0.20, 0.18), 0.2)
+            add_box(mut tris, v3(c.x + 0.35, y0 + sy + 0.06,
+                c.z + 0.1), v3(0.11, 0.12, 0.11),
+                col(0.85, 0.82, 0.75), 0.0)
+        }
+    } else if p.kind == PROP_CHAIR {
+        add_box(mut tris, v3(c.x, y0 + 0.46, c.z),
+            v3(sx, 0.08, sz), p.color, 0.0)
+        add_box(mut tris, v3(c.x, y0 + 0.72, c.z - sz * 0.42),
+            v3(sx, 0.6, 0.08), cscale(p.color, 0.9), 0.0)
+        for lx in [-1.0f64, 1.0] {
+            for lz in [-1.0f64, 1.0] {
+                add_box(mut tris,
+                    v3(c.x + lx * (sx * 0.5 - 0.05),
+                        y0 + 0.23, c.z + lz * (sz * 0.5 - 0.05)),
+                    v3(0.07, 0.46, 0.07),
+                    cscale(p.color, 0.8), 0.0)
+            }
+        }
+    } else if p.kind == PROP_SHELF {
+        add_box(mut tris, v3(c.x, y0 + sy * 0.5, c.z),
+            v3(sx, sy, sz), p.color, 0.0)
+        // Book rows on the front face.
+        let front = if sx > sz { c.z + sz * 0.5 + 0.02 }
+            else { c.z }
+        let rows: u64 = 4
+        for r in 0..rows {
+            let by = y0 + 0.35 + r.to_f64() * 0.45
+            if by > y0 + sy - 0.2 { continue }
+            let bc = col(0.35 + (r % 3u64).to_f64() * 0.18,
+                0.25, 0.45 - (r % 2u64).to_f64() * 0.2)
+            if sx > sz {
+                add_box(mut tris, v3(c.x, by, front),
+                    v3(sx * 0.88, 0.3, 0.05), bc, 0.0)
+            } else {
+                add_box(mut tris,
+                    v3(c.x + sx * 0.5 + 0.02, by, c.z),
+                    v3(0.05, 0.3, sz * 0.88), bc, 0.0)
+            }
+        }
+    } else if p.kind == PROP_COUNTER {
+        add_box(mut tris, v3(c.x, y0 + sy * 0.5, c.z),
+            v3(sx, sy, sz), p.color, 0.0)
+        add_box(mut tris, v3(c.x, y0 + sy + 0.03, c.z),
+            v3(sx + 0.06, 0.06, sz + 0.06),
+            col(0.30, 0.28, 0.26), 0.0)
+        // Sink basin + faucet.
+        add_box(mut tris, v3(c.x - 0.9, y0 + sy + 0.05, c.z),
+            v3(0.8, 0.05, 0.5), col(0.55, 0.58, 0.62), 0.0)
+        add_box(mut tris,
+            v3(c.x - 0.9, y0 + sy + 0.22, c.z - 0.3),
+            v3(0.07, 0.36, 0.07), col(0.65, 0.68, 0.72), 0.0)
+        // Kettle + fruit bowl.
+        add_box(mut tris, v3(c.x + 1.2, y0 + sy + 0.14, c.z),
+            v3(0.24, 0.28, 0.24), col(0.20, 0.20, 0.22), 0.0)
+        add_box(mut tris, v3(c.x + 0.2, y0 + sy + 0.1, c.z),
+            v3(0.42, 0.14, 0.42), col(0.75, 0.45, 0.15), 0.0)
+    } else if p.kind == PROP_STOVE {
+        add_box(mut tris, v3(c.x, y0 + sy * 0.5, c.z),
+            v3(sx, sy, sz), p.color, 0.0)
+        add_box(mut tris, v3(c.x, y0 + sy + 0.02, c.z),
+            v3(sx * 0.9, 0.04, sz * 0.9),
+            col(0.10, 0.10, 0.11), 0.0)
+        for bz in [-0.28f64, 0.28] {
+            add_box(mut tris, v3(c.x, y0 + sy + 0.06, c.z + bz),
+                v3(0.34, 0.05, 0.34),
+                col(0.28, 0.28, 0.30), 0.0)
+        }
+    } else if p.kind == PROP_FRIDGE
+        || p.kind == PROP_WARDROBE {
+        add_box(mut tris, v3(c.x, y0 + sy * 0.5, c.z),
+            v3(sx, sy, sz), p.color, 0.0)
+        add_box(mut tris,
+            v3(c.x, y0 + sy * 0.72, c.z + sz * 0.5 + 0.02),
+            v3(sx * 0.92, 0.05, 0.04),
+            cscale(p.color, 0.75), 0.0)
+    } else if p.kind == PROP_BED {
+        add_box(mut tris, v3(c.x, y0 + 0.22, c.z),
+            v3(sx, 0.44, sz), col(0.36, 0.24, 0.15), 0.0)
+        add_box(mut tris, v3(c.x, y0 + 0.52, c.z),
+            v3(sx * 0.94, 0.22, sz * 0.96), p.color, 0.0)
+        add_box(mut tris, v3(c.x, y0 + 0.56, c.z + sz * 0.18),
+            v3(sx * 0.96, 0.1, sz * 0.6),
+            col(0.62, 0.30, 0.28), 0.0)
+        add_box(mut tris, v3(c.x, y0 + 0.66, c.z - sz * 0.38),
+            v3(sx * 0.7, 0.16, 0.42),
+            col(0.90, 0.88, 0.82), 0.0)
+        add_box(mut tris, v3(c.x, y0 + 0.65, c.z - sz * 0.5),
+            v3(sx, 1.3, 0.1), col(0.36, 0.24, 0.15), 0.0)
+    } else if p.kind == PROP_LAMP_FLOOR {
+        add_box(mut tris, v3(c.x, y0 + 0.03, c.z),
+            v3(0.34, 0.06, 0.34), p.color, 0.0)
+        add_box(mut tris, v3(c.x, y0 + sy * 0.5, c.z),
+            v3(0.06, sy, 0.06), p.color, 0.0)
+        add_segment(mut tris, v3(c.x, y0 + sy - 0.34, c.z),
+            v3(c.x, y0 + sy, c.z), 0.24, 0.24, 0.15, 0.15,
+            glow)
+    } else if p.kind == PROP_LAMP_CEIL {
+        add_box(mut tris, v3(c.x, y0 + 3.05, c.z),
+            v3(0.05, 0.3, 0.05), p.color, 0.0)
+        add_segment(mut tris, v3(c.x, y0 + 2.62, c.z),
+            v3(c.x, y0 + 2.92, c.z), 0.30, 0.30, 0.16, 0.16,
+            glow)
+    } else if p.kind == PROP_PLANT {
+        add_box(mut tris, v3(c.x, y0 + 0.22, c.z),
+            v3(0.42, 0.44, 0.42), col(0.55, 0.30, 0.18), 0.0)
+        add_ellipsoid(mut tris, v3(c.x, y0 + 0.85, c.z),
+            v3(0.34, 0.42, 0.34), p.color, 0.0)
+    } else if p.kind == PROP_FIREPLACE {
+        add_box(mut tris, v3(c.x, y0 + sy * 0.5, c.z),
+            v3(sx, sy, sz), p.color, 0.0)
+        add_box(mut tris, v3(c.x + sx * 0.5 + 0.02,
+            y0 + 0.45, c.z), v3(0.06, 0.8, 0.95),
+            col(0.08, 0.06, 0.05), 0.0)
+        // Fire glow (emissive) + logs.
+        add_box(mut tris, v3(c.x + sx * 0.5 + 0.06,
+            y0 + 0.32, c.z), v3(0.05, 0.42, 0.6),
+            if h.lamps_on { col(2.6, 1.15, 0.35) }
+            else { col(0.20, 0.12, 0.08) }, 0.0)
+        add_box(mut tris, v3(c.x, y0 + sy + 0.05, c.z),
+            v3(sx + 0.16, 0.1, sz + 0.16),
+            col(0.36, 0.24, 0.15), 0.0)
+    } else { // crate and anything else: one honest box
+        add_box(mut tris, v3(c.x, y0 + sy * 0.5, c.z),
+            v3(sx, sy, sz), p.color, 0.0)
+        add_box(mut tris, v3(c.x, y0 + sy + 0.02, c.z),
+            v3(sx * 0.9, 0.05, sz * 0.9),
+            cscale(p.color, 0.8), 0.0)
+    }
+}
+
+// Resident figure for software shots (play draws the real
+// skinned instance). Simple clothed body, facing resident_yaw.
+pub fn house_resident_tris(h: House) -> Vec<Tri> {
+    let tris = Vec.new<Tri>()
+    let p = h.resident_pos
+    let fwd = v3(h.resident_yaw.sin(), 0.0,
+        -h.resident_yaw.cos())
+    let right = v3(h.resident_yaw.cos(), 0.0,
+        h.resident_yaw.sin())
+    let coat = col(0.55, 0.28, 0.30)
+    let skin = col(0.72, 0.52, 0.38)
+    for s in [-0.11f64, 0.11] {
+        let hip = vadd(v3(p.x, p.y + 0.92, p.z),
+            vscale(right, s))
+        let foot = vadd(v3(p.x, p.y + 0.03, p.z),
+            vadd(vscale(right, s),
+                vscale(fwd, if s < 0.0 { 0.08 } else { -0.05 })))
+        add_segment(mut tris, hip, foot, 0.085, 0.085,
+            0.065, 0.065, col(0.22, 0.24, 0.32))
+    }
+    add_segment(mut tris, v3(p.x, p.y + 0.88, p.z),
+        v3(p.x, p.y + 1.42, p.z), 0.21, 0.14, 0.19, 0.13, coat)
+    for s in [-0.27f64, 0.27] {
+        let sh = vadd(v3(p.x, p.y + 1.38, p.z),
+            vscale(right, s))
+        let hand = vadd(v3(p.x, p.y + 0.82, p.z),
+            vadd(vscale(right, s * 1.05), vscale(fwd, 0.06)))
+        add_segment(mut tris, sh, hand, 0.065, 0.065,
+            0.05, 0.05, coat)
+    }
+    add_ellipsoid(mut tris, v3(p.x, p.y + 1.62, p.z),
+        v3(0.115, 0.145, 0.125), skin, h.resident_yaw)
+    add_ellipsoid(mut tris,
+        vadd(v3(p.x, p.y + 1.70, p.z), vscale(fwd, -0.03)),
+        v3(0.125, 0.11, 0.135), col(0.25, 0.16, 0.10),
+        h.resident_yaw)
+    tris
+}
+
+// Resident routine: sofa -> kitchen counter -> desk -> sofa,
+// routed through the portal centres so the path never crosses
+// a wall. (x, z, wait_seconds, face_yaw_at_stop)
+fn house_waypoints() -> Vec<(f64, f64, f64, f64)> {
+    let wps = Vec.new<(f64, f64, f64, f64)>()
+    // Living: stand by the sofa, face the fireplace (-X).
+    wps.push((-3.0, 1.5, 5.0, -1.5707963))
+    wps.push((-1.2, -0.2, 0.0, 0.0))
+    wps.push((0.5, -1.5, 0.0, 0.0))   // kitchen portal
+    wps.push((2.2, -2.2, 0.0, 0.0))
+    // Kitchen counter, face it (-Z is yaw 0 in pawn frame).
+    wps.push((3.3, -3.15, 6.0, 0.0))
+    wps.push((2.2, -2.2, 0.0, 0.0))
+    wps.push((0.5, -1.5, 0.0, 0.0))
+    wps.push((-1.0, 0.8, 0.0, 0.0))
+    wps.push((0.5, 2.5, 0.0, 0.0))    // bedroom portal
+    wps.push((1.8, 2.6, 0.0, 0.0))
+    // Desk, face the front window (+Z is yaw pi).
+    wps.push((1.6, 3.3, 6.0, 3.14159265))
+    wps.push((1.8, 2.6, 0.0, 0.0))
+    wps.push((0.5, 2.5, 0.0, 0.0))
+    wps.push((-1.6, 1.6, 0.0, 0.0))
+    wps
+}
+
+// One fixed step: door swing, player room tracking, resident
+// routine, lamp schedule. Player position is read-only here;
+// play owns the capsule and clamps it to the slab inside.
+pub fn house_step(mut h: House, dt: f64, player: V3,
+    hour: f64) {
+    h.ticks = h.ticks + 1u64
+    h.lamps_on = hour < 6.5 || hour > 17.0
+        || h.player_room != ROOM_OUTSIDE
+    // Door: opens for anyone close, either side.
+    let door = house_local(h, -3.0, 0.0, 4.5)
+    let near = house_dist2(player, door) < 6.25
+        || house_dist2(h.resident_pos, door) < 6.25
+    let target = if near { 1.0 } else { 0.0 }
+    let rate = dt * 2.2
+    if h.door_open < target {
+        h.door_open = clampf(h.door_open + rate, 0.0, 1.0)
+    } else if h.door_open > target {
+        h.door_open = clampf(h.door_open - rate, 0.0, 1.0)
+    }
+    // Player room transitions (seamless enter accounting).
+    let room = house_room_at(h, player)
+    if room != h.player_room {
+        if h.player_room == ROOM_OUTSIDE
+            && room != ROOM_OUTSIDE {
+            h.entries = h.entries + 1u64
+        }
+        h.transitions = h.transitions + 1u64
+        h.player_room = room
+    }
+    // Resident routine.
+    let wps = house_waypoints()
+    if h.resident_wait > 0.0 {
+        h.resident_wait = h.resident_wait - dt
+    } else {
+        let wp = wps[h.resident_wp % wps.len()]
+        let goal = house_local(h, wp.0, 0.0, wp.1)
+        let dx = goal.x - h.resident_pos.x
+        let dz = goal.z - h.resident_pos.z
+        let dist = (dx * dx + dz * dz).sqrt()
+        if dist < 0.12 {
+            h.resident_wait = wp.2
+            if wp.2 > 0.0 { h.resident_yaw = wp.3 }
+            h.resident_wp = (h.resident_wp + 1u64) % wps.len()
+        } else {
+            let speed: f64 = 1.15
+            let step = std.num.min(speed * dt, dist)
+            h.resident_pos.x = h.resident_pos.x
+                + dx / dist * step
+            h.resident_pos.z = h.resident_pos.z
+                + dz / dist * step
+            h.resident_dist = h.resident_dist + step
+            // Pawn-frame yaw for movement direction.
+            let want = dx.atan2(-dz)
+            h.resident_yaw = play_turn_toward(
+                h.resident_yaw, want, dt * 6.0)
+        }
+    }
+    // Resident respects the same colliders as the player.
+    let pushed = phys_push_boxes(house_colliders(h),
+        h.resident_pos, 0.32, 1.8)
+    h.resident_pos.x = pushed.x
+    h.resident_pos.z = pushed.z
+    h.resident_pos.y = h.floor_y
+    h.resident_room = house_room_at(h, h.resident_pos)
+    h.resident_rooms_seen = h.resident_rooms_seen
+        | (1u64 << h.resident_room)
+}
+
+fn house_dist2(a: V3, b: V3) -> f64 {
+    let dx = a.x - b.x
+    let dz = a.z - b.z
+    dx * dx + dz * dz
+}
+
+
+fn house_check(mut counts: Vec<u64>, cond: bool) {
+    if cond { counts[0u64] = counts[0u64] + 1u64 }
+    else { counts[1u64] = counts[1u64] + 1u64 }
+}
+
+// Capsule walk: step toward goal with push-out, exactly the
+// play controller's box rule, stepping the house each tick.
+fn house_walk_test(mut h: House, boxes: Vec<PhysBox>,
+    from: V3, goal: V3, steps: u64) -> V3 {
+    let pos = from
+    for _i in 0..steps {
+        let dx = goal.x - pos.x
+        let dz = goal.z - pos.z
+        let d = (dx * dx + dz * dz).sqrt()
+        if d < 0.05 { break }
+        let step = std.num.min(2.8 / 60.0, d)
+        pos.x = pos.x + dx / d * step
+        pos.z = pos.z + dz / d * step
+        let pushed = phys_push_boxes(boxes, pos,
+            PLAY_RADIUS, 1.8)
+        pos.x = pushed.x
+        pos.z = pushed.z
+        house_step(mut h, 1.0 / 60.0, pos, 21.0)
+    }
+    pos
+}
+
+// Headless proof: walk the capsule through the front door
+// (seamless: room flips, no teleport), prove walls/glass/
+// furniture block, portal culling sets, resident routine
+// visiting every room, lamp rig shape.
+pub fn house_self_test() -> (u64, u64, str) {
+    let log = ""
+    let counts = Vec.filled<u64>(2u64, 0u64)
+    let h = house_demo(v3(30.0, 0.0, 34.0), 9.12)
+    let boxes = house_colliders(h)
+    // Approach the porch, enter through the door.
+    let start = house_local(h, -3.0, 0.0, 9.0)
+    let inside = house_walk_test(mut h, boxes, start,
+        house_local(h, -3.0, 0.0, 2.8), 240u64)
+    house_check(mut counts, house_room_at(h, inside) == ROOM_LIVING)
+    house_check(mut counts, h.entries == 1u64)
+    house_check(mut counts, h.door_open > 0.5)
+    log = "${log}enter room=${house_room_name(h.player_room)} entries=${h.entries} door=${h.door_open} "
+    // Through the kitchen portal, then back and to bedroom.
+    let kitchen = house_walk_test(mut h, boxes, inside,
+        house_local(h, 0.5, 0.0, -1.5), 240u64)
+    let kitchen2 = house_walk_test(mut h, boxes, kitchen,
+        house_local(h, 3.3, 0.0, -2.6), 240u64)
+    house_check(mut counts, house_room_at(h, kitchen2) == ROOM_KITCHEN)
+    let back = house_walk_test(mut h, boxes, kitchen2,
+        house_local(h, 0.5, 0.0, -1.5), 240u64)
+    let living2 = house_walk_test(mut h, boxes, back,
+        house_local(h, -1.5, 0.0, 1.0), 240u64)
+    let bed_door = house_walk_test(mut h, boxes, living2,
+        house_local(h, 0.5, 0.0, 2.5), 240u64)
+    let bedroom = house_walk_test(mut h, boxes, bed_door,
+        house_local(h, 2.6, 0.0, 2.5), 240u64)
+    house_check(mut counts, house_room_at(h, bedroom) == ROOM_BEDROOM)
+    house_check(mut counts, h.transitions >= 4u64)
+    log = "${log}rooms kitchen+bedroom transitions=${h.transitions} "
+    // Wall blocks: push at the front wall beside the door.
+    let wall_try = house_walk_test(mut h, boxes, house_local(h, 0.0, 0.0, 8.0),
+        house_local(h, 0.0, 0.0, 2.0), 240u64)
+    house_check(mut counts, house_room_at(h, wall_try) == ROOM_OUTSIDE)
+    house_check(mut counts, wall_try.z > h.origin.z + 4.6)
+    // Glass blocks: push at the bedroom window.
+    let glass_try = house_walk_test(mut h, boxes, house_local(h, 3.3, 0.0, 8.0),
+        house_local(h, 3.3, 0.0, 2.0), 240u64)
+    house_check(mut counts, house_room_at(h, glass_try) == ROOM_OUTSIDE)
+    // Furniture blocks: walk into the sofa from the east.
+    let sofa_try = house_walk_test(mut h, boxes, house_local(h, -1.55, 0.0, -0.9),
+        house_local(h, -4.5, 0.0, -0.9), 240u64)
+    house_check(mut counts, sofa_try.x > h.origin.x - 1.9)
+    log = "${log}blocked wall/glass/sofa "
+    // Portal culling sets.
+    let far = house_visible_rooms(h,
+        house_local(h, -3.0, 1.7, 60.0))
+    house_check(mut counts, far.len() == 1u64 && far[0u64] == ROOM_OUTSIDE)
+    let near = house_visible_rooms(h,
+        house_local(h, -3.0, 1.7, 9.0))
+    house_check(mut counts, house_room_visible(near, ROOM_LIVING))
+    house_check(mut counts, house_room_visible(near, ROOM_BEDROOM))
+    let in_kitchen = house_visible_rooms(h,
+        house_local(h, 3.3, 1.7, -2.0))
+    house_check(mut counts, house_room_visible(in_kitchen, ROOM_KITCHEN))
+    house_check(mut counts, house_room_visible(in_kitchen, ROOM_LIVING))
+    house_check(mut counts, !house_room_visible(in_kitchen, ROOM_BEDROOM))
+    let tris_far = house_room_tris(h, far).len()
+    let tris_kitchen = house_room_tris(h, in_kitchen).len()
+    let tris_all = house_room_tris(h,
+        house_visible_rooms(h,
+            house_local(h, -2.75, 1.7, 0.0))).len()
+    house_check(mut counts, tris_far < tris_kitchen)
+    house_check(mut counts, tris_kitchen < tris_all)
+    house_check(mut counts, tris_all < 2048u64) // dyn animated cap headroom
+    log = "${log}cull far=${tris_far} kitchen=${tris_kitchen} living=${tris_all} "
+    // Lamps + shell shape.
+    let lights = house_lights(h)
+    house_check(mut counts, lights.len() == 5u64)
+    house_check(mut counts, lights[0u64].radius >= 8.0)
+    let shell = house_shell_tris(h).len()
+    house_check(mut counts, shell > 300u64)
+    house_check(mut counts, h.props.len() >= 20u64)
+    house_check(mut counts, h.portals.len() == 7u64)
+    log = "${log}shell=${shell} props=${h.props.len()} lights=${lights.len()} "
+    // Resident routine: 90 s sim, visits all three rooms,
+    // never leaves the footprint, door still works.
+    let r0 = h.resident_dist
+    for _i in 0..5400u64 {
+        house_step(mut h, 1.0 / 60.0,
+            house_local(h, -3.0, 0.0, 30.0), 21.0)
+    }
+    house_check(mut counts, h.resident_dist > r0 + 20.0)
+    house_check(mut counts, h.resident_rooms_seen & 14u64 == 14u64)
+    house_check(mut counts, house_room_at(h, h.resident_pos) != ROOM_OUTSIDE)
+    log = "${log}resident dist=${h.resident_dist} rooms-seen=${h.resident_rooms_seen} room=${house_room_name(h.resident_room)} "
+    (counts[0u64], counts[1u64], log)
+}
+
+test "house enter seamless, walls block, portal culling" {
+    let (passed, failed, _log) = house_self_test()
+    assert failed == 0u64
+    assert passed >= 18u64
+}
+
+test "house room lookup and visible sets" {
+    let h = house_demo(v3(0.0, 0.0, 0.0), 0.0)
+    assert house_room_at(h, v3(-3.0, 0.0, 0.0)) == ROOM_LIVING
+    assert house_room_at(h, v3(3.0, 0.0, -2.0)) == ROOM_KITCHEN
+    assert house_room_at(h, v3(3.0, 0.0, 2.0)) == ROOM_BEDROOM
+    assert house_room_at(h, v3(0.0, 0.0, 20.0)) == ROOM_OUTSIDE
+    let vis = house_visible_rooms(h, v3(3.0, 1.7, 2.5))
+    assert house_room_visible(vis, ROOM_BEDROOM)
+    assert !house_room_visible(vis, ROOM_KITCHEN)
+}

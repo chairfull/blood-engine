@@ -39,9 +39,17 @@ then notice-running; demoted arrival + night rest with energy
 relief. Replay: `time H`, `goto-npc`, fields `npc-barks`,
 `npc-state`, `npc-hunger`, `npc-promoted`, `hour`.
 
+## Stealth senses
+
+Vision/hearing/suspicion, witnessed crime, civilian
+flee-and-report, surrender/downed: docs/STEALTH.md
+(`stealth-test`). Guards guard, civilians cap at suspicious
+and report; suspicion telegraphs on the body, no meter UI.
+
 ## Next
 
-Memory of events, relationships, dialogue trees, jobs/roles,
+Dialogue trees, jobs/roles,
+Relationships, dialogue trees, jobs/roles,
 interior goals (per-game), bark HUD text (needs font atlas),
 turned/Affected memory-off mode, 500-thinker census bench.
 

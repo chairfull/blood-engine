@@ -1,0 +1,48 @@
+# Lantern Row: the night demo (play --demo, docs/DEMO.md).
+# Three chained quests over the village lane south of the pad.
+# Coordinates are pad-anchor relative; +z is south toward spawn.
+# Chain gates are flags: the host starts quest 2/3 when the
+# previous quest sets row-lit / moths-free (demo_chain_step).
+area village box -22 -12 14 22 18 64 anchor pad layer 1 mask 3 place village
+area sign-ring sphere 0 -2.3 2 7 anchor sign layer 1 mask 3 place sign-ring
+area lamp-ring sphere 0 0 24 6 anchor pad layer 1 mask 3 place lamp-ring
+area bakery sphere -11 0 34 5 anchor pad layer 1 mask 3 place bakery
+area market sphere 9 0 36 6 anchor pad layer 1 mask 3 place market
+area well sphere -7 0 46 5 anchor pad layer 1 mask 3 place well
+area bell-yard sphere 12 0 57 6 anchor pad layer 1 mask 3 place bell-yard
+look town-sign 0 0 0 anchor sign radius 1.8 cone 0.94 dwell 0.7 dist 45
+look bell-sign 0 3.4 0 anchor bell radius 2.0 cone 0.92 dwell 0.6 dist 50
+item lantern-oil 10 0.5 30 anchor pad radius 3
+item moth-well -6 1.0 44 anchor pad radius 3
+item moth-bakery -10 1.0 32 anchor pad radius 3
+item moth-market 9 1.0 35 anchor pad radius 3
+item bell-rope 11 0.5 57 anchor pad radius 3
+item shard-sign -4 0.5 20 anchor pad radius 3
+item shard-well -10 0.5 50 anchor pad radius 3
+item shard-bell 8 0.5 61 anchor pad radius 3
+flag row-lit 0
+flag moths-free 0
+flag demo-won 0
+
+quest light-the-row autostart title "Light the Row"
+stage arrive objective "Enter Lantern Row" when area_entered actor=player place=village do bark "Lantern Row. Every lamp is dark." do unlock village-seen
+stage read objective "Read the town sign" when look_at actor=player target=town-sign do bark "Oil at the storehouse, east side. Then the first lamps."
+stage oil objective "Take the lantern oil" when item_taken actor=player item=lantern-oil do bark "Got the oil. Back to the first lamps."
+stage light objective "Stand by the first lamps" when area_stay actor=player place=lamp-ring count=2 do bark "The row is lit. The moths are coming home." do set row-lit 1 do schedule lamp-ring 19.6
+
+quest moths title "Moths for the Lamps"
+stage moth-well objective "Catch the moth at the well" when item_taken actor=player item=moth-well do bark "One moth, warm as a coal."
+stage moth-bakery objective "Catch the moth at the bakery" when item_taken actor=player item=moth-bakery do bark "Two. It smells of bread."
+stage moth-market objective "Catch the moth at the market" when item_taken actor=player item=moth-market do bark "Three moths. To the lamps with them."
+stage release objective "Release the moths at the lamps" when area_stay actor=player place=lamp-ring count=2 flag=row-lit do bark "They circle the lamps. The bell can ring now." do set moths-free 1 do schedule bell-yard 21.0
+
+quest bell title "Ring in the Night"
+stage bell-sign objective "Read the bell sign" when look_at actor=player target=bell-sign do bark "Ring when the moths are home. They are."
+stage rope objective "Take the bell rope" when item_taken actor=player item=bell-rope do bark "Heavy rope. Good."
+stage ring objective "Ring the bell" when area_stay actor=player place=bell-yard count=3 flag=moths-free do bark "The bell rolls over the row."
+stage home objective "Return to the town sign" when area_entered actor=player place=sign-ring flag=moths-free do bark "Lantern Row is lit, and the night is rung in." do set demo-won 1 do schedule sign-ring 22.0
+
+storylet village-greeting salience 0.8 cooldown 90 once requires village-seen when area_entered place=village do bark "Evening. Mind the dark between the lamps."
+storylet moth-watch salience 0.9 cooldown 60 once when item_taken item=moth-well do bark "Careful - they burn gentle, but they burn."
+storylet shard-sparkle salience 0.5 cooldown 45 when item_taken item=shard-sign do bark "A star-shard. Someone dropped the sky."
+storylet bell-muse salience 0.4 cooldown 45 when look_at target=bell-sign do bark "Old bell, older rope."

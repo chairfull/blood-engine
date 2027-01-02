@@ -32,7 +32,11 @@ for HUD feedback.
 
 Typed events: `area_entered/exited/stay`, `look_at`,
 `npc_greeted`, `item_taken/given`, `pawn_mounted/dismounted`,
-`quest_stage/done`, `storylet`, `flag_set`, `custom`.
+`quest_stage/done`, `storylet`, `flag_set`, `custom`, plus
+stealth senses (docs/STEALTH.md): `stealth_curious/
+suspicious/spotted/searching/lost`, `noise_heard`,
+`crime_committed/witnessed/reported`, `civilian_flee`,
+`surrendered`, `actor_downed`.
 Payload: actor + target pawn ids, name (target/item/area),
 place, position, tick, value. Subscribers register with a
 priority + kind mask; dispatch order is total: external
@@ -95,7 +99,14 @@ exponentially per kind (theft remembered for minutes, area
 entry ~a minute), pruned below 0.02. `memory_query(owner,
 kind, who, name)` reads current salience; quest `memory`
 predicates and NPC dialogue share the same records — "NPC
-saw you steal" is data, not a special case.
+saw you steal" is data, not a special case. Stealth/crime
+events are the exception: memory is recorded precisely by
+`stealth.blood` for actual witnesses/hearers only, and the
+radius hook skips them.
+saw you steal" is data, not a special case. Gossip
+propagation/mutation, derived opinion, append-only town
+chronicle + mural, and door face grammar: docs/MEMORY.md
+(`memory-test`).
 
 ## Demo (play)
 

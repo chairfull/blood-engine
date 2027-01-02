@@ -24,6 +24,7 @@ pub struct Player {
     dist: f64  // metres travelled, for expect/stats
     ticks: u64
     fly: bool  // godmode fly/noclip (G)
+    crouch: bool // Ctrl held on the ground (stealth pose)
 }
 
 // Loco speeds matched to authored anim (walk 1.45 / run
@@ -54,13 +55,15 @@ pub fn play_spawn(doc: StampDoc) -> Player {
     Player { x: cx, y: 0.0, z: cz + 85.0, vy: 0.0,
         grounded: false, third_person: true, boom: 5.0,
         face_yaw: 0.0, speed_now: 0.0, yaw: 0.0, pitch: -0.04,
-        dist: 0.0, ticks: 0u64, fly: false }
+        dist: 0.0, ticks: 0u64, fly: false, crouch: false }
 }
 
 pub fn play_head(p: Player, tile: TerrainTile) -> V3 {
     let feet = if p.ticks == 0u64 {
         tile_sample(tile, p.x, p.z) } else { p.y }
-    v3(p.x, feet + PLAY_EYE, p.z)
+    v3(p.x, feet + (if p.crouch {
+        stealth_pose_eye(STEALTH_POSE_CROUCH) }
+        else { PLAY_EYE }), p.z)
 }
 
 pub fn play_eye(p: Player, tile: TerrainTile) -> V3 {
@@ -158,6 +161,7 @@ pub fn play_step_boxes(mut p: Player, input: WinInput,
         p.grounded = false
     }
     if p.fly {
+        p.crouch = false
         // Godmode fly/noclip: WASD along look (pitch incl),
         // Space up / Ctrl down, Shift faster. No collision,
         // gravity, slope or box push-out.
@@ -197,10 +201,16 @@ pub fn play_step_boxes(mut p: Player, input: WinInput,
         - (if input.s { 1.0 } else { 0.0 })
     let right_in: f64 = (if input.d { 1.0 } else { 0.0 })
         - (if input.a { 1.0 } else { 0.0 })
+    // Ctrl on the ground crouches (stealth pose: slower,
+    // lower eye, quieter -- src/stealth.blood). In fly mode
+    // Ctrl stays descend, handled above.
+    p.crouch = input.ctrl && p.grounded
     let len = (fwd_in * fwd_in + right_in * right_in).sqrt()
     p.speed_now = 0.0
     if len > 0.0 {
-        let speed = if input.shift { PLAY_RUN_SPEED }
+        let speed = if p.crouch {
+            stealth_pose_speed_cap(STEALTH_POSE_CROUCH) }
+            else if input.shift { PLAY_RUN_SPEED }
             else { PLAY_SPEED }
         let step = speed * dt / len
         let dx = (p.yaw.sin() * fwd_in + p.yaw.cos() * right_in)
@@ -237,7 +247,7 @@ pub fn play_step_boxes(mut p: Player, input: WinInput,
     p.z = pushed.z
     // Gravity / jump / ground.
     let ground = tile_sample(tile, p.x, p.z)
-    if input.space && p.grounded {
+    if input.space && p.grounded && !p.crouch {
         p.vy = PLAY_JUMP
         p.grounded = false
     }
@@ -259,7 +269,10 @@ pub fn play_step_boxes(mut p: Player, input: WinInput,
     }
     // Boom ease-out toward 5m when unobstructed at current len;
     // play_eye_boom pulls in instantly for rendering.
+    // Boom eases toward the on-foot 5 m (vehicle uses 9 m).
     if p.boom < 5.0 { p.boom = clampf(p.boom + dt * 3.0, 0.0, 5.0) }
+    else if p.boom > 5.0 {
+        p.boom = clampf(p.boom - dt * 3.0, 5.0, 12.0) }
     p.ticks = p.ticks + 1u64
 }
 
@@ -324,10 +337,29 @@ pub fn play_shot_sw(mut f: Frame, scene: SceneDraw, p: Player,
 // One replay tick through the controller (E/F edges first).
 fn replay_tick(mut player: Player, mut pawns: PawnWorld,
     mut world: NpcWorld, mut quests: QuestWorld,
-    input: WinInput, tile: TerrainTile) -> str {
+    mut combat: CombatState, mut stealth: StealthWorld, mut inv: InvWorld,
+    input: WinInput, tile: TerrainTile, demo: bool) -> str {
     let log = ""
+    if input.click {
+        log = combat_fire_player(mut combat, mut world,
+            mut pawns, player, tile, Vec.new<PhysBox>())
+    }
+    if input.reload {
+        let (origin, _dir) = combat_aim(player, pawns, tile)
+        if combat_reload_start(mut combat, origin) {
+            log = "reload start ammo=${combat.ammo_mag}"
+        }
+    }
+    let log = ""
+    let inv_log = play_inv_input(mut inv, mut quests,
+        player, pawns, world, input)
+    if inv_log != "" { log = inv_log }
     if input.interact {
         log = quest_demo_take(mut quests, player, pawns)
+        if log == "" {
+            log = play_inv_pickup(mut inv, mut quests,
+                player, pawns)
+        }
         if log == "" {
             log = play_interact(mut player, mut pawns,
                 mut world, tile)
@@ -345,10 +377,60 @@ fn replay_tick(mut player: Player, mut pawns: PawnWorld,
         player.speed_now, !player.grounded)
     npc_world_step(mut world, tile)
     pawn_sync_npcs(mut pawns, mut world)
+    combat_step(mut combat, mut world, mut player,
+        mut pawns, tile, Vec.new<PhysBox>())
+    pawn_sync_npcs(mut pawns, mut world)
     quest_demo_step(mut quests, player, pawns, world, tile)
     let _fx = quest_demo_effects(mut quests, mut pawns,
         mut world, tile)
+    let light = stealth_light_level_at(
+        lighting_at_hour(world.hour, Vec.new<Light>(), 140.0),
+        v3(view.x, view.y, view.z))
+    stealth_demo_step(mut stealth, mut quests, mut world,
+        player, pawns, light, Vec.new<PhysBox>())
+    if demo { demo_chain_step(mut quests) }
     log
+}
+
+// Stealth senses in play/replay (docs/STEALTH.md): NPC
+// observers with raycast LOS against town boxes, player as
+// target (crouch/run/airborne = conspicuous), light level at
+// the player from the live lighting state. Transitions feed
+// the quest bus; suspicion shows on bodies (telegraph bark),
+// never a meter UI. Fleeing civilian reporters are pathed
+// away once; their report files into guard memory on delay.
+fn stealth_demo_step(mut stealth: StealthWorld,
+    mut quests: QuestWorld, mut world: NpcWorld,
+    player: Player, pawns: PawnWorld, light: f64,
+    boxes: Vec<PhysBox>) {
+    let view = pawn_view_player(player, pawns)
+    let pos = v3(view.x, view.y, view.z)
+    let observers = stealth_observers_from_npcs_los(world,
+        pos, boxes)
+    let target = stealth_target(pawns.home, pos)
+    target.pose = if player.crouch {
+        STEALTH_POSE_CROUCH } else { STEALTH_POSE_STAND }
+    target.speed = player.speed_now
+    target.light = light
+    target.airborne = !player.grounded
+    target.conspicuous = player.crouch || player.fly
+        || player.speed_now > 4.5 || !player.grounded
+    let targets = Vec.new<StealthTarget>()
+    targets.push(target)
+    stealth_step(mut stealth, mut quests, mut world,
+        observers, targets, sim_step_dt())
+    for ri in 0..stealth.reports.len() {
+        if stealth.reports[ri].active
+            && !stealth.reports[ri].ordered
+            && stealth.reports[ri].npc_idx != PAWN_NONE
+            && stealth.reports[ri].npc_idx
+                < world.npcs.len() {
+            stealth.reports[ri].ordered = true
+            let idx = stealth.reports[ri].npc_idx
+            let flee = stealth.reports[ri].flee_pos
+            let _ok = npc_order_to(mut world, idx, flee)
+        }
+    }
 }
 
 // ---- Pawn demo wiring (src/pawn.blood, docs/PAWN.md) --------
@@ -486,10 +568,14 @@ pub fn play_prompt(player: Player, pawns: PawnWorld,
     // Possessing a vehicle/seat with a rider: E lets them out.
     if pawns.controlled < pawns.pawns.len()
         && pawns.controlled != actor
-        && pawns.pawns[pawns.controlled].rider != PAWN_NONE {
-        let rider = pawns.pawns[pawns.controlled].rider
+        && (pawns.pawns[pawns.controlled].rider != PAWN_NONE
+            || pawns.pawns[pawns.controlled].passenger
+                != PAWN_NONE) {
+        let cp = pawns.pawns[pawns.controlled]
+        let rider = if cp.rider != PAWN_NONE { cp.rider }
+            else { cp.passenger }
         return (ACT_DISMOUNT, rider, PAWN_NONE, "E Get out",
-            pawns.pawns[pawns.controlled].pos)
+            cp.pos)
     }
     if actor < pawns.pawns.len()
         && pawns.pawns[actor].mount != PAWN_NONE {
@@ -503,7 +589,9 @@ pub fn play_prompt(player: Player, pawns: PawnWorld,
     let (mount_id, _md) = pawn_nearest(pawns, from, 3.5, 0u64)
     if mount_id != PAWN_NONE {
         let m = pawns.pawns[mount_id]
-        let label = if m.kind == PAWN_VEHICLE { "E Drive" }
+        let label = if m.kind == PAWN_VEHICLE
+            && m.rider != PAWN_NONE { "E Ride" }
+            else if m.kind == PAWN_VEHICLE { "E Drive" }
             else if m.kind == PAWN_BED { "E Lie" }
             else { "E Sit" }
         return (ACT_MOUNT, mount_id, PAWN_NONE, label, m.pos)
@@ -512,6 +600,7 @@ pub fn play_prompt(player: Player, pawns: PawnWorld,
     let nearest_d: f64 = 3.5
     for i in 0..world.npcs.len() {
         if world.npcs[i].possessed { continue }
+        if world.npcs[i].dead { continue }
         let dx = world.npcs[i].pos.x - from.x
         let dz = world.npcs[i].pos.z - from.z
         let d = (dx * dx + dz * dz).sqrt()
@@ -588,6 +677,11 @@ pub fn play_possess_toggle(mut player: Player,
         id = seat_id
     }
     if id == PAWN_NONE { return "possess: no pawn in reach" }
+    if pawns.pawns[id].npc != PAWN_NONE
+        && pawns.pawns[id].npc < world.npcs.len()
+        && world.npcs[pawns.pawns[id].npc].dead {
+        return "possess refused: dead"
+    }
     if pawn_possess(mut pawns, id) {
         // Controller adopts pawn facing exactly: no inherited
         // offset between camera, body and walk direction.
@@ -619,22 +713,51 @@ pub fn play_sync_actor(mut player: Player, mut pawns: PawnWorld,
 
 // Drive the vehicle pawn `vid` from WASD, ground + box-push it,
 // riders follow. Shared by mounted-driver and possessed-cart.
+// Grade is sampled ahead/behind the axles on the same tile the
+// bbox3d heightfield was baked from; Space is the handbrake.
+// A box push-out that actually moves the cart scrubs speed
+// (crash), it does not slide along at full pace.
 fn play_drive(mut pawns: PawnWorld, vid: u64, input: WinInput,
     tile: TerrainTile, boxes: Vec<PhysBox>) {
     let throttle = (if input.w { 1.0 } else { 0.0 })
         - (if input.s { 1.0 } else { 0.0 })
     let steer = (if input.d { 1.0 } else { 0.0 })
         - (if input.a { 1.0 } else { 0.0 })
-    pawn_drive_step(mut pawns, vid, throttle, steer, input.shift)
+    let v0 = pawns.pawns[vid]
+    let f = pawn_forward(v0.yaw)
+    let ahead = tile_sample(tile,
+        v0.pos.x + f.x * 0.85, v0.pos.z + f.z * 0.85)
+    let behind = tile_sample(tile,
+        v0.pos.x - f.x * 0.85, v0.pos.z - f.z * 0.85)
+    let grade = (ahead - behind) / 1.70
+    pawn_drive_step_ex(mut pawns, vid, throttle, steer,
+        input.shift, input.space, grade)
     let v = pawns.pawns[vid].clone()
     let half = tile.size * 0.5 - 2.0
     v.pos = v3(clampf(v.pos.x, -half, half), v.pos.y,
         clampf(v.pos.z, -half, half))
     let pushed = phys_push_boxes(boxes, v.pos, 1.0, 1.5)
+    let pdx = pushed.x - v.pos.x
+    let pdz = pushed.z - v.pos.z
+    if pdx * pdx + pdz * pdz > 0.0004 {
+        v.speed = v.speed * 0.25
+    }
     v.pos = v3(pushed.x,
         tile_sample(tile, pushed.x, pushed.z), pushed.z)
     pawns.pawns[vid] = v
     pawn_sync_mounted(mut pawns)
+}
+
+// Vehicle camera: 9 m boom, heading gently follows the cart
+// while rolling (mouse input overrides for that tick).
+fn play_vehicle_camera(mut player: Player, pawns: PawnWorld,
+    vid: u64, input: WinInput) {
+    let v = pawns.pawns[vid]
+    if v.speed.abs() > 1.0 && input.mouse_dx == 0.0 {
+        player.yaw = play_turn_toward(player.yaw, v.yaw,
+            sim_step_dt() * 1.4)
+        player.face_yaw = player.yaw
+    }
 }
 
 // One controller tick: player input drives whatever pawn the
@@ -674,12 +797,16 @@ pub fn play_controller_step(mut player: Player,
     let c = pawns.pawns[controlled].clone()
     if c.kind == PAWN_VEHICLE {
         play_drive(mut pawns, controlled, input, tile, boxes)
+        play_vehicle_camera(mut player, pawns, controlled,
+            input)
         player.speed_now = pawns.pawns[controlled].speed.abs()
     } else if c.kind == PAWN_CHARACTER
         && c.mount != PAWN_NONE {
         let mount = pawns.pawns[c.mount]
         if mount.kind == PAWN_VEHICLE {
             play_drive(mut pawns, c.mount, input, tile, boxes)
+            play_vehicle_camera(mut player, pawns, c.mount,
+                input)
             player.speed_now =
                 pawns.pawns[c.mount].speed.abs()
         }
@@ -695,7 +822,8 @@ pub fn play_controller_step(mut player: Player,
             third_person: player.third_person,
             boom: player.boom, face_yaw: c.yaw, speed_now: 0.0,
             yaw: player.yaw, pitch: player.pitch,
-            dist: c.dist, ticks: 1u64, fly: player.fly }
+            dist: c.dist, ticks: 1u64, fly: player.fly,
+            crouch: player.crouch }
         let step_input = input
         step_input.mouse_dx = 0.0
         step_input.mouse_dy = 0.0
@@ -716,9 +844,17 @@ pub fn play_controller_step(mut player: Player,
     }
     // Seat pawn possessed: look only, above.
     player.ticks = player.ticks + 1u64
-    if player.boom < 5.0 {
-        player.boom = clampf(player.boom + sim_step_dt() * 3.0,
-            0.0, 5.0)
+    // Boom target: 9 m driving/possessing a vehicle, else 5 m.
+    let driving = (c.kind == PAWN_VEHICLE)
+        || (c.kind == PAWN_CHARACTER && c.mount != PAWN_NONE
+            && pawns.pawns[c.mount].kind == PAWN_VEHICLE)
+    let boom_want = if driving { 9.0 } else { 5.0 }
+    if player.boom < boom_want {
+        player.boom = clampf(
+            player.boom + sim_step_dt() * 4.0, 0.0, boom_want)
+    } else if player.boom > boom_want {
+        player.boom = clampf(
+            player.boom - sim_step_dt() * 3.0, boom_want, 12.0)
     }
     play_sync_actor(mut player, mut pawns, mut world)
 }
@@ -803,6 +939,40 @@ pub fn play_npc_sit_now(mut pawns: PawnWorld,
         world.npcs[i] = npc
         pawn_sync_npcs(mut pawns, mut world)
         if pawn_mount(mut pawns, world.npcs[i].pawn_id, chair) {
+            pawn_sync_npcs(mut pawns, mut world)
+            return i
+        }
+        return PAWN_NONE
+    }
+    PAWN_NONE
+}
+
+// Stage a companion NPC into the cart passenger seat through
+// the same mount verb (replay proof; nav order-to-cart is the
+// AI follow-up, same staging honesty as npc-sit). Returns the
+// NPC index or PAWN_NONE.
+pub fn play_npc_ride_now(mut pawns: PawnWorld,
+    mut world: NpcWorld, tile: TerrainTile) -> u64 {
+    pawn_sync_npcs(mut pawns, mut world)
+    let cart = pawn_first_of_kind(pawns, PAWN_VEHICLE)
+    if cart == PAWN_NONE
+        || pawns.pawns[cart].passenger != PAWN_NONE {
+        return PAWN_NONE
+    }
+    for i in 0..world.npcs.len() {
+        if world.npcs[i].mounted || world.npcs[i].possessed {
+            continue
+        }
+        if world.npcs.len() > 1u64
+            && world.npcs[i].slot == 0u64 { continue }
+        let npc = world.npcs[i].clone()
+        let cp = pawns.pawns[cart].pos
+        npc.pos = v3(cp.x + 1.6,
+            tile_sample(tile, cp.x + 1.6, cp.z), cp.z)
+        world.npcs[i] = npc
+        pawn_sync_npcs(mut pawns, mut world)
+        if pawn_mount_seat(mut pawns, world.npcs[i].pawn_id,
+            cart, 1u64) {
             pawn_sync_npcs(mut pawns, mut world)
             return i
         }
@@ -983,7 +1153,11 @@ pub fn replay_run(script: str, doc: StampDoc, tile: TerrainTile)
         NPC_DEFAULT_SEED, v3(player.x, 0.0, player.z))
     let pawns = pawn_demo_world(player, tile)
     pawn_sync_npcs(mut pawns, mut world)
-    let quests = quest_demo_load(player, tile, pawns.home)
+    let quests = quest_demo_load(player, tile, pawns.home, false)
+    let combat = combat_new()
+    let stealth = stealth_world_new()
+    let inv = inv_demo_setup(player, tile, pawns, world)
+    let demo_mode = false
     let passed: u64 = 0
     let failed: u64 = 0
     // Face layer state for `face` replay verbs (face.blood):
@@ -1021,16 +1195,32 @@ pub fn replay_run(script: str, doc: StampDoc, tile: TerrainTile)
             input.cycle_outfit = has_key(keys, "O")
             input.interact = has_key(keys, "E")
             input.possess = has_key(keys, "F")
+            input.click = has_key(keys, "CLICK")
+            input.reload = has_key(keys, "R")
+            input.use_item = has_key(keys, "U")
+            input.drop_item = has_key(keys, "X")
+            input.give_item = has_key(keys, "T")
+            for slot in 1..=5u64 {
+                if has_key(keys, "${slot}") {
+                    input.hotbar = slot
+                }
+            }
             for _i in 0..ticks {
                 let tick_input = input
                 if _i > 0u64 {
                     tick_input.interact = false
                     tick_input.possess = false
+                    tick_input.hotbar = 0u64
+                    tick_input.use_item = false
+                    tick_input.drop_item = false
+                    tick_input.give_item = false
                     tick_input.toggle_view = false
                     tick_input.toggle_fly = false
+                    tick_input.click = false
+                    tick_input.reload = false
                 }
                 let log = replay_tick(mut player, mut pawns,
-                    mut world, mut quests, tick_input, tile)
+                    mut world, mut quests, mut combat, mut stealth, mut inv, tick_input, tile, demo_mode)
                 if log != "" { out("replay ${log}\n")? }
             }
             out("replay input ${keys} ticks=${ticks} pos=(${player.x},${player.z}) dist=${player.dist}\n")?
@@ -1039,14 +1229,14 @@ pub fn replay_run(script: str, doc: StampDoc, tile: TerrainTile)
             input.mouse_dx = parse_f64(words[1u64])
             input.mouse_dy = parse_f64(words[2u64])
             let _log = replay_tick(mut player, mut pawns,
-                mut world, mut quests, input, tile)
+                mut world, mut quests, mut combat, mut stealth, mut inv, input, tile, demo_mode)
             out("replay look ${words[1u64]} ${words[2u64]} yaw=${player.yaw} pitch=${player.pitch}\n")?
         } else if verb == "step" && words.len() > 1u64 {
             let ticks = parse_u64(words[1u64])
             let input = win_input_new()
             for _i in 0..ticks {
                 let _log = replay_tick(mut player, mut pawns,
-                    mut world, mut quests, input, tile)
+                    mut world, mut quests, mut combat, mut stealth, mut inv, input, tile, demo_mode)
             }
             out("replay step ${ticks} ticks=${player.ticks}\n")?
         } else if verb == "npcs" && words.len() > 1u64 {
@@ -1057,6 +1247,7 @@ pub fn replay_run(script: str, doc: StampDoc, tile: TerrainTile)
                 v3(player.x, 0.0, player.z))
             pawns = pawn_demo_rebuild(player, tile, pawns)
             pawn_sync_npcs(mut pawns, mut world)
+            inv_seed_npcs(mut inv, world)
             let first = if world.npcs.is_empty() {
                 "none" } else {
                 "(${world.npcs[0u64].pos.x},${world.npcs[0u64].pos.z})->(${world.npcs[0u64].goal.x},${world.npcs[0u64].goal.z})" }
@@ -1069,13 +1260,71 @@ pub fn replay_run(script: str, doc: StampDoc, tile: TerrainTile)
             if pawns.pawns[pawns.home].mount != PAWN_NONE {
                 pawn_dismount(mut pawns, pawns.home)
             }
-            if !world.npcs.is_empty() {
-                player.x = world.npcs[0u64].pos.x + 3.0
-                player.z = world.npcs[0u64].pos.z
+            let idx = if words.len() > 1u64 {
+                parse_u64(words[1u64]) } else { 0u64 }
+            if idx < world.npcs.len() {
+                player.x = world.npcs[idx].pos.x + 3.0
+                player.z = world.npcs[idx].pos.z
                 player.y = tile_sample(tile, player.x, player.z)
                 player.grounded = true
+                let hp = pawns.pawns[pawns.home].clone()
+                hp.pos = v3(player.x, player.y, player.z)
+                pawns.pawns[pawns.home] = hp
             }
-            out("replay goto-npc pos=(${player.x},${player.z})\n")?
+            out("replay goto-npc ${idx} pos=(${player.x},${player.z})\n")?
+        } else if verb == "demo" {
+            // Night demo (docs/DEMO.md): swap in the Lantern
+            // Row quest document, village set, dusk hour and
+            // NPC roles. Same staging shape as goto-* verbs.
+            demo_mode = true
+            let anchor_player = player
+            anchor_player.x = pawns.anchor.x
+            anchor_player.z = pawns.anchor.z
+            quests = quest_demo_load(anchor_player, tile,
+                pawns.home, true)
+            world.hour = DEMO_HOUR
+            demo_apply_roles(mut world, tile, pawns.anchor.x,
+                pawns.anchor.z - 70.0)
+            for t in demo_village_tris(tile, pawns.anchor.x,
+                pawns.anchor.z - 70.0) {
+                scene.set.push(t)
+            }
+            out("replay demo Lantern Row quests=${quests.quests.len()} items=${quests.items.len()} areas=${quests.areas.len()} hour=${world.hour}\n")?
+        } else if verb == "goto-item" && words.len() > 1u64 {
+            for item in quests.items {
+                if item.name == words[1u64] {
+                    player.x = item.pos.x + 1.0
+                    player.z = item.pos.z
+                    player.y = tile_sample(tile, player.x,
+                        player.z)
+                    player.grounded = true
+                    let hp = pawns.pawns[pawns.home].clone()
+                    hp.pos = v3(player.x, player.y, player.z)
+                    pawns.pawns[pawns.home] = hp
+                }
+            }
+            out("replay goto-item ${words[1u64]} pos=(${player.x},${player.z})\n")?
+        } else if verb == "goto-place" && words.len() > 1u64 {
+            let at = quest_place_pos(quests, words[1u64])
+            player.x = at.x
+            player.z = at.z + 3.0
+            player.y = tile_sample(tile, player.x, player.z)
+            player.grounded = true
+            let hp = pawns.pawns[pawns.home].clone()
+            hp.pos = v3(player.x, player.y, player.z)
+            pawns.pawns[pawns.home] = hp
+            out("replay goto-place ${words[1u64]} pos=(${player.x},${player.z})\n")?
+        } else if verb == "look-at" && words.len() > 1u64 {
+            let at = quest_place_pos(quests, words[1u64])
+            let dx = at.x - player.x
+            let dz = at.z - player.z
+            let dy = at.y - (player.y + PLAY_EYE)
+            let flat = (dx * dx + dz * dz).sqrt()
+            player.yaw = dx.atan2(-dz)
+            player.face_yaw = player.yaw
+            player.pitch = dy.atan2(
+                if flat > 0.1 { flat } else { 0.1 })
+            out("replay look-at ${words[1u64]} yaw=${player.yaw} pitch=${player.pitch}\n")?
         } else if verb == "goto-parcel" {
             if !quests.items.is_empty() {
                 player.x = quests.items[0u64].pos.x + 1.0
@@ -1089,6 +1338,10 @@ pub fn replay_run(script: str, doc: StampDoc, tile: TerrainTile)
             out("replay goto-parcel pos=(${player.x},${player.z})\n")?
         } else if verb == "interact" {
             let log = quest_demo_take(mut quests, player, pawns)
+            if log == "" {
+                log = play_inv_pickup(mut inv, mut quests,
+                    player, pawns)
+            }
             if log == "" {
                 log = play_interact(mut player, mut pawns,
                     mut world, tile)
@@ -1124,10 +1377,54 @@ pub fn replay_run(script: str, doc: StampDoc, tile: TerrainTile)
             let idx = play_npc_sit_now(mut pawns, mut world,
                 tile)
             out("replay npc-sit idx=${idx} npc-mounts=${pawns.npc_mounts}\n")?
+        } else if verb == "npc-ride" {
+            let idx = play_npc_ride_now(mut pawns, mut world,
+                tile)
+            out("replay npc-ride idx=${idx} npc-mounts=${pawns.npc_mounts}\n")?
         } else if verb == "npc-stand" {
             let ok = play_npc_stand_now(mut pawns, mut world,
                 tile)
             out("replay npc-stand ok=${ok}\n")?
+        } else if verb == "shoot" {
+            // One mouse-click tick through replay_tick.
+            let input = win_input_new()
+            input.click = true
+            let log = replay_tick(mut player, mut pawns,
+                mut world, mut quests, mut combat, mut stealth, mut inv, input, tile, demo_mode)
+            out("replay shoot ${log} shots=${combat.shots} hits=${combat.hits} kills=${combat.kills}\n")?
+        } else if verb == "reload" {
+            let input = win_input_new()
+            input.reload = true
+            let log = replay_tick(mut player, mut pawns,
+                mut world, mut quests, mut combat, mut stealth, mut inv, input, tile, demo_mode)
+            out("replay reload ${log} ammo=${combat.ammo_mag} reserve=${combat.ammo_reserve}\n")?
+        } else if verb == "aim-npc" {
+            // Point the crosshair at npc idx chest (proof
+            // helper; real aim is the mouse).
+            let idx = if words.len() > 1u64 {
+                parse_u64(words[1u64]) } else { 0u64 }
+            if idx < world.npcs.len() {
+                let npc = world.npcs[idx]
+                let eye = play_head(player, tile)
+                let dx = npc.pos.x - eye.x
+                let dy = npc.pos.y - npc.pose_drop + 1.15
+                    - eye.y
+                let dz = npc.pos.z - eye.z
+                player.yaw = dx.atan2(-dz)
+                player.face_yaw = player.yaw
+                player.pitch = dy.atan2(
+                    (dx * dx + dz * dz).sqrt())
+            }
+            out("replay aim-npc ${idx} yaw=${player.yaw} pitch=${player.pitch}\n")?
+        } else if verb == "damage-player" && words.len() > 1u64 {
+            // Proof verb for death/respawn (guard fire is the
+            // in-game path, covered by unit tests + aggro).
+            let amount = parse_f64(words[1u64])
+            combat.invuln_until = 0u64
+            let died = combat_damage_player(mut combat,
+                mut player, mut pawns, mut world, tile,
+                amount, v3(player.x, player.y, player.z))
+            out("replay damage-player died=${died} health=${combat.player_health} deaths=${combat.player_deaths} pos=(${player.x},${player.z})\n")?
         } else if verb == "save" {
             // save [path]: versioned document (src/save.blood).
             // Replay has no quest world; quests save empty here,
@@ -1136,6 +1433,7 @@ pub fn replay_run(script: str, doc: StampDoc, tile: TerrainTile)
                 else { SAVE_PATH }
             let doc = save_capture(player, world,
                 quest_world_new())
+            save_capture_inv(mut doc, inv)
             let text = save_serialize(doc)
             let bytes = Vec.new<u8>()
             for k in 0..text.len() {
@@ -1161,6 +1459,8 @@ pub fn replay_run(script: str, doc: StampDoc, tile: TerrainTile)
                 let quests_tmp = quest_world_new()
                 let (persons_applied, _q) = save_apply(doc,
                     mut player, mut world, mut quests_tmp)
+                let _inv_applied = save_apply_inv(doc,
+                    mut inv)
                 out("replay load ${path} persons=${persons_applied} ticks=${player.ticks} pos=(${player.x},${player.z})\n")?
             } else {
                 failed = failed + 1u64
@@ -1198,6 +1498,15 @@ pub fn replay_run(script: str, doc: StampDoc, tile: TerrainTile)
                     tile_sample(tile, player.x, player.z) }
                 else if field == "ticks" {
                     player.ticks.to_f64() }
+                else if field == "inv-apples" {
+                    inv_count(inv, pawns.controlled,
+                        inv_def_index(inv, "apple")).to_f64() }
+                else if field == "inv-ground" {
+                    inv.ground.len().to_f64() }
+                else if field == "inv-pickups" {
+                    inv.pickups.to_f64() }
+                else if field == "inv-uses" {
+                    inv.uses.to_f64() }
                 else if field == "npcs" {
                     world.npcs.len().to_f64() }
                 else if field == "npc-dist" {
@@ -1220,6 +1529,24 @@ pub fn replay_run(script: str, doc: StampDoc, tile: TerrainTile)
                     else if world.npcs[0u64].promoted { 1.0 }
                     else { 0.0 } }
                 else if field == "hour" { world.hour }
+                else if field == "crouch" {
+                    if player.crouch { 1.0 } else { 0.0 } }
+                else if field == "stealth-meter" {
+                    stealth_max_meter(stealth, pawns.home) }
+                else if field == "stealth-state" {
+                    stealth_max_state(stealth, pawns.home)
+                        .to_f64() }
+                else if field == "stealth-seen" {
+                    stealth_seen_by(stealth, pawns.home)
+                        .to_f64() }
+                else if field == "stealth-spotted" {
+                    stealth.spotted_events.to_f64() }
+                else if field == "stealth-heard" {
+                    stealth.heard_events.to_f64() }
+                else if field == "stealth-light" {
+                    stealth_light_level_at(lighting_at_hour(
+                        world.hour, Vec.new<Light>(), 140.0),
+                        v3(player.x, player.y, player.z)) }
                 else if field == "npc-kind" {
                     if world.npcs.is_empty() { 0.0 }
                     else { world.npcs[0u64].kind.to_f64() } }
@@ -1275,13 +1602,50 @@ pub fn replay_run(script: str, doc: StampDoc, tile: TerrainTile)
                         PAWN_VEHICLE)
                     if id == PAWN_NONE { 0.0 }
                     else { pawns.pawns[id].pos.z } }
+                else if field == "vehicle-wheel" {
+                    let id = pawn_first_of_kind(pawns,
+                        PAWN_VEHICLE)
+                    if id == PAWN_NONE { 0.0 }
+                    else { pawns.pawns[id].wheel } }
+                else if field == "vehicle-steer" {
+                    let id = pawn_first_of_kind(pawns,
+                        PAWN_VEHICLE)
+                    if id == PAWN_NONE { 0.0 }
+                    else { pawns.pawns[id].steer } }
+                else if field == "vehicle-slope" {
+                    let id = pawn_first_of_kind(pawns,
+                        PAWN_VEHICLE)
+                    if id == PAWN_NONE { 0.0 }
+                    else { pawns.pawns[id].slope } }
+                else if field == "passenger" {
+                    let id = pawn_first_of_kind(pawns,
+                        PAWN_VEHICLE)
+                    if id == PAWN_NONE
+                        || pawns.pawns[id].passenger
+                            == PAWN_NONE { 0.0 } else { 1.0 } }
+                else if field == "passenger-gap" {
+                    let id = pawn_first_of_kind(pawns,
+                        PAWN_VEHICLE)
+                    if id == PAWN_NONE
+                        || pawns.pawns[id].passenger
+                            == PAWN_NONE { 99.0 }
+                    else {
+                        let cart = pawns.pawns[id]
+                        let seat = pawn_seat_point_slot(cart,
+                            1u64)
+                        let pp = pawns.pawns[cart.passenger].pos
+                        let dx = pp.x - seat.x
+                        let dz = pp.z - seat.z
+                        (dx * dx + dz * dz).sqrt() } }
+                else if field == "boom" { player.boom }
                 else if field == "rider-gap" {
                     let a = pawn_actor(pawns)
                     let ap = pawns.pawns[a]
                     if ap.mount == PAWN_NONE { 99.0 }
                     else {
-                        let seat = pawn_seat_point(
-                            pawns.pawns[ap.mount])
+                        let seat = pawn_seat_point_slot(
+                            pawns.pawns[ap.mount],
+                            ap.mount_seat)
                         let dx = ap.pos.x - seat.x
                         let dz = ap.pos.z - seat.z
                         (dx * dx + dz * dz).sqrt() } }
@@ -1306,6 +1670,22 @@ pub fn replay_run(script: str, doc: StampDoc, tile: TerrainTile)
                 else if field == "quest-stage" {
                     if quests.states.is_empty() { 0.0 }
                     else { quests.states[0u64].stage.to_f64() } }
+                else if field == "quests-done" {
+                    quest_done_count(quests).to_f64() }
+                else if field == "collectibles" {
+                    demo_collectibles(quests).0.to_f64() }
+                else if field == "collectibles-total" {
+                    demo_collectibles(quests).1.to_f64() }
+                else if field == "demo-won" {
+                    if demo_won(quests) { 1.0 } else { 0.0 } }
+                else if field == "npc-guards" {
+                    let n: f64 = 0.0
+                    for npc in world.npcs {
+                        if npc.kind == NPC_KIND_GUARD {
+                            n = n + 1.0
+                        }
+                    }
+                    n }
                 else if field == "face-happy" {
                     replay_face_pose(face_mode, face_since,
                         player.ticks).channels[FACE_HAPPY] }
@@ -1334,6 +1714,52 @@ pub fn replay_run(script: str, doc: StampDoc, tile: TerrainTile)
                         replay_face_pose(face_mode, face_since,
                             player.ticks))
                     morph_displacement(demo, w).0 }
+                else if field == "ammo" {
+                    combat.ammo_mag.to_f64() }
+                else if field == "reserve" {
+                    combat.ammo_reserve.to_f64() }
+                else if field == "reloading" {
+                    if combat.reload_until != 0u64 { 1.0 }
+                    else { 0.0 } }
+                else if field == "shots" {
+                    combat.shots.to_f64() }
+                else if field == "hits" {
+                    combat.hits.to_f64() }
+                else if field == "kills" {
+                    combat.kills.to_f64() }
+                else if field == "guard-shots" {
+                    combat.guard_shots.to_f64() }
+                else if field == "player-health" {
+                    combat.player_health }
+                else if field == "player-deaths" {
+                    combat.player_deaths.to_f64() }
+                else if field == "hit-zone" {
+                    combat.last_hit_zone.to_f64() }
+                else if field == "tracers" {
+                    combat.tracers.len().to_f64() }
+                else if field == "combat-particles" {
+                    combat.particles.spawned.to_f64() }
+                else if field == "sounds" {
+                    combat.sound_seq.to_f64() }
+                else if field == "npc-health" {
+                    if world.npcs.is_empty() { 0.0 }
+                    else { world.npcs[0u64].health } }
+                else if field == "npc-dead" {
+                    combat_dead_count(world).to_f64() }
+                else if field == "npc-fleeing" {
+                    combat_count_state(world, NPC_FLEE)
+                        .to_f64() }
+                else if field == "npc-aggro" {
+                    combat_count_state(world, NPC_AGGRO)
+                        .to_f64() }
+                else if field == "npc-flinch" {
+                    combat_flinching(world).to_f64() }
+                else if field == "npc-fall" {
+                    let m: f64 = 0.0
+                    for npc in world.npcs {
+                        if npc.fall > m { m = npc.fall }
+                    }
+                    m }
                 else { 0.0 }
             let ok = if op == ">" { got > want }
                 else if op == "<" { got < want }
@@ -1349,7 +1775,7 @@ pub fn replay_run(script: str, doc: StampDoc, tile: TerrainTile)
             out("replay unknown line: ${line} FAIL\n")?
         }
     }
-    out("replay done ticks=${player.ticks} pos=(${player.x},${player.z}) yaw=${player.yaw} dist=${player.dist} npcs=${world.npcs.len()} npc-arrivals=${world.arrivals} pawn=${pawn_controlled_name(pawns)} possesses=${pawns.possesses} mounts=${pawns.mounts} dismounts=${pawns.dismounts} npc-mounts=${pawns.npc_mounts} expect pass=${passed} fail=${failed}\n")?
+    out("replay done ticks=${player.ticks} pos=(${player.x},${player.z}) yaw=${player.yaw} dist=${player.dist} npcs=${world.npcs.len()} npc-arrivals=${world.arrivals} pawn=${pawn_controlled_name(pawns)} possesses=${pawns.possesses} mounts=${pawns.mounts} dismounts=${pawns.dismounts} npc-mounts=${pawns.npc_mounts} expect pass=${passed} fail=${failed} shots=${combat.shots} hits=${combat.hits} kills=${combat.kills} ammo=${combat.ammo_mag}/${combat.ammo_reserve} player-health=${combat.player_health} player-deaths=${combat.player_deaths}\n")?
     (passed, failed)
 }
 
@@ -1410,7 +1836,210 @@ pub fn split_words(line: str) -> Vec<str> {
 
 // Built-in proof script: walk to the plaza, look right, run on.
 pub fn replay_default_script() -> str {
-"step 90\nexpect grounded ~ 1\ninput SPACE --ticks 12\nexpect vy > 1\nstep 90\nexpect grounded ~ 1\ninput V --ticks 1\nexpect third ~ 0\nexpect body-visible ~ 0\ninput V --ticks 1\nexpect third ~ 1\nexpect body-visible ~ 1\nexpect cam-dist > 2\nnpcs 6 12345\nexpect npcs ~ 6\nshot play-start.png\ninput W --ticks 240\nexpect dist ~ 11\nshot play-mid.png\nlook 320 -20\nexpect yaw ~ 0.8\ninput W+SHIFT --ticks 120\nexpect dist ~ 25\nstep 3600\nexpect npc-dist > 40\nexpect npc-arrivals > 0\nexpect npc-pair-gap < 12\nshot play-end.png\ngoto-pawn chair\ninteract\nexpect mounted ~ 1\nexpect pose ~ 1\nstep 30\ninteract\nexpect mounted ~ 0\nexpect dismounts > 0\ngoto-pawn bed\ninteract\nexpect pose ~ 2\ninteract\nexpect mounted ~ 0\ngoto-pawn cart\ninteract\nexpect pose ~ 3\ninput W --ticks 180\nexpect vehicle-dist > 5\nexpect rider-gap < 0.1\ninput S --ticks 60\ninteract\nexpect mounted ~ 0\npossess\nexpect pawn-kind ~ 1\ninput W --ticks 120\nexpect vehicle-dist > 30\npossess\nexpect pawn-kind ~ 0\ngoto-npc\npossess\nexpect pawn-npc ~ 1\ninput W --ticks 60\nexpect pawn-dist > 2\npossess\nexpect pawn-npc ~ 0\nnpc-sit\nexpect npc-mounted ~ 1\nstep 120\nexpect npc-mounted ~ 1\nnpc-stand\nexpect npc-mounted ~ 0\nexpect mounts > 3\nexpect possesses > 3\nshot play-pawn.png\nface happy\nstep 30\nexpect face-happy > 0.8\nexpect face-disp > 0.005\nface talk\nstep 6\nexpect face-aa > 0.3\nexpect ticks ~ 4761\ngoto-parcel\nexpect parcel-dist < 2\ninteract\nexpect parcel-taken ~ 1\nexpect quest-stage > 2\ninput G --ticks 1\nexpect fly ~ 1\ninput W+SPACE --ticks 60\nexpect y > 5\ninput CTRL --ticks 30\ninput G --ticks 1\nexpect fly ~ 0\n"
+"step 90
+expect grounded ~ 1
+input SPACE --ticks 12
+expect vy > 1
+step 90
+expect grounded ~ 1
+input V --ticks 1
+expect third ~ 0
+expect body-visible ~ 0
+input V --ticks 1
+expect third ~ 1
+expect body-visible ~ 1
+expect cam-dist > 2
+npcs 6 12345
+expect npcs ~ 6
+shot play-start.png
+input W --ticks 240
+expect dist ~ 11
+shot play-mid.png
+look 320 -20
+expect yaw ~ 0.8
+input W+SHIFT --ticks 120
+expect dist ~ 25
+step 7200
+expect npc-dist > 40
+expect npc-arrivals > 0
+expect npc-pair-gap < 12
+shot play-end.png
+goto-pawn chair
+interact
+expect mounted ~ 1
+expect pose ~ 1
+step 30
+interact
+expect mounted ~ 0
+expect dismounts > 0
+goto-pawn bed
+interact
+expect pose ~ 2
+interact
+expect mounted ~ 0
+goto-pawn cart
+interact
+expect pose ~ 3
+input W --ticks 180
+expect vehicle-dist > 5
+expect rider-gap < 0.1
+input S --ticks 60
+interact
+expect mounted ~ 0
+possess
+expect pawn-kind ~ 1
+input W --ticks 240
+expect vehicle-dist > 30
+possess
+expect pawn-kind ~ 0
+goto-npc
+possess
+expect pawn-npc ~ 1
+input W --ticks 60
+expect pawn-dist > 2
+possess
+expect pawn-npc ~ 0
+npc-sit
+expect npc-mounted ~ 1
+step 120
+expect npc-mounted ~ 1
+npc-stand
+expect npc-mounted ~ 0
+expect mounts > 3
+expect possesses > 3
+shot play-pawn.png
+face happy
+step 30
+expect face-happy > 0.8
+expect face-disp > 0.005
+face talk
+step 6
+expect face-aa > 0.3
+expect ticks ~ 8481
+goto-parcel
+expect parcel-dist < 2
+interact
+expect parcel-taken ~ 1
+expect quest-stage > 2
+input G --ticks 1
+expect fly ~ 1
+input W+SPACE --ticks 60
+expect y > 5
+input CTRL --ticks 30
+input G --ticks 1
+expect fly ~ 0
+npcs 6 12345
+goto-npc 0
+aim-npc 0
+shoot
+expect shots ~ 1
+expect hits ~ 1
+expect ammo ~ 11
+expect npc-health < 100
+expect npc-fleeing > 0
+expect tracers > 0
+expect combat-particles > 0
+expect sounds > 0
+step 20
+aim-npc 0
+shoot
+step 20
+aim-npc 0
+shoot
+expect kills ~ 1
+expect npc-dead ~ 1
+step 90
+expect npc-fall > 0.9
+reload
+expect reloading ~ 1
+step 100
+expect ammo ~ 12
+expect reserve ~ 57
+goto-npc 4
+aim-npc 4
+shoot
+expect npc-aggro > 0
+step 600
+expect guard-shots > 0
+expect player-health < 100
+damage-player 500
+expect player-deaths ~ 1
+expect player-health ~ 100
+shot play-combat.png
+
+goto-pawn cart
+npc-ride
+expect passenger ~ 1
+interact
+expect mounted ~ 1
+input W+D --ticks 240
+expect vehicle-wheel > 10
+expect vehicle-steer > 0.05
+expect passenger-gap < 0.1
+expect boom > 7
+input SPACE --ticks 180
+expect vehicle-speed ~ 0
+interact
+expect passenger ~ 1
+npc-stand
+expect passenger ~ 0
+expect vehicle-dist > 20
+expect ticks ~ 9828
+demo
+expect quests-done ~ 0
+expect demo-won ~ 0
+expect collectibles-total ~ 6
+expect hour ~ 19.6
+goto-place village
+step 5
+expect quest-stage ~ 1
+look-at bell-sign
+shot demo-night.png
+goto-item shard-sign
+interact
+expect collectibles ~ 1
+goto-place sign-ring
+look-at town-sign
+step 60
+expect quest-stage ~ 2
+goto-item lantern-oil
+interact
+expect quest-stage ~ 3
+goto-place lamp-ring
+step 200
+expect quests-done ~ 1
+goto-item moth-well
+interact
+expect collectibles ~ 2
+goto-item shard-well
+interact
+goto-item moth-bakery
+interact
+goto-item moth-market
+interact
+expect collectibles ~ 5
+goto-place lamp-ring
+step 200
+expect quests-done ~ 2
+goto-place sign-ring
+look-at town-sign
+step 30
+goto-place bell-yard
+look-at bell-sign
+step 60
+goto-item bell-rope
+interact
+goto-item shard-bell
+interact
+expect collectibles ~ 6
+step 280
+goto-place village
+step 5
+goto-place sign-ring
+step 10
+expect quests-done ~ 3
+expect demo-won ~ 1
+"
 }
 
 // ---- Window loop -------------------------------------------------
@@ -1443,7 +2072,8 @@ pub const UI_ID_TALK: u64 = 200
 
 fn play_ui_hud(font: UiFont, ptr: UiPointer, hud_ms: f64,
     times: Vec<f64>, screen_w: f64, screen_h: f64,
-    pawn_label: str, profile_lines: Vec<str>)
+    pawn_label: str, profile_lines: Vec<str>,
+    combat: CombatState, inv_line: str)
     -> Vec<UiPlaced> {
     let out = Vec.new<UiPlaced>()
     let fps = if hud_ms > 0.0 { 1000.0 / hud_ms } else { 0.0 }
@@ -1508,6 +2138,38 @@ fn play_ui_hud(font: UiFont, ptr: UiPointer, hud_ms: f64,
     out.push(UiPlaced {
         surface: ui_surface_screen(bx, by, UI_DEPTH_TOP),
         draw: bd })
+    // Crosshair for the centre-ray pointer. Hitmarker: red
+    // x briefly after a hit (no damage numbers, ever);
+    // grey while reloading, amber when the mag is empty.
+    let hitmark = combat.tick < combat.hitmarker_until
+    let cross = ui_label(if hitmark { "x" } else { "+" },
+        if hitmark { 26.0 } else { 20.0 })
+    cross.a = 0.9
+    if hitmark {
+        cross.r = 1.0; cross.g = 0.25; cross.b = 0.20
+    } else if combat.reload_until != 0u64 {
+        cross.r = 0.55; cross.g = 0.55; cross.b = 0.55
+    } else if combat.ammo_mag == 0u64 {
+        cross.r = 1.0; cross.g = 0.70; cross.b = 0.25
+    }
+    // Hotbar (inventory): bottom-centre, one line.
+    if inv_line != "" {
+        let hot = ui_label(inv_line, 16.0)
+        hot.r = 0.95; hot.g = 0.92; hot.b = 0.80
+        let hkids = Vec.new<UiNode>()
+        hkids.push(hot)
+        let hpanel = ui_panel(hkids)
+        hpanel.pad = 8.0
+        hpanel.bg_r = 0.05; hpanel.bg_g = 0.04
+        hpanel.bg_b = 0.03; hpanel.bg_a = 0.82
+        let hd = ui_draw_new()
+        ui_emit_root(mut hd, font, hpanel, ptr)
+        let (hx, hy) = ui_anchor_origin(UI_ANCHOR_BC, 14.0,
+            hd.root_w, hd.root_h, screen_w, screen_h)
+        out.push(UiPlaced {
+            surface: ui_surface_screen(hx, hy, UI_DEPTH_TOP),
+            draw: hd })
+    }
     // Crosshair for the centre-ray pointer.
     let cross = ui_label("+", 20.0)
     cross.a = 0.8
@@ -1518,12 +2180,51 @@ fn play_ui_hud(font: UiFont, ptr: UiPointer, hud_ms: f64,
     out.push(UiPlaced {
         surface: ui_surface_screen(cx, cy, UI_DEPTH_TOP),
         draw: cd })
+    // Combat cluster bottom-left: health bar (bar only, no
+    // number) + ammo count + reload prompt.
+    let hp_frac = clampf(combat.player_health
+        / COMBAT_PLAYER_HEALTH, 0.0, 1.0)
+    let hp_bar = ui_progress(
+        (hp_frac * 32.0).floor() / 32.0, 220.0, 14.0)
+    if combat.tick < combat.hurt_until || hp_frac < 0.3 {
+        hp_bar.r = 0.95; hp_bar.g = 0.30; hp_bar.b = 0.25
+    } else if hp_frac < 0.6 {
+        hp_bar.r = 0.95; hp_bar.g = 0.75; hp_bar.b = 0.30
+    }
+    let ammo_label = ui_label(
+        if combat.reload_until != 0u64 {
+            "RELOADING"
+        } else if combat.ammo_mag == 0u64 {
+            "R RELOAD"
+        } else {
+            "${combat.ammo_mag} / ${combat.ammo_reserve}"
+        }, 20.0)
+    ammo_label.weight = 1.2
+    if combat.ammo_mag == 0u64
+        && combat.reload_until == 0u64 {
+        ammo_label.r = 1.0; ammo_label.g = 0.70
+        ammo_label.b = 0.25
+    }
+    let combat_kids = Vec.new<UiNode>()
+    combat_kids.push(hp_bar)
+    combat_kids.push(ammo_label)
+    let combat_panel = ui_panel(combat_kids)
+    combat_panel.bg_a = 0.55
+    let kd = ui_draw_new()
+    ui_emit_root(mut kd, font, combat_panel, ptr)
+    let (kx, ky) = ui_anchor_origin(UI_ANCHOR_BL, 16.0,
+        kd.root_w, kd.root_h, screen_w, screen_h)
+    out.push(UiPlaced {
+        surface: ui_surface_screen(kx, ky, UI_DEPTH_TOP),
+        draw: kd })
     out
 }
 
 fn play_ui_sign(font: UiFont, ptr: UiPointer, centre: V3,
-    npc_count: u64, hour: f64) -> UiPlaced {
-    let title = ui_label("TOWN PAD", 36.0)
+    npc_count: u64, hour: f64, quests: QuestWorld,
+    demo: bool) -> UiPlaced {
+    let title = ui_label(
+        if demo { "LANTERN ROW" } else { "TOWN PAD" }, 36.0)
     title.weight = 1.3
     title.r = 1.0; title.g = 0.92; title.b = 0.75
     let sub = ui_label(
@@ -1539,6 +2240,12 @@ fn play_ui_sign(font: UiFont, ptr: UiPointer, centre: V3,
     kids.push(sub)
     kids.push(day)
     kids.push(hint)
+    // Mural: recent chronicle tail on the town sign.
+    for line in chronicle_mural_lines(quests, 3u64) {
+        let mural = ui_label(line, 15.0)
+        mural.r = 0.92; mural.g = 0.85; mural.b = 0.70
+        kids.push(mural)
+    }
     let panel = ui_panel(kids)
     panel.align = UI_CENTER
     panel.pad = 16.0
@@ -1565,22 +2272,36 @@ fn play_ui_build(font: UiFont, ptr: UiPointer, player: Player,
     screen_h: f64, hud_ms: f64, times: Vec<f64>,
     sign_centre: V3, pawn_label: str, prompt_label: str,
     prompt_anchor: V3, quests: QuestWorld,
-    profile_lines: Vec<str>) -> Vec<UiPlaced> {
+    profile_lines: Vec<str>,
+    combat: CombatState, inv_line: str, demo: bool,
+    tile: TerrainTile) -> Vec<UiPlaced> {
     let placed = play_ui_hud(font, ptr, hud_ms, times,
-        screen_w, screen_h, pawn_label, profile_lines)
+        screen_w, screen_h, pawn_label, profile_lines,
+        combat, inv_line)
     for tp in quest_tracker_ui_at(quests, font, ptr,
         screen_w, screen_h,
         v3(player.x, player.y, player.z), true) {
         placed.push(tp.clone())
     }
     placed.push(play_ui_sign(font, ptr, sign_centre,
-        world.npcs.len(), world.hour))
+        world.npcs.len(), world.hour, quests, demo))
+    if demo {
+        for hp in demo_hud_ui(quests, font, ptr, screen_w,
+            screen_h) {
+            placed.push(hp.clone())
+        }
+        for sp in demo_sign_ui(tile, sign_centre.x,
+            sign_centre.z - 16.0, font, ptr) {
+            placed.push(sp.clone())
+        }
+    }
     // Nearest NPC (prompt) + nameplate candidates within 45 m,
     // nearest 14 by simple selection.
     let nearest: u64 = world.npcs.len()
     let nearest_d: f64 = 1000000.0
     let cand = Vec.new<f64>() // interleaved dist, index
     for i in 0..world.npcs.len() {
+        if world.npcs[i].dead { continue }
         let dx = world.npcs[i].pos.x - player.x
         let dz = world.npcs[i].pos.z - player.z
         let dist = (dx * dx + dz * dz).sqrt()
@@ -1649,9 +2370,11 @@ fn play_ui_build(font: UiFont, ptr: UiPointer, player: Player,
                 0.5, 1.0, UI_DEPTH_TESTED),
             draw: d })
     }
-    // Quest item marker: always-on-top billboard so the
-    // parcel is findable across the pad.
+    // Quest item markers: always-on-top billboards so items
+    // are findable across the pad/village (cap 8).
+    let markers: u64 = 0
     for item in quests.items {
+        if markers >= 8u64 { break }
         if item.taken { continue }
         let dx = item.pos.x - player.x
         let dz = item.pos.z - player.z
@@ -1678,7 +2401,7 @@ fn play_ui_build(font: UiFont, ptr: UiPointer, player: Player,
                 eye, target, mscale, md.root_w, md.root_h,
                 0.5, 1.0, UI_DEPTH_TOP),
             draw: md })
-        break
+        markers = markers + 1u64
     }
     // Interaction prompt billboard (mount/dismount/talk).
     if prompt_label != "" {
@@ -1720,7 +2443,8 @@ fn play_ui_build(font: UiFont, ptr: UiPointer, player: Player,
 // drains effects: bark panel, spawn pawn, schedule log.
 
 fn quest_demo_load(player: Player, tile: TerrainTile,
-    home: u64) -> QuestWorld needs { std.sys.Fs } {
+    home: u64, demo: bool) -> QuestWorld
+    needs { std.sys.Fs } {
     let pad_x = player.x
     let pad_z = player.z - 70.0
     let anchors = Vec.new<Anchor>()
@@ -1731,8 +2455,15 @@ fn quest_demo_load(player: Player, tile: TerrainTile,
         pad_z + 16.0) })
     anchors.push(Anchor { name: "spawn",
         pos: v3(player.x, player.y, player.z) })
+    // Bell tower base, terrain-grounded: the lane drops
+    // several metres south of the pad, so pad-relative y
+    // would float the bell-sign look target above its sign.
+    anchors.push(Anchor { name: "bell", pos: v3(pad_x + 12.0,
+        tile_sample(tile, pad_x + 12.0, pad_z + 57.0),
+        pad_z + 57.0) })
     let raw = try {
-        std.sys.Fs.read("quests/demo.quests")?
+        std.sys.Fs.read(if demo { DEMO_QUEST_PATH }
+            else { "quests/demo.quests" })?
     } catch {
         e => Vec.new<u8>()
     }
@@ -1743,6 +2474,23 @@ fn quest_demo_load(player: Player, tile: TerrainTile,
         Result.Err(_) => "",
     }
     let quests = quest_doc_parse(text, anchors)
+    if demo {
+        // Ground-snap authored area/item heights: doc y is
+        // pad-relative, terrain falls away south, and area
+        // volumes / item markers must sit on the lane, not
+        // at pad height. Height above local ground is kept.
+        let pad_y = tile_sample(tile, pad_x, pad_z)
+        for i in 0..quests.areas.len() {
+            let c = quests.areas[i].centre
+            quests.areas[i].centre = v3(c.x,
+                tile_sample(tile, c.x, c.z) + (c.y - pad_y), c.z)
+        }
+        for i in 0..quests.items.len() {
+            let p = quests.items[i].pos
+            quests.items[i].pos = v3(p.x,
+                tile_sample(tile, p.x, p.z) + (p.y - pad_y), p.z)
+        }
+    }
     quests.player_actor = home
     quest_subscribe(mut quests, 10u64, "memory", 10u64, 0u64)
     quest_subscribe(mut quests, 20u64, "quests", 20u64, 0u64)
@@ -1777,6 +2525,19 @@ fn quest_demo_step(mut quests: QuestWorld, player: Player,
         }
     }
     quest_area_step(mut quests, actors)
+    // Gossip at 1 Hz: NPCs in talk radius retell memories
+    // (mutation in memory.blood); change-only, not per tick.
+    if quests.tick % 60u64 == 0u64 {
+        let contacts = Vec.new<Witness>()
+        for npc in world.npcs {
+            if npc.pawn_id != PAWN_NONE {
+                contacts.push(Witness {
+                    owner: npc.pawn_id, pos: npc.pos,
+                    radius: 4.0 })
+            }
+        }
+        let _told = memory_gossip_step(mut quests, contacts)
+    }
     let view = pawn_view_player(player, pawns)
     let eye = v3(view.x, view.y + PLAY_EYE, view.z)
     let cp = player.pitch.cos()
@@ -1862,6 +2623,136 @@ fn quest_demo_item(quests: QuestWorld, player: Player)
         }
     }
     (quests.items.len(), v3(player.x, player.y, player.z))
+}
+
+// ---- inventory demo wiring (docs/INVENTORY.md) -------------
+// Ground items by spawn + NPC seed carry; owner is the pawn
+// id, so possessing an NPC carries/uses THEIR inventory.
+pub fn inv_demo_setup(player: Player, tile: TerrainTile,
+    pawns: PawnWorld, world: NpcWorld) -> InvWorld {
+    let inv = inv_demo_world()
+    let spots = ["apple", "apple", "torch", "bandage"]
+    for i in 0..4u64 {
+        let x = player.x - 2.4 + i.to_f64() * 1.6
+        let z = player.z - 4.0
+        inv_spawn_ground(mut inv,
+            inv_def_index(inv, spots[i]), 1u64,
+            v3(x, tile_sample(tile, x, z), z), PAWN_NONE)
+    }
+    let _ = inv_add(mut inv, pawns.home,
+        inv_def_index(inv, "apple"), 1u64)
+    inv_seed_npcs(mut inv, world)
+    inv
+}
+
+pub fn inv_seed_npcs(mut inv: InvWorld, world: NpcWorld) {
+    for npc in world.npcs {
+        if npc.pawn_id != PAWN_NONE {
+            inv_npc_seed(mut inv, npc.pawn_id, npc.kind)
+        }
+    }
+}
+
+// One inventory input edge (1-5/R/X/T) for the controlled
+// pawn. Returns a log line or "". E pickup is separate
+// (play_inv_pickup) so quest-take keeps priority.
+pub fn play_inv_input(mut inv: InvWorld,
+    mut quests: QuestWorld, player: Player,
+    pawns: PawnWorld, world: NpcWorld,
+    input: WinInput) -> str {
+    let owner = pawns.controlled
+    let pos = v3(player.x, player.y, player.z)
+    if input.hotbar >= 1u64 && input.hotbar <= 5u64 {
+        inv_hotbar_select(mut inv, owner, input.hotbar - 1u64)
+        return "inv select ${input.hotbar}"
+    }
+    if input.use_item {
+        let (rc, fx, amt, name) = inv_use_selected(mut inv,
+            mut quests, owner, pos)
+        if rc == INV_OK {
+            return "inv use ${name} fx=${fx} amt=${amt}"
+        }
+        return "inv use refused rc=${rc}"
+    }
+    if input.drop_item {
+        let def = inv_selected_def(inv, owner)
+        if def == INV_NONE { return "inv drop empty" }
+        let rc = inv_drop(mut inv, mut quests, owner, def,
+            1u64, v3(player.x + player.yaw.sin() * 0.8,
+                player.y, player.z - player.yaw.cos() * 0.8))
+        return "inv drop ${inv.defs[def].name} rc=${rc}"
+    }
+    if input.give_item {
+        let def = inv_selected_def(inv, owner)
+        if def == INV_NONE { return "inv give empty" }
+        // Nearest NPC within 3.5 m receives it.
+        let best: u64 = PAWN_NONE
+        let best_d: f64 = 12.25
+        let best_name = ""
+        for npc in world.npcs {
+            if npc.pawn_id == PAWN_NONE
+                || npc.pawn_id == owner { continue }
+            let dx = npc.pos.x - player.x
+            let dz = npc.pos.z - player.z
+            let d = dx * dx + dz * dz
+            if d < best_d {
+                best_d = d; best = npc.pawn_id
+                best_name = npc_name(npc.name_idx)
+            }
+        }
+        if best == PAWN_NONE { return "inv give no-one-near" }
+        let rc = inv_give(mut inv, mut quests, owner, best,
+            def, 1u64, pos)
+        return "inv give ${inv.defs[def].name} -> ${best_name} rc=${rc}"
+    }
+    ""
+}
+
+pub fn play_inv_pickup(mut inv: InvWorld,
+    mut quests: QuestWorld, player: Player,
+    pawns: PawnWorld) -> str {
+    let (rc, name) = inv_pickup(mut inv, mut quests,
+        pawns.controlled, v3(player.x, player.y, player.z))
+    if rc == INV_OK { return "inv pickup ${name}" }
+    if rc == INV_STOLEN { return "inv STEAL ${name}" }
+    if rc == INV_FULL { return "inv full ${name}" }
+    ""
+}
+
+// Ground item props: small coloured box per item (kind
+// colour), same dynamic tri stream as quest parcels.
+pub fn inv_ground_tris(inv: InvWorld, tile: TerrainTile)
+    -> Vec<Tri> {
+    let tris = Vec.new<Tri>()
+    for item in inv.ground {
+        let gy = tile_sample(tile, item.pos.x, item.pos.z)
+        let c = v3(item.pos.x, gy + 0.16, item.pos.z)
+        let h: f64 = 0.16
+        let base = match inv.defs[item.def].kind {
+            1u64 => col(0.85, 0.25, 0.20),
+            2u64 => col(0.95, 0.60, 0.15),
+            3u64 => col(0.90, 0.80, 0.25),
+            _ => col(0.55, 0.58, 0.62),
+        }
+        let v = [
+            v3(c.x-h,c.y-h,c.z-h), v3(c.x+h,c.y-h,c.z-h),
+            v3(c.x+h,c.y+h,c.z-h), v3(c.x-h,c.y+h,c.z-h),
+            v3(c.x-h,c.y-h,c.z+h), v3(c.x+h,c.y-h,c.z+h),
+            v3(c.x+h,c.y+h,c.z+h), v3(c.x-h,c.y+h,c.z+h)]
+        let faces = [0u64,1,2, 0,2,3, 5,4,7, 5,7,6,
+            4,0,3, 4,3,7, 1,5,6, 1,6,2,
+            3,2,6, 3,6,7, 4,5,1, 4,1,0]
+        for f in 0..12u64 {
+            let shade = if f < 4u64 { 0.8 }
+                else if f >= 8u64 { 1.0 } else { 0.92 }
+            let fc = cscale(base, shade)
+            tris.push(Tri { a: v[faces[f*3u64]],
+                b: v[faces[f*3u64+1u64]],
+                c: v[faces[f*3u64+2u64]],
+                ca: fc, cb: fc, cc: fc })
+        }
+    }
+    tris
 }
 
 // ---- animation demo wiring (docs/ANIMATION.md) --------------
@@ -2091,8 +2982,16 @@ pub fn play_item_tris(quests: QuestWorld, tile: TerrainTile,
         let hx: f64 = 0.42
         let hy: f64 = 0.28
         let hz: f64 = 0.32
-        let card = col(0.85, 0.62, 0.34)
-        let tape = col(0.95, 0.80, 0.30)
+        let card = if item.name.contains("lantern-oil") {
+            col(0.25, 0.35, 0.55)
+        } else if item.name.contains("bell-rope") {
+            col(0.55, 0.40, 0.20)
+        } else { col(0.85, 0.62, 0.34) }
+        let tape = if item.name.contains("moth-") {
+            col(2.6, 1.7, 0.55)
+        } else if item.name.contains("shard-") {
+            col(0.45, 1.9, 2.5)
+        } else { col(0.95, 0.80, 0.30) }
         // 6 faces, 12 tris (axis-aligned parcel).
         let v = [
             v3(c.x-hx,c.y-hy,c.z-hz), v3(c.x+hx,c.y-hy,c.z-hz),
@@ -2111,7 +3010,8 @@ pub fn play_item_tris(quests: QuestWorld, tile: TerrainTile,
                 c: v[faces[f*3u64+2u64]],
                 ca: fc, cb: fc, cc: fc })
         }
-        // Marker diamond above, bobbing.
+        // Marker diamond above, bobbing. Collectibles are
+        // the diamond itself, larger and emissive.
         let my = gy + 1.25 + bob
         let top = v3(c.x, my + 0.22, c.z)
         let bot = v3(c.x, my - 0.22, c.z)
@@ -2125,11 +3025,11 @@ pub fn play_item_tris(quests: QuestWorld, tile: TerrainTile,
     tris
 }
 
-pub fn play_loop(doc: StampDoc, tile: TerrainTile, w: u64,
+pub fn play_loop(mut doc: StampDoc, mut tile: TerrainTile, w: u64,
     h: u64, max_frames: u64, uncapped: bool,
     npc_count: u64, move model: GltfModel,
     light_count: u64, hour: f64, cycle: bool, dynres_on: bool,
-    cloud_tier: u64, msaa_want: u64, shadow_tier: u64, grass_tier: u64, ring_lighting: bool, vol_tier: u64, move win: Window)
+    cloud_tier: u64, msaa_want: u64, shadow_tier: u64, grass_tier: u64, tree_tier: u64, ring_lighting: bool, vol_tier: u64, weather_state: u64, watch_path: str, demo: bool, move win: Window)
     needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, X11Lib, WlLib, PadLib, std.Unsafe, AudioLib, bgpu.Gpu, std.Log }
     fails { std.sys.IoError } {
     let hour = hour // owned copy; --cycle advances it
@@ -2144,8 +3044,19 @@ pub fn play_loop(doc: StampDoc, tile: TerrainTile, w: u64,
     // Grass tiles (docs/GRASS.md): world-anchored 16 m
     // tiles, initial fill here under the loading screen;
     // walking places only new edge tiles, budgeted/frame.
+    // Weather (docs/WEATHER.md): --weather state|auto,
+    // default clear = pre-weather frame exactly.
+    let weather = weather_new(weather_state, 424242u64)
+    let precip = particles_new(WEATHER_PRECIP_MAX)
+    let shelter_timer: f64 = 10.0
+    let shelter_orders: u64 = 0
     let grass_field = grass_field_new(grass_tier, 777u64)
     let grass_uploads = grass_field_update(mut grass_field,
+        tile, player.x, player.z, 100000000u64)
+    // Tree tiles (docs/TREES.md): same world-anchored
+    // slot pool at 32 m tiles; initial fill here.
+    let tree_field = tree_field_new(tree_tier, 4242u64)
+    let tree_uploads = tree_field_update(mut tree_field,
         tile, player.x, player.z, 100000000u64)
     // NPC base placement (centred, feet y=0) computed before
     // the model moves into the scene. World grid from the play
@@ -2156,6 +3067,10 @@ pub fn play_loop(doc: StampDoc, tile: TerrainTile, w: u64,
     let face_rig = face_rig_from_model(model)
     let world = npc_world_from_tile(tile, npc_count,
         NPC_DEFAULT_SEED, v3(player.x, 0.0, player.z))
+    if demo {
+        demo_apply_roles(mut world, tile, player.x,
+            player.z - 70.0)
+    }
     // Animation core: blend/look/IK states for player+NPCs
     // (docs/ANIMATION.md). Built before the model moves
     // into the scene; place scale from the base placement.
@@ -2170,8 +3085,20 @@ pub fn play_loop(doc: StampDoc, tile: TerrainTile, w: u64,
     // Lighting demo rig at the pad (docs/LIGHTING.md):
     // torches/spots/area windows, fixtures in the static
     // set so they cast and cache with the terrain.
+    // Demo house (docs/INTERIORS.md): portal rooms east of
+    // the pad, front door facing spawn. Shell is static;
+    // room props draw per-frame through the portal culling
+    // set, lamps join the clustered light list, walls/glass/
+    // furniture join the capsule colliders. Seamless enter:
+    // same world, door swings, no load.
+    let house = house_demo(v3(pad_x + 30.0, 0.0,
+        pad_z + 34.0),
+        tile_sample(tile, pad_x + 30.0, pad_z + 34.0) + 0.12)
+    for t in house_shell_tris(house) { scene.set.push(t) }
+    let house_vis_tris: u64 = 0
     let demo_lights = lighting_demo_lights(light_count,
         v3(pad_x, pad_y, pad_z))
+    for l in house_lights(house) { demo_lights.push(l.clone()) }
     for i in 0..demo_lights.len() {
         let lp = demo_lights[i].pos
         demo_lights[i].pos = v3(lp.x,
@@ -2181,14 +3108,34 @@ pub fn play_loop(doc: StampDoc, tile: TerrainTile, w: u64,
     for t in lighting_demo_tris(demo_lights) {
         scene.set.push(t)
     }
-    let play_lighting = lighting_at_hour(hour, demo_lights,
+    if demo {
+        // Authored village: set tris into the static scene
+        // (shadow cache covers them), lamp point lights in
+        // addition to any --lights spiral rig. Village
+        // lights are already terrain-grounded and their
+        // fixtures are in the village tris, so they join
+        // after the spiral re-ground/fixture pass.
+        for t in demo_village_tris(tile, pad_x, pad_z) {
+            scene.set.push(t)
+        }
+        for l in demo_lamp_lights(tile, pad_x, pad_z) {
+            demo_lights.push(l.clone())
+        }
+    }
+    let play_lighting = lighting_at_hour(hour, demo_lights.clone(),
         140.0)
     lighting_set_shadow_tier(mut play_lighting, shadow_tier)
+    weather_apply_lighting(weather, mut play_lighting)
     scene_set_lighting(mut scene, move play_lighting)
     let boxes = phys_town_boxes(pad_x, pad_y, pad_z)
+    for b in house_colliders(house) { boxes.push(b.clone()) }
     let pawns = pawn_demo_world(player, tile)
     pawn_sync_npcs(mut pawns, mut world)
-    let quests = quest_demo_load(player, tile, pawns.home)
+    let quests = quest_demo_load(player, tile, pawns.home, false)
+    let combat = combat_new()
+    let stealth = stealth_world_new()
+    let inv = inv_demo_setup(player, tile, pawns, world)
+    let demo_mode = false
     let quest_mounts_seen: u64 = 0
     let quest_dismounts_seen: u64 = 0
     // AI sitting state (play_npc_sit_tick).
@@ -2226,8 +3173,16 @@ pub fn play_loop(doc: StampDoc, tile: TerrainTile, w: u64,
         v3(0.0, 1.0, 0.0), 90.0)
     let mixer = mixer_new()
     let audio_out = audio_open()
-    let _pad_tone = audio_play_tone(mut mixer, 196.0, 0.12,
-        v3(pad_x, pad_y + 1.5, pad_z), true, 0.0)
+    // Pad tone on the music bus (ducked by dialogue), wind
+    // ambience synth underneath (no samples), footsteps by
+    // distance travelled in the audio tick below.
+    let _pad_tone = audio_play_tone_prio(mut mixer, 196.0,
+        0.12, v3(pad_x, pad_y + 1.5, pad_z), true, 0.0,
+        PRIO_NORMAL, BUS_MUSIC)
+    let _wind = audio_play_synth(mut mixer, SYNTH_WIND, 0.05,
+        v3(pad_x, pad_y + 2.0, pad_z), false, 0.0, 0.45, 0u64)
+    let footstep_acc: f64 = 0.0
+    let prev_ear = v3(player.x, player.y + PLAY_EYE, player.z)
     let prof = prof_new()
     let pass_sim = prof_pass_slot(mut prof, "sim")
     let pass_ui = prof_pass_slot(mut prof, "ui")
@@ -2239,7 +3194,7 @@ pub fn play_loop(doc: StampDoc, tile: TerrainTile, w: u64,
     let tris = scene.set.len()
     window_loading(mut win, 0.90, "Opening GPU")
     let opened_gpu = try {
-        gpu_play_open(move scene, win.dpy, win.win, win.backend, win.w, win.h, uncapped, npc_count + 1u64, cloud_tier, msaa_want, vol_tier)?
+        gpu_play_open(move scene, win.dpy, win.win, win.backend, win.w, win.h, uncapped, npc_count + 2u64, cloud_tier, msaa_want, vol_tier)?
     } catch {
         e => {
             out("play gpu unavailable: ${e.message}\n")?
@@ -2251,10 +3206,13 @@ pub fn play_loop(doc: StampDoc, tile: TerrainTile, w: u64,
     gpu_play_grass_init(mut gpu, grass_tier)
     gpu_play_grass_upload(mut gpu, grass_uploads,
         grass_field.slot_count)
+    gpu_play_tree_init(mut gpu, tree_tier)
+    gpu_play_tree_upload(mut gpu, tree_uploads,
+        tree_field.slot_count)
     window_loading(mut win, 1.0, "Ready")
     window_loading_done(mut win)
     errdefer gpu_play_close(move gpu)
-    out("play ${win.w}x${win.h} gpu-error=\"${gpu.gpu_error}\" adapter=\"${gpu.adapter_label}\" msaa=${gpu.msaa_count} present=${gpu.present_label} tris=${tris} npcs=${world.npcs.len()} quests=${quests.quests.len()} quest-errors=${quests.errors.len()} lights=${light_count} grass-recentres=${grass_field.recentres} grass-tiles=${grass_field.tiles_placed} grass-upload-bytes=${grass_field.upload_bytes} clouds=${cloud_tier_label(cloud_tier)} volumetric=${froxel_tier_label(vol_tier)} shadows=${shadow_tier_label(shadow_tier)} grass=${grass_tier_label(grass_tier)} grass-instances=${grass_field_total(grass_field)} time=${hour} cycle=${cycle} audio=${audio_out.label} pad=${if pad.present { pad.path } else { "none" }} dynres=${dynres_on} crates=${phys.crates.len()} WASD + mouse, Shift run, Space jump, E use (sit/drive/talk), F possess, V view, O outfit, G fly, P profile, F5 save, F9 load, Esc mouse lock, Q quit\n")?
+    out("play ${win.w}x${win.h} gpu-error=\"${gpu.gpu_error}\" adapter=\"${gpu.adapter_label}\" msaa=${gpu.msaa_count} present=${gpu.present_label} tris=${tris} npcs=${world.npcs.len()} quests=${quests.quests.len()} quest-errors=${quests.errors.len()} lights=${light_count} grass-recentres=${grass_field.recentres} grass-tiles=${grass_field.tiles_placed} grass-upload-bytes=${grass_field.upload_bytes} tree-recentres=${tree_field.recentres} tree-upload-bytes=${tree_field.upload_bytes} clouds=${cloud_tier_label(cloud_tier)} volumetric=${froxel_tier_label(vol_tier)} shadows=${shadow_tier_label(shadow_tier)} grass=${grass_tier_label(grass_tier)} grass-instances=${grass_field_total(grass_field)} trees=${tree_tier_label(tree_tier)} tree-instances=${tree_field_total(tree_field)} tree-tiles=${tree_field.tiles_placed} time=${hour} cycle=${cycle} audio=${audio_out.label} pad=${if pad.present { pad.path } else { "none" }} dynres=${dynres_on} crates=${phys.crates.len()} WASD + mouse, Shift run, Space jump, E use/pickup (sit/drive/talk), 1-5 hotbar, U use item, X drop, T give, F possess, V view, O outfit, G fly, P profile, F5 save, F9 load, click shoot, R reload, Ctrl crouch, Esc mouse lock, Q quit weather=${weather_label(weather_state)} house=(${house.origin.x},${house.origin.z}) resident=${house_room_name(house.resident_room)} demo=${demo}\n")?
     let input = win_input_new()
     let sim = sim_new()
     let frames: u64 = 0
@@ -2267,6 +3225,18 @@ pub fn play_loop(doc: StampDoc, tile: TerrainTile, w: u64,
     let sign_centre = v3(pad_x,
         tile_sample(tile, pad_x, pad_z + 16.0) + 2.3,
         pad_z + 16.0)
+    // Hot reload (docs/EDITOR.md): poll the world doc by
+    // content hash every 30 frames; edit verbs / text editor
+    // in another shell rebake the world under the player.
+    let watch_hash: u64 = 0
+    let watch_reloads: u64 = 0
+    let watch_refused: u64 = 0
+    if watch_path != "" {
+        let raw0 = try { std.sys.Fs.read(watch_path)? }
+            catch { _e => Vec.new<u8>() }
+        watch_hash = editor_hash(raw0)
+        out("play --watch ${watch_path} hash=${watch_hash} (edit doc to hot-reload)\n")?
+    }
     let last_ns = std.perf.now_ns()
     loop {
         let frame_t0 = std.perf.now_ns()
@@ -2297,17 +3267,171 @@ pub fn play_loop(doc: StampDoc, tile: TerrainTile, w: u64,
             gpu.scene.sky_horizon
                 = gpu.scene.lighting.sky_horizon
         }
+        // Weather step + apply on FRESH hour lighting
+        // (weather_apply_lighting compounds if re-applied).
+        // Ring mode already rebuilt lighting this frame.
+        weather_step(mut weather, clampf(dt, 0.0, 0.1))
+        if !ring_lighting {
+            lighting_set_hour(mut gpu.scene.lighting, hour)
+        }
+        weather_apply_lighting(weather,
+            mut gpu.scene.lighting)
+        gpu.scene.sky_top = gpu.scene.lighting.sky_top
+        gpu.scene.sky_horizon
+            = gpu.scene.lighting.sky_horizon
+        // NPC seek-shelter hook: order leaders home while
+        // urgency is high, throttled; brain resumes after.
+        shelter_timer = shelter_timer + dt
+        let urgency = weather_shelter_urgency(weather)
+        if urgency >= 0.45 && shelter_timer >= 6.0 {
+            shelter_timer = 0.0
+            let ordered = npc_weather_shelter(mut world,
+                urgency)
+            if ordered > 0u64 {
+                shelter_orders = shelter_orders + ordered
+                out("weather shelter urgency=${urgency} ordered=${ordered} home\n")?
+            }
+        }
         input.mouse_dx = 0.0
         input.mouse_dy = 0.0
         input.resized = false
         input.click = false
         input.interact = false
         input.possess = false
+        input.reload = false
         input.toggle_profile = false
         input.save_game = false
         input.load_game = false
+        input.hotbar = 0u64
+        input.use_item = false
+        input.drop_item = false
+        input.give_item = false
         window_poll(mut win, mut input)
         pad_merge(mut pad, mut input)
+        if watch_path != "" && frames > 0u64
+            && frames % 30u64 == 0u64 {
+            // Hot reload: content-hash poll (identical
+            // rewrites do not rebake). Invalid doc or size
+            // change = refused, old world kept.
+            let raw = try { std.sys.Fs.read(watch_path)? }
+                catch { _e => Vec.new<u8>() }
+            if !raw.is_empty() {
+                let h = editor_hash(raw.clone())
+                if h != watch_hash {
+                    watch_hash = h
+                    let new_doc = stamp_doc_parse(move raw)
+                    let why = editor_validate(new_doc)
+                    if why != "" {
+                        watch_refused = watch_refused + 1u64
+                        out("watch reload refused: ${why} (old world kept)\n")?
+                    } else if new_doc.size != doc.size {
+                        watch_refused = watch_refused + 1u64
+                        out("watch reload refused: size ${doc.size} -> ${new_doc.size} mid-session (restart play)\n")?
+                    } else {
+                        let rt0 = std.perf.now_ns()
+                        let new_tile = terrain_bake(new_doc,
+                            256u64)
+                        let new_pad_y = tile_sample(new_tile,
+                            pad_x, pad_z) + 0.06
+                        let eye0 = play_eye_pawn(player, pawns,
+                            new_tile, boxes)
+                        let tris = terrain_tris(new_doc,
+                            new_tile, eye0, 1u64)
+                        for t in build_set() {
+                            tris.push(Tri {
+                                a: v3(pad_x + t.a.x * 4.0,
+                                    new_pad_y + t.a.y * 4.0,
+                                    pad_z + t.a.z * 4.0),
+                                b: v3(pad_x + t.b.x * 4.0,
+                                    new_pad_y + t.b.y * 4.0,
+                                    pad_z + t.b.z * 4.0),
+                                c: v3(pad_x + t.c.x * 4.0,
+                                    new_pad_y + t.c.y * 4.0,
+                                    pad_z + t.c.z * 4.0),
+                                ca: t.ca, cb: t.cb, cc: t.cc })
+                        }
+                        for i in 0..demo_lights.len() {
+                            let lp = demo_lights[i].pos
+                            demo_lights[i].pos = v3(lp.x,
+                                tile_sample(new_tile, lp.x, lp.z)
+                                    + (lp.y - pad_y), lp.z)
+                        }
+                        for t in lighting_demo_tris(
+                            demo_lights) {
+                            tris.push(t)
+                        }
+                        pad_y = new_pad_y
+                        doc = new_doc
+                        tile = new_tile
+                        gpu.scene.water_y = doc.water
+                        gpu_play_rebuild_set(mut gpu, tris)
+                        boxes = phys_town_boxes(pad_x, pad_y,
+                            pad_z)
+                        let rebuilt = try {
+                            phys_world_new(tile, boxes)?
+                        } catch { _e => phys }
+                        phys = rebuilt
+                        let _cr2 = phys_add_crate_stack(
+                            mut phys,
+                            v3(pad_x + 14.0, pad_y, pad_z + 10.0),
+                            3u64, 3u64, 2u64, 0.5)
+                        if phys.crates.len() >= 2u64 {
+                            let _j2 = phys_add_distance_joint(
+                                mut phys, 0u64, 1u64, 1.1, 0.0)
+                        }
+                        // Nav grid swapped under live NPCs;
+                        // records/goals kept, paths replan.
+                        world.grid = nav_from_tile(tile)
+                        let walkable = Vec.new<u64>()
+                        for i in 0..world.grid.base.len() {
+                            if world.grid.base[i] == 1u64
+                                && world.grid.blocked[i]
+                                    == 0u64 {
+                                walkable.push(i)
+                            }
+                        }
+                        world.walkable = walkable
+                        for i in 0..world.npcs.len() {
+                            if !world.npcs[i].mounted {
+                                let npc = world.npcs[i].clone()
+                                npc.pos = v3(npc.pos.x,
+                                    tile_sample(tile, npc.pos.x,
+                                        npc.pos.z), npc.pos.z)
+                                world.npcs[i] = npc
+                            }
+                        }
+                        if grass_tier < 99u64 {
+                            grass_field = grass_field_new(
+                                grass_tier, 777u64)
+                            let uploads = grass_field_update(
+                                mut grass_field, tile,
+                                player.x, player.z,
+                                100000000u64)
+                            gpu_play_grass_upload(mut gpu,
+                                uploads,
+                                grass_field.slot_count)
+                        }
+                        let ground = tile_sample(tile,
+                            player.x, player.z)
+                        if player.y < ground {
+                            player.y = ground
+                            player.vy = 0.0
+                        }
+                        pawns = pawn_demo_rebuild(player, tile,
+                            pawns)
+                        pawn_sync_npcs(mut pawns, mut world)
+                        sign_centre = v3(pad_x,
+                            tile_sample(tile, pad_x,
+                                pad_z + 16.0) + 2.3,
+                            pad_z + 16.0)
+                        watch_reloads = watch_reloads + 1u64
+                        let rms = (std.perf.now_ns() - rt0)
+                            .to_f64() / 1000000.0
+                        out("watch reload ${watch_path} stamps=${doc.stamps.len()} roads=${doc.roads.len()} tris=${gpu.scene.set.len()} bake+rebuild ${rms} ms hash=${h}\n")?
+                    }
+                }
+            }
+        }
         if input.toggle_profile {
             profile_on = !profile_on
             input.toggle_profile = false
@@ -2316,6 +3440,7 @@ pub fn play_loop(doc: StampDoc, tile: TerrainTile, w: u64,
             input.save_game = false
             prof_begin(mut prof, ZONE_SAVE)
             let doc = save_capture(player, world, quests)
+            save_capture_inv(mut doc, inv)
             let text = save_serialize(doc)
             let bytes = Vec.new<u8>()
             for k in 0..text.len() {
@@ -2347,6 +3472,8 @@ pub fn play_loop(doc: StampDoc, tile: TerrainTile, w: u64,
                 let (persons_applied, quests_applied)
                     = save_apply(doc, mut player, mut world,
                         mut quests)
+                let _inv_applied = save_apply_inv(doc,
+                    mut inv)
                 pawn_sync_npcs(mut pawns, mut world)
                 out("load ${SAVE_PATH} persons=${persons_applied} quests=${quests_applied} ticks=${player.ticks}\n")?
             } else {
@@ -2372,15 +3499,24 @@ pub fn play_loop(doc: StampDoc, tile: TerrainTile, w: u64,
         if input.resized {
             gpu_play_resize(mut gpu, win.w, win.h)
         }
+        let inv_log = play_inv_input(mut inv, mut quests,
+            player, pawns, world, input)
+        if inv_log != "" { out("${inv_log}\n")? }
         if input.interact {
             let take_log = quest_demo_take(mut quests,
                 player, pawns)
             if take_log != "" {
                 out("${take_log}\n")?
             } else {
-                let log = play_interact(mut player, mut pawns,
-                    mut world, tile)
-                if log != "" { out("${log}\n")? }
+                let pick_log = play_inv_pickup(mut inv,
+                    mut quests, player, pawns)
+                if pick_log != "" {
+                    out("${pick_log}\n")?
+                } else {
+                    let log = play_interact(mut player,
+                        mut pawns, mut world, tile)
+                    if log != "" { out("${log}\n")? }
+                }
             }
             input.interact = false
         }
@@ -2390,6 +3526,19 @@ pub fn play_loop(doc: StampDoc, tile: TerrainTile, w: u64,
             if log != "" { out("${log}\n")? }
             input.possess = false
         }
+        if input.click && win.grabbed {
+            let log = combat_fire_player(mut combat,
+                mut world, mut pawns, player, tile, boxes)
+            if log != "" { out("${log}\n")? }
+        }
+        if input.reload {
+            let (origin, _dir) = combat_aim(player, pawns,
+                tile)
+            if combat_reload_start(mut combat, origin) {
+                out("reload start ammo=${combat.ammo_mag}\n")?
+            }
+            input.reload = false
+        }
         let sim_t0 = std.perf.now_ns()
         prof_begin(mut prof, ZONE_SIM)
         let steps = sim_advance(mut sim, dt)
@@ -2398,6 +3547,13 @@ pub fn play_loop(doc: StampDoc, tile: TerrainTile, w: u64,
                 _i == 0u64)
             play_controller_step(mut player, mut pawns,
                 mut world, step_input, tile, boxes)
+            house_step(mut house, sim_step_dt(),
+                v3(player.x, player.y, player.z), hour)
+            if house.player_room != ROOM_OUTSIDE
+                && player.grounded
+                && player.y < house.floor_y {
+                player.y = house.floor_y
+            }
             let _ = phys_step(mut phys)
             let view = pawn_view_player(player, pawns)
             npc_world_observe(mut world,
@@ -2410,15 +3566,19 @@ pub fn play_loop(doc: StampDoc, tile: TerrainTile, w: u64,
                 // Voice blip at the speaker (TTS hook shape:
                 // a clip voice replaces this tone later).
                 if world.bark_idx < world.npcs.len() {
-                    let _v = audio_play_tone(mut mixer, 520.0,
-                        0.18, world.npcs[world.bark_idx].pos,
-                        true, 0.18)
+                    let _v = audio_play_tone_prio(mut mixer,
+                        520.0, 0.18,
+                        world.npcs[world.bark_idx].pos,
+                        true, 0.18, PRIO_DIALOGUE, BUS_VOICE)
                 }
             }
             let sit_log = play_npc_sit_tick(mut pawns,
                 mut world, tile, player, mut sit_npc,
                 mut sit_until, mut sit_next, mut sit_deadline)
             if sit_log != "" { out("${sit_log}\n")? }
+            pawn_sync_npcs(mut pawns, mut world)
+            combat_step(mut combat, mut world, mut player,
+                mut pawns, tile, boxes)
             pawn_sync_npcs(mut pawns, mut world)
             play_anim_step(mut anim, world, player, tile)
             if pawns.mounts != quest_mounts_seen {
@@ -2438,7 +3598,10 @@ pub fn play_loop(doc: StampDoc, tile: TerrainTile, w: u64,
                     quests.tick))
             }
             if world.barks != barks_before
-                && world.bark_idx < world.npcs.len() {
+                && world.bark_idx < world.npcs.len()
+                && (world.bark_line == "Morning."
+                    || world.bark_line == "Afternoon."
+                    || world.bark_line == "Evening.") {
                 quest_publish(mut quests, event_new(
                     EV_NPC_GREETED,
                     world.npcs[world.bark_idx].pawn_id,
@@ -2450,9 +3613,16 @@ pub fn play_loop(doc: StampDoc, tile: TerrainTile, w: u64,
             }
             quest_demo_step(mut quests, player, pawns,
                 world, tile)
+            let stealth_light = stealth_light_level_at(
+                gpu.scene.lighting,
+                v3(player.x, player.y, player.z))
+            stealth_demo_step(mut stealth, mut quests,
+                mut world, player, pawns, stealth_light,
+                boxes)
             let fx_log = quest_demo_effects(mut quests,
                 mut pawns, mut world, tile)
             if fx_log != "" { out(fx_log)? }
+            if demo { demo_chain_step(mut quests) }
         }
         win_input_after_steps(mut input, steps)
         prof_end(mut prof, ZONE_SIM)
@@ -2464,14 +3634,78 @@ pub fn play_loop(doc: StampDoc, tile: TerrainTile, w: u64,
         let _spawned = emitter_step(mut particles,
             mut emitter, frame_dt)
         particles_step(mut particles, frame_dt)
+        // Gusts drive cloth + precip from the same wind
+        // vector as grass/clouds (gpu.blood uniforms).
+        cloth.wind = weather_wind_vector(weather)
+        let _precip_spawned = weather_precip_step(
+            mut weather, mut precip,
+            v3(player.x, player.y, player.z), frame_dt)
+        particles_step(mut precip, frame_dt)
         cloth_step(mut cloth, frame_dt, 3u64)
         prof_end(mut prof, ZONE_PARTICLES)
         prof_begin(mut prof, ZONE_AUDIO)
         let right = v3(player.yaw.cos(), 0.0,
             player.yaw.sin())
-        mixer_set_listener(mut mixer,
-            v3(player.x, player.y + PLAY_EYE, player.z),
-            right)
+        let ear = v3(player.x, player.y + PLAY_EYE, player.z)
+        let ear_vel = if frame_dt > 0.0001 {
+            vscale(vsub(ear, prev_ear), 1.0 / frame_dt)
+        } else { v3(0.0, 0.0, 0.0) }
+        prev_ear = ear
+        mixer_set_listener_full(mut mixer, ear, right,
+            v3(player.yaw.sin(), 0.0, -player.yaw.cos()),
+            ear_vel)
+        if player.grounded && player.speed_now > 0.5 {
+            footstep_acc = footstep_acc
+                + player.speed_now * frame_dt
+            if footstep_acc > 2.2 {
+                footstep_acc = 0.0
+                let _step = audio_play_synth(mut mixer,
+                    SYNTH_FOOTSTEP, 0.22,
+                    v3(player.x, player.y, player.z),
+                    true, 0.0, 0.35, 0u64)
+            }
+        }
+        if weather.thunder_due {
+            weather.thunder_due = false
+            let wv = weather_wind_vector(weather)
+            let _thunder = audio_play_noise(mut mixer,
+                0.55 * weather.thunder_gain,
+                v3(player.x - wv.x * 20.0, player.y + 30.0,
+                    player.z - wv.z * 20.0),
+                true, 2.8, 1000u64 + weather.strikes)
+            out("weather thunder gain=${weather.thunder_gain} strikes=${weather.strikes}\n")?
+        }
+        // Combat sound hook: drain queued events into the
+        // mixer (noise burst = shot/hurt, tone = UI-ish).
+        for si in 0..combat.sound_kinds.len() {
+            let kind = combat.sound_kinds[si]
+            let spos = combat.sound_pos[si]
+            if kind == SND_SHOT {
+                let _v = audio_play_noise(mut mixer, 0.50,
+                    spos, true, 0.18,
+                    12345u64 + combat.shots * 7919u64)
+            } else if kind == SND_HURT {
+                let _v = audio_play_noise(mut mixer, 0.30,
+                    spos, false, 0.15, 777u64)
+            } else if kind == SND_DRY {
+                let _v = audio_play_tone(mut mixer, 1400.0,
+                    0.10, spos, false, 0.05)
+            } else if kind == SND_RELOAD {
+                let _v = audio_play_tone(mut mixer, 700.0,
+                    0.12, spos, false, 0.08)
+            } else if kind == SND_HIT {
+                let _v = audio_play_tone(mut mixer, 900.0,
+                    0.10, spos, true, 0.05)
+            } else if kind == SND_KILL {
+                let _v = audio_play_tone(mut mixer, 300.0,
+                    0.16, spos, true, 0.25)
+            } else if kind == SND_RESPAWN {
+                let _v = audio_play_tone(mut mixer, 520.0,
+                    0.14, spos, false, 0.30)
+            }
+        }
+        combat.sound_kinds = Vec.new<u64>()
+        combat.sound_pos = Vec.new<V3>()
         let _peak = mixer_mix(mut mixer, AUDIO_BLOCK)
         audio_write(mut audio_out, mixer, AUDIO_BLOCK)
         prof_end(mut prof, ZONE_AUDIO)
@@ -2494,7 +3728,8 @@ pub fn play_loop(doc: StampDoc, tile: TerrainTile, w: u64,
         let instances = npc_instances_face(world, npc_base.clone(),
             face_rig)
         if player.third_person
-            && pawns.controlled == pawns.home {
+            && pawns.controlled == pawns.home
+            && house.player_room == ROOM_OUTSIDE {
             // Player body (possessed NPC instance IS the body;
             // drawing home too left a duplicate at spawn).
             let rot = mat_identity()
@@ -2523,8 +3758,41 @@ pub fn play_loop(doc: StampDoc, tile: TerrainTile, w: u64,
         }
         play_anim_fill(mut anim, mut instances, world,
             player, player.third_person
-                && pawns.controlled == pawns.home)
-        let eye = play_eye_pawn(player, pawns, tile, boxes)
+                && pawns.controlled == pawns.home
+                && house.player_room == ROOM_OUTSIDE)
+        // Resident instance (skinned, phase walk), culled
+        // with its room by the portal visibility set.
+        let house_vis = house_visible_rooms(house,
+            v3(player.x, player.y + PLAY_EYE, player.z))
+        if house_room_visible(house_vis,
+            house.resident_room) {
+            let rot = mat_identity()
+            let body_yaw = 3.14159265358979
+                - house.resident_yaw
+            let c = body_yaw.cos()
+            let sn = body_yaw.sin()
+            rot.m[0u64] = c
+            rot.m[2u64] = -sn
+            rot.m[8u64] = sn
+            rot.m[10u64] = c
+            let place = mat_mul(rot, npc_base.clone())
+            place.m[12u64] = place.m[12u64]
+                + house.resident_pos.x
+            place.m[13u64] = place.m[13u64]
+                + house.resident_pos.y
+            place.m[14u64] = place.m[14u64]
+                + house.resident_pos.z
+            instances.push(CrowdInstance { place: place,
+                phase: house.resident_dist * 0.35,
+                face: Vec.new<f64>(),
+                joints: Vec.new<u8>() })
+        }
+        let eye = if house.player_room != ROOM_OUTSIDE
+            && pawns.controlled == pawns.home {
+            play_head(player, tile)
+        } else {
+            play_eye_pawn(player, pawns, tile, boxes)
+        }
         let target = play_target_pawn(player, pawns, tile)
         let (p_action, _p_id, _p_npc, p_label, p_anchor) =
             play_prompt(player, pawns, world)
@@ -2532,8 +3800,17 @@ pub fn play_loop(doc: StampDoc, tile: TerrainTile, w: u64,
             p_anchor.y + if p_action == ACT_TALK { 2.75 }
                 else if p_action == ACT_DISMOUNT { 1.35 }
                 else { 1.95 }, p_anchor.z)
-        let pawn_label = if player.fly {
+        let cart_id = pawn_first_of_kind(pawns, PAWN_VEHICLE)
+        let driving_hud = cart_id != PAWN_NONE
+            && (pawns.controlled == cart_id
+                || pawns.pawns[pawns.home].mount == cart_id)
+        let pawn_label = if house.player_room
+            != ROOM_OUTSIDE {
+            "HOUSE ${house_room_name(house.player_room)} - RESIDENT ${house_room_name(house.resident_room)} - LAMPS ${if house.lamps_on { "ON" } else { "OFF" }}"
+        } else if player.fly {
             "FLY NOCLIP - G OFF - SPACE UP CTRL DOWN"
+        } else if driving_hud {
+            "CART ${pawns.pawns[cart_id].speed} M/S - WASD DRIVE - SPACE BRAKE - E GET OUT"
         } else if pawns.controlled == pawns.home {
             "PAWN YOU - F POSSESS - G FLY"
         } else {
@@ -2541,22 +3818,37 @@ pub fn play_loop(doc: StampDoc, tile: TerrainTile, w: u64,
         }
         let (q_item, q_item_pos) = quest_demo_item(
             quests, player)
+        let (g_item, _g_d) = inv_nearest_ground(inv,
+            v3(player.x, player.y, player.z),
+            INV_PICKUP_RADIUS)
         let p_label = if q_item < quests.items.len() {
             "E Take ${quests.items[q_item].name}"
+        } else if g_item < inv.ground.len() {
+            "E Pick up ${inv.defs[inv.ground[g_item].def].name}"
         } else { p_label }
         let prompt_anchor = if q_item < quests.items.len() {
             v3(q_item_pos.x, q_item_pos.y + 1.2, q_item_pos.z)
+        } else if g_item < inv.ground.len() {
+            v3(inv.ground[g_item].pos.x,
+                inv.ground[g_item].pos.y + 1.0,
+                inv.ground[g_item].pos.z)
         } else { prompt_anchor }
         let ui_t0 = std.perf.now_ns()
         prof_begin(mut prof, ZONE_UI)
         let profile_lines = if profile_on {
             prof_hud_lines(prof)
         } else { Vec.new<str>() }
+        if profile_on {
+            for line in gpu_ts_hud_lines(gpu.ts) {
+                profile_lines.push(line.clone())
+            }
+        }
         let placed = play_ui_build(
             ui_font, ui_ptr, player, world, eye, target,
             win.w.to_f64(), win.h.to_f64(), hud_ms, recent,
             sign_centre, pawn_label, p_label, prompt_anchor,
-            quests, profile_lines)
+            quests, profile_lines, combat,
+            inv_hud_line(inv, pawns.controlled), demo, tile)
         prof_end(mut prof, ZONE_UI)
         let ui_ms = (std.perf.now_ns() - ui_t0).to_f64()
             / 1000000.0
@@ -2571,8 +3863,19 @@ pub fn play_loop(doc: StampDoc, tile: TerrainTile, w: u64,
         for t in play_item_tris(quests, tile, sim_time(sim)) {
             dyn_tris.push(t)
         }
+        for t in inv_ground_tris(inv, tile) {
+            dyn_tris.push(t)
+        }
         let _pt = particles_emit_tris(particles, eye,
             mut dyn_tris)
+        let _wt = weather_precip_tris(weather, precip,
+            eye, mut dyn_tris)
+        for t in combat_tris(combat, eye) {
+            dyn_tris.push(t)
+        }
+        let room_tris = house_room_tris(house, house_vis)
+        house_vis_tris = room_tris.len()
+        for t in room_tris { dyn_tris.push(t) }
         let gpu_t0 = std.perf.now_ns()
         let gpu_ms_before = [gpu.ms_upload, gpu.ms_shadow,
             gpu.ms_cloud, gpu.ms_main, gpu.ms_ui, gpu.ms_wait]
@@ -2587,6 +3890,18 @@ pub fn play_loop(doc: StampDoc, tile: TerrainTile, w: u64,
                 || grass_field.pending > 0u64 {
                 gpu_play_grass_upload(mut gpu, uploads,
                     grass_field.slot_count)
+            }
+        }
+        // Tree tiles: budgeted incremental placement
+        // (400 candidates/frame ~ 19 tiles med).
+        if tree_tier < 99u64 {
+            let uploads = tree_field_update(
+                mut tree_field, tile, player.x, player.z,
+                400u64)
+            if !uploads.is_empty()
+                || tree_field.pending > 0u64 {
+                gpu_play_tree_upload(mut gpu, uploads,
+                    tree_field.slot_count)
             }
         }
         // Grass bend actors: controlled pawn FEET first,
@@ -2690,7 +4005,7 @@ pub fn play_loop(doc: StampDoc, tile: TerrainTile, w: u64,
         frame_total_ms / frames.to_f64() } else { 0.0 }
     let mode = if max_frames > 0u64 {
         "proof(synthetic-input)" } else { "interactive" }
-    out("play exit mode=${mode} frames=${frames} ticks=${player.ticks} pos=(${player.x},${player.z}) yaw=${player.yaw} dist=${player.dist} npcs=${world.npcs.len()} npc-arrivals=${world.arrivals} pawn=${pawn_controlled_name(pawns)} possesses=${pawns.possesses} mounts=${pawns.mounts} dismounts=${pawns.dismounts} npc-mounts=${pawns.npc_mounts} quests-done=${quest_done_count(quests)}/${quests.quests.len()} quest-events=${quests.events.len()} memories=${quests.memories.len()} frame-mean ${mean} ms p50 ${frame_percentile(frame_times, 0.50)} p95 ${frame_percentile(frame_times, 0.95)} p99 ${frame_percentile(frame_times, 0.99)} frame-worst ${frame_worst_ms} ms present=${gpu.present_label} lights=${light_count} time=${hour} anim-evals=${anim.evals} anim-cache=${anim.cache_uses}/${anim.cache.hits + anim.cache.misses} anim-buckets=${anim.cache.keys.len()} anim-transitions=${play_anim_transitions(anim)} shadow-redraws=${gpu.shadow_redraws} shadow-skips=${gpu.shadow_skips} cluster-assign ${gpu.light_assign_ms} ms ${gpu_breakdown(gpu)} grass-recentres=${grass_field.recentres} grass-tiles=${grass_field.tiles_placed} grass-upload-bytes=${grass_field.upload_bytes} clouds=${cloud_tier_label(cloud_tier)} volumetric=${froxel_tier_label(vol_tier)} audio=${audio_out.label} audio-blocks=${audio_out.blocks_written} particles=${particles.pos.len()} crates=${phys.crates.len()} joints=${phys.joints} phys-step ${phys.step_ms} ms dynres-scale=${dynres.scale} gpu-error=\"${gpu.gpu_error}\" adapter=\"${gpu.adapter_label}\"\n")?
+    out("play exit mode=${mode} frames=${frames} ticks=${player.ticks} pos=(${player.x},${player.z}) yaw=${player.yaw} dist=${player.dist} npcs=${world.npcs.len()} npc-arrivals=${world.arrivals} pawn=${pawn_controlled_name(pawns)} possesses=${pawns.possesses} mounts=${pawns.mounts} dismounts=${pawns.dismounts} npc-mounts=${pawns.npc_mounts} quests-done=${quest_done_count(quests)}/${quests.quests.len()} quest-events=${quests.events.len()} memories=${quests.memories.len()} frame-mean ${mean} ms p50 ${frame_percentile(frame_times, 0.50)} p95 0.95)} p99 0.99)} frame-worst ${frame_worst_ms} present=${gpu.present_label} lights=${light_count} time=${hour} anim-evals=${anim.evals} anim-cache=${anim.cache_uses}/${anim.cache.hits + anim.cache.misses} anim-buckets=${anim.cache.keys.len()} anim-transitions=${play_anim_transitions(anim)} shadow-redraws=${gpu.shadow_redraws} shadow-skips=${gpu.shadow_skips} cluster-assign ${gpu.light_assign_ms} ${gpu_breakdown(gpu)} grass-recentres=${grass_field.recentres} grass-tiles=${grass_field.tiles_placed} grass-upload-bytes=${grass_field.upload_bytes} tree-recentres=${tree_field.recentres} tree-upload-bytes=${tree_field.upload_bytes} clouds=${cloud_tier_label(cloud_tier)} volumetric=${froxel_tier_label(vol_tier)} audio=${audio_out.label} audio-blocks=${audio_out.blocks_written} particles=${particles.pos.len()} crates=${phys.crates.len()} joints=${phys.joints} phys-step ${phys.step_ms} dynres-scale=${dynres.scale} gpu-error=\"${gpu.gpu_error}\" weather=${weather_label(weather.state)} wet=${weather.wetness} puddle=${weather.puddle} snow-cover=${weather.snow_cover} wind=${weather_wind_speed(weather)} strikes=${weather.strikes} thunders=${weather.thunders} shelter-orders=${shelter_orders} precip-alive=${precip.pos.len()} adapter=\"${gpu.adapter_label}\" shots=${combat.shots} hits=${combat.hits} kills=${combat.kills} guard-shots=${combat.guard_shots} ammo=${combat.ammo_mag}/${combat.ammo_reserve} player-health=${combat.player_health} player-deaths=${combat.player_deaths} stealth-spotted=${stealth.spotted_events} stealth-heard=${stealth.heard_events} stealth-flee=${stealth.flee_events} stealth-reports=${stealth.reports_filed} gossip=${quests.gossip_told} chronicle=${quests.chronicle.len()} house-room=${house_room_name(house.player_room)} house-entries=${house.entries} house-transitions=${house.transitions} house-vis-tris=${house_vis_tris} resident=${house_room_name(house.resident_room)} resident-dist=${house.resident_dist} watch-reloads=${watch_reloads} watch-refused=${watch_refused} demo=${demo} demo-won=${demo_won(quests)} collectibles=${demo_collectibles(quests).0}/${demo_collectibles(quests).1}\n")?
     out(prof_report(prof))?
     audio_close(mut audio_out)
     gpu_play_close(move gpu)
@@ -2919,4 +4234,64 @@ test "parcel prop tris and turn smoothing" {
     assert play_item_tris(quests, tile, 0.0).len() == 14u64
     quests.items[0u64].taken = true
     assert play_item_tris(quests, tile, 0.0).is_empty()
+}
+
+test "vehicle passenger brake and boom in play" {
+    let doc = stamp_doc_parse(move std.bytes.of_str(
+        "seed 1\nsize 400\nwater -10\npad 5 20 0 0 4 -40 -40 40 -40 40 40 -40 40\n"))
+    let tile = terrain_bake(doc, 65u64)
+    let player = play_spawn(doc)
+    let grid = nav_grid_new(100u64, 100u64, 4.0, -200.0, -200.0)
+    let world = npc_world_new(move grid, 2u64, 42u64,
+        v3(player.x, 0.0, player.z))
+    let pawns = pawn_demo_world(player, tile)
+    pawn_sync_npcs(mut pawns, mut world)
+    let cart = pawn_first_of_kind(pawns, PAWN_VEHICLE)
+    // NPC passenger boards first; player E still gets driver.
+    let idx = play_npc_ride_now(mut pawns, mut world, tile)
+    assert idx != PAWN_NONE
+    assert pawns.pawns[cart].passenger != PAWN_NONE
+    assert world.npcs[idx].mounted
+    player.x = pawns.pawns[cart].pos.x
+    player.z = pawns.pawns[cart].pos.z + 2.2
+    player.y = tile_sample(tile, player.x, player.z)
+    let hp = pawns.pawns[pawns.home].clone()
+    hp.pos = v3(player.x, player.y, player.z)
+    pawns.pawns[pawns.home] = hp
+    let prompt = play_prompt(player, pawns, world)
+    assert prompt.3 == "E Drive"
+    play_interact(mut player, mut pawns, mut world, tile)
+    assert pawns.pawns[pawns.home].mount_seat == 0u64
+    let drive = win_input_new()
+    drive.w = true
+    drive.d = true
+    for _i in 0..180u64 {
+        play_controller_step(mut player, mut pawns, mut world,
+            drive, tile, Vec.new<PhysBox>())
+        npc_world_step(mut world, tile)
+        pawn_sync_npcs(mut pawns, mut world)
+    }
+    assert pawns.pawns[cart].dist > 5.0
+    assert pawns.pawns[cart].wheel > 10.0
+    assert player.boom > 7.0 // vehicle boom, not on-foot 5
+    assert world.npcs[idx].mounted // passenger rode along
+    let pseat = pawn_seat_point_slot(pawns.pawns[cart], 1u64)
+    let pdx = world.npcs[idx].pos.x - pseat.x
+    let pdz = world.npcs[idx].pos.z - pseat.z
+    assert pdx * pdx + pdz * pdz < 0.01
+    // Space handbrake stops the cart with both aboard.
+    let brake = win_input_new()
+    brake.space = true
+    for _i in 0..180u64 {
+        play_controller_step(mut player, mut pawns, mut world,
+            brake, tile, Vec.new<PhysBox>())
+    }
+    assert pawns.pawns[cart].speed == 0.0
+    // E exits driver only; passenger stays, then stands.
+    play_interact(mut player, mut pawns, mut world, tile)
+    assert pawns.pawns[pawns.home].mount == PAWN_NONE
+    assert pawns.pawns[cart].passenger != PAWN_NONE
+    pawn_sync_npcs(mut pawns, mut world)
+    assert play_npc_stand_now(mut pawns, mut world, tile)
+    assert pawns.pawns[cart].passenger == PAWN_NONE
 }

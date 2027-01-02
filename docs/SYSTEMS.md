@@ -14,6 +14,7 @@ verdicts owed for everything visual/audible.
 ./bin/cannibal save-test      # roundtrip hash + apply
 ./bin/cannibal phys-test      # crate stack/joint/cloth
 ./bin/cannibal npc-test       # depth + 500 census ms/tick
+./bin/cannibal stealth-test   # senses/suspicion/crime
 ./bin/cannibal platform-test  # pad/dynres/backend probe
 ./bin/cannibal profile [frames]
 ./bin/cannibal play [--dynres]  # P profile HUD, F5/F9 save/load
@@ -39,28 +40,47 @@ them plus the user's frame numbers.
 
 ## Audio (`src/audio.blood`)
 
-Mixer core: 64 fixed voices, buses (sfx/music/voice),
-procedural tone (attack/release envelope) + noise, WAV load
-(RIFF PCM16/8 + float32, mono/stereo, linear-resample at mix
-time), gain, 3D inverse-distance attenuation, equal-power
-pan from listener right vector, occlusion approximation
-(host-fed 0..1: gain cut + one-pole lowpass, so blocked =
-muffled). Voice stealing (oldest) at capacity. Mixing is
-pure CPU into a stereo f64 block; the s16 conversion of that
-block is what output receives and what tests assert.
-Output: ALSA via dlopen (`libasound.so.2`, `snd_pcm_open`
-default non-blocking, `snd_pcm_set_params` S16_LE stereo
-48 kHz, `snd_pcm_writei`, recover on underrun) — no
-link-time dependency, headless verbs never load it until
-`audio_open`. Any failure = null sink with the reason in the
-label (`audio-test` prints it; VM has the library but no
-device, so VM = null). Play: spatial pad tone + bark blips
-at the speaker, listener follows the player. **Not v1:**
-streaming decode (music/TTS are clip voices when a decoder
-lands), reverb/HRTF, occlusion raycasts (host feeds the
-factor), device selection. Acceptance number is the
-64-voice mix ms in `audio-test` (VM); audible verdict is
-the user's machine.
+Spatial mixer depth: 64 fixed voices (tone / noise / WAV
+clip / procedural synth), buses sfx/music/voice/ambience
+with dialogue ducking of music (attack/release smoothed,
+ambience half-depth) and a soft-knee limiter (pre-limiter
+peak/clips still reported). 3D: inverse/linear/exponential
+distance models, equal-power pan, behind-listener
+attenuation + pan compression, air-absorption lowpass,
+doppler-lite from source+listener velocity, and occlusion
+by wall AABBs (segment-vs-box, absorption stacks, gain cut
++ muffling; host-fed factor max()es with walls). Reverb
+zones (AABB wet/decay/damp, room/hall/cave/outdoor presets,
+listener-in-zone blends) feed a Schroeder reverb (4 combs
++ 2 allpass per ear); per-voice send auto by distance/bus
+or explicit. Procedural nature synth, no samples: wind
+(gusting filtered noise), rain (bright noise + droplet
+patter), footstep (thump + surface noise, 0 grass..1
+gravel), bird chirp, thunder rumble. WAV load: RIFF PCM
+8/16/24/32 + float32/64 + WAVE_FORMAT_EXTENSIBLE, 1-8ch
+downmixed to mono/stereo, linear-resample at mix time
+(pitch/doppler multiply the cursor). Voice stealing is
+priority-first (dialogue > important > normal > ambience;
+then quietest, then oldest) and a newcomer is rejected if
+every active voice outranks it. Ideas cf. Fletch (priority
+stealing, sub-bus ducking); implementation is ours.
+Mixing is pure CPU into a stereo f64 block; the s16
+conversion of that block is what output receives and what
+tests assert. Output: ALSA via dlopen (`libasound.so.2`,
+non-blocking S16_LE stereo 48 kHz) — no link-time
+dependency; any failure = null sink with the reason in the
+label (`audio-test` prints it; VM = null, no device).
+Play: pad tone on music bus, wind ambience synth, bark
+blips on voice bus at dialogue priority (ducks music),
+footsteps by distance travelled, listener pos/fwd/velocity
+follow the player. **Not yet:** streaming decode (music/TTS
+are clip voices when a decoder lands), HRTF, occlusion
+portals/diffraction, device selection, occluder/zone
+authoring from scene data (API exists; play registers none
+yet). Acceptance numbers in `audio-test`: doppler factors,
+wall occlusion, cave-vs-outdoor reverb tail, duck depth,
+synth energies, 64-voice mix ms with walls+zones (VM CPU);
+audible verdict is the user's machine.
 
 ## Particles/VFX/post (`src/particles.blood`)
 
@@ -136,6 +156,15 @@ relationship. `npc-test` includes the 500-thinker census
 **Not v1:** dialogue trees/choices, jobs beyond post,
 HTN, turned/Affected memory-off mode, per-game type data
 documents (types are engine enums until a game forks them).
+
+## Stealth senses (`src/stealth.blood`)
+
+Shared lit/loud/silhouette exposure model, vision cone x
+light level, hearing radii with wall attenuation, suspicion
+states incl. searching, raycast LOS + reaction delay,
+witnessed crime into bus/NPC memory, civilian flee-and-
+report, surrender/downed. Body telegraph only, no meter UI.
+Full contract: docs/STEALTH.md.
 
 ## Platform (`src/platform.blood`, `src/wayland.blood`)
 

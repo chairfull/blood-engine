@@ -39,7 +39,8 @@ Terrain: stamp-stack documents baked to tiles, `shot-terrain`;
 see `docs/TERRAIN.md`.
 Play: `play` window (X11 + bgpu surface, WASD/mouse, fixed
 60 Hz) walking terrain/plaza; `replay` headless proof;
-see `docs/PLAY.md`.
+see `docs/PLAY.md`. Night demo: `play --demo` Lantern Row
+village + 3-quest chain; see `docs/DEMO.md`.
 Nanite-lite: 128-tri clusters, LOD chain, CPU screen-error
 select (`bench-cluster`); see `docs/NANITE.md`.
 PBR: metallic-roughness maps/slots/bank, GGX + procedural
@@ -62,11 +63,28 @@ Systems v1: profiling zones/pass ring, audio mixer
 save, dynamic crates/joints/cloth, NPC memory/relationships/
 dialogue/types, gamepad stub + dynamic resolution
 (`systems-test`, `profile`; docs/SYSTEMS.md).
+Inventory: item registry, per-pawn carry (NPCs included),
+pickup/drop/give, hotbar 1-5, consumable/tool use, weight
+cap, ownership/steal events on the quest bus, save lines
+(`inv-test`; docs/INVENTORY.md).
+Household: door-face grammar (paint/bands/studs/knocker/
+wreath/lamp/bar/threshold), rota snow-clearing as visible
+work, courting by deeds with family veto, fixed-order
+sleep reckoning (`household-test`, `shot-household`;
+docs/HOUSEHOLD.md).
+Interiors: portal-room demo house in play — shell with door/
+windows, furnished living/kitchen/bedroom, seamless enter,
+interior lamps, portal occlusion culling, resident NPC home
+(`interior-test`, `shot-house`); see `docs/INTERIORS.md`.
 Lighting: 3 shadow cascades + static cache/staggered far
 redraw, clustered point/spot/area lights (256 cap, CPU
 froxel assignment), day/night sun cycle, sky-probe ambient
 (`bench-lights`, `play --lights N --time H`); see
 `docs/LIGHTING.md`.
+
+Editor: stamp edit verbs, `play --watch` hot reload,
+`shot-diff` QA gate, `inspect` scene JSON
+(docs/EDITOR.md).
 
 ## Build
 

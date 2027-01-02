@@ -31,12 +31,27 @@ AAA-ROADMAP.md).
   (sit/lie/drive), and `pawn_sync_mounted` glues it to the
   mount transform every tick. `pawn_dismount` exits to the
   mount's right side, standing.
-- **Vehicle stub**: cart with bench, rails, four wheels,
-  shafts. `pawn_drive_step`: W/S throttle (12 m/s, 18 Shift,
-  reverse capped 4), A/D steer only while rolling, drag stops
-  an unpowered cart, grounded to terrain, town-box push-out.
-  Real vehicle physics (bbox3d dynamics) is the physics slice;
-  the pawn contract does not change.
+- **Vehicle**: cart with bench, rails, four spoked wheels,
+  shafts; **two seats** — driver (left, DRIVE pose) and
+  passenger (right, SIT pose), `pawn_mount_seat` picks a slot,
+  `pawn_mount` fills driver first; E prompt reads Drive/Ride,
+  driver exits left, passenger right. `pawn_drive_step_ex`
+  (W/S throttle, A/D steer, Space handbrake, terrain grade):
+  engine accel tapers to top speed (12 m/s, 18 Shift, reverse
+  capped 4), S brakes before reversing (W out of reverse),
+  bicycle-model steering (yaw = v/wheelbase·tan(steer), lock
+  shrinks with speed, no turn at standstill), slope gravity
+  rolls an unpowered cart downhill (gentle grades hold parked,
+  handbrake holds any), rolling+aero drag, town-box push-out
+  scrubs speed on impact. Grade is sampled ahead/behind the
+  axles on the tile the bbox3d heightfield was baked from;
+  body/seats pitch with it. Wheels spin (`wheel` = dist/r)
+  and front wheels steer with the smoothed steer angle.
+  Camera: 9 m boom while driving (5 m on foot), heading
+  gently follows the cart while rolling, mouse overrides.
+  HUD shows cart speed + controls. bbox3d rigid-body vehicle
+  dynamics remain a later slice; the pawn contract does not
+  change.
 - Pose is state + body drop + frozen walk phase in play.
   Sit/lie/drive clips now exist in the animation core
   (authored bake clips or procedural rig poses, solver
@@ -63,6 +78,12 @@ pawns in one `PawnWorld`.
   where you left it. Possessed NPC walks with the capsule
   mover, its brain/nav paused; possessed cart drives with no
   rider. HUD shows `PAWN <name>` (+ `F RETURN`).
+- **NPC passenger**: `play_npc_ride_now` stages a companion
+  into the passenger seat through `pawn_mount_seat` (replay
+  `npc-ride`; nav order-to-cart is the AI follow-up, same
+  staging honesty as the chair). Passenger rides through
+  driving/braking, exits via `npc-stand` or E while possessing
+  the cart.
 - **NPCs mount too**: every ~30 s a companion is ordered to
   the spawn chair over nav, mounts on arrival with the same
   `pawn_mount`, sits ~15 s, stands and rejoins its group.
@@ -81,18 +102,22 @@ without touching the static set buffer.
 ## Replay proof
 
 Built-in `replay` script now also: mounts a pad chair (sit),
-bed (lie), cart (drive 3 s, rider-gap expect), dismounts,
+bed (lie), stages an NPC cart passenger, E-drives with W+D
+(wheel/steer/boom/passenger-gap expects), Space-brakes to a
+stop, exits (passenger stays), stands the passenger,
 possesses the cart directly and drives it, returns, possesses
 an NPC and walks it, returns, stages an NPC mount on the
 spawn chair, holds it seated, stands it. Verbs: `interact`,
 `possess`, `goto-pawn chair|bed|cart`, `npc-sit`, `npc-stand`,
-`input E|F`. Expects: `mounted pose pawn-kind pawn-npc
-pawn-dist possesses mounts dismounts npc-mounted
-vehicle-dist vehicle-speed cart-x cart-z rider-gap`.
+`npc-ride`, `input E|F|SPACE`. Expects: `mounted pose
+pawn-kind pawn-npc pawn-dist possesses mounts dismounts
+npc-mounted vehicle-dist vehicle-speed vehicle-wheel
+vehicle-steer vehicle-slope passenger passenger-gap boom
+cart-x cart-z rider-gap`.
 
 ## Not yet
 
 Play wiring of sit/lie/drive clips (core landed, see
-above), multi-seat vehicles, vehicle dynamics/collision
-beyond push-out, AI driving, mountable animals, save of
+above), bbox3d rigid-body vehicle dynamics, AI driving/nav
+order-to-cart, mountable animals, save of
 pawn state.

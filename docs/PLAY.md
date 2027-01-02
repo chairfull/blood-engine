@@ -2,6 +2,7 @@
 
 ```sh
 ./bin/cannibal play                      # 1920x1080, 20 NPCs, terrain/demo.stamps
+./bin/cannibal play --demo               # Lantern Row night demo (docs/DEMO.md)
 ./bin/cannibal play --npcs 0             # old empty scene, no asset load
 ./bin/cannibal play --npcs 50 --npc-asset asset.atrium-asset
 ./bin/cannibal play terrain/demo.stamps 1280 720
@@ -14,7 +15,10 @@ nearest pawn (prompt billboard: Sit/Lie/Drive a chair/bed/cart
 at the town pad, Stand/Wake/Get out while mounted, Talk to an
 NPC otherwise), F possesses the nearest pawn (NPC, cart, even a
 chair) and F again returns to your body — camera/WASD follow
-the possessed pawn, HUD shows `PAWN <name>` (docs/PAWN.md).
+the possessed pawn, HUD shows `PAWN <name>` (docs/PAWN.md). Mouse click shoots
+(hitscan, crosshair), R reloads; civilians flee, guards
+aggro and return fire; death respawns at spawn
+(docs/COMBAT.md).
 Animation (docs/ANIMATION.md): body faces aim yaw, so A/D
 strafe and S backpedals through the 2D blend tree; NPCs
 look at you inside 14 m, feet plant on terrain (IK), far
@@ -32,12 +36,17 @@ distance), mouse orbit/look (pointer
 grabbed, click re-grabs), Esc/Q/window-close quit. On exit:
 frames, sim ticks, position, distance, frame-mean/p50/p95/p99/
 worst ms, present mode, adapter name. HUD top-left (3D-native UI tree, docs/UI.md): frame ms
-large, fps, rolling 64-frame graph; crosshair centre, OUTFIT
+large, fps, rolling 64-frame graph; crosshair centre
+(hitmarker on hit, no damage numbers), health bar + ammo
+bottom-left, OUTFIT
 button bottom-right (clickable when mouse unlocked via Esc;
 clicking elsewhere re-grabs). World UI: town sign at the pad,
 NPC nameplate/bark billboards, E prompt (Sit/Drive/Talk/...).
 Pawn props (chairs/bed/cart) draw as dynamic triangles; the
-cart drives with WASD while mounted or possessed. Capped mode
+cart drives with WASD while mounted or possessed (Space
+handbrake, S brakes before reverse, slope gravity, spoked
+wheels spin/steer, driver+passenger bench, 9 m follow boom,
+HUD speed — docs/PAWN.md). Capped mode
 prefers Fifo + 16 ms pacing; --uncapped negotiates Immediate,
 else Mailbox, else FifoRelaxed, and the startup/exit lines print
 the mode actually negotiated. Simulation is the existing fixed 60 Hz accumulator;
@@ -130,23 +139,36 @@ input W --ticks 240        # combos W+D, W+SHIFT; NONE
 expect dist ~ 24           # x z yaw pitch dist height ticks
 look 320 -20               # mouse pixels, one step
 expect yaw ~ 0.8           # ops > < ~  (~ = +-0.75)
-step 3600                  # NPCs step every tick too
+step 7200                  # NPCs step every tick too
 expect npc-dist > 40       # npcs npc-dist npc-arrivals
 expect npc-arrivals > 0    # npc-pair-gap npc-goal-left
 expect npc-pair-gap < 12
 goto-pawn cart             # chair|bed|cart (docs/PAWN.md)
-interact                   # E: mount; again: dismount
-input W --ticks 180        # drive; rider follows
+npc-ride                   # NPC passenger seat
+interact                   # E: drive; again: get out
+input W+D --ticks 240      # drive+steer; riders follow
 expect vehicle-dist > 5
-expect rider-gap < 0.1
+expect passenger-gap < 0.1
+input SPACE --ticks 180    # handbrake to a stop
+expect vehicle-speed ~ 0
 possess                    # F: nearest pawn / return home
 save [path] / load [path]  # versioned save document
 npc-sit                    # AI mount, same verb
+shoot / reload             # combat click / R (docs/COMBAT.md)
+aim-npc [idx]              # crosshair onto npc chest
+expect ammo ~ 11           # shots hits kills npc-dead
+expect npc-fleeing > 0     # npc-aggro guard-shots
+expect player-health < 100 # player-deaths after respawn
 expect npc-mounted ~ 1
+demo                       # Lantern Row night demo swap-in
+goto-place lamp-ring       # teleport to an area/place centre
+goto-item moth-well        # teleport beside a quest item
+look-at bell-sign          # face a look trigger / place
+expect demo-won ~ 1        # quests-done collectibles hour
 ```
 
 `./bin/cannibal replay` runs the built-in script (NPC spawn,
-start/mid/end shots, walk/look/run, 3600 NPC ticks, expects
+start/mid/end shots, walk/look/run, 7200 NPC ticks, expects
 incl. leader arrival + pair gap; nonzero exit on failure).
 Replay's tile is 512², so NPC spawn/goal cells differ from
 play's 256² grid but are deterministic per seed;

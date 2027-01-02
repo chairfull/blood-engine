@@ -1,0 +1,752 @@
+// Weather v1: states, transitions, ground wetness, wind
+// gusts, lightning/thunder, precipitation particles, and the
+// NPC seek-shelter hook. docs/WEATHER.md.
+//
+// One Weather value is the whole system. It owns no clock:
+// weather_step(dt) advances transitions, wetness/puddle/
+// snow-cover integration, gusts and the lightning schedule,
+// so headless tests drive it deterministically (seeded LCG,
+// the particles.blood pattern). Rendering hooks read it
+// through Lighting (weather_apply_lighting copies wetness /
+// puddle / snow / fog / coverage / wind / flash into the
+// frame lighting; gpu.blood packs them into spare Globals
+// .w slots, froxel.blood takes fog density, cloud + grass
+// uniforms take wind/coverage). Precipitation rides the
+// existing CPU particle pool + dynamic Tri stream -- no new
+// GPU pipeline, capped so it cannot starve cloth/particles
+// out of DYN_TRI_MAX.
+namespace atrium
+
+pub const WEATHER_CLEAR: u64 = 0
+pub const WEATHER_OVERCAST: u64 = 1
+pub const WEATHER_RAIN: u64 = 2
+pub const WEATHER_STORM: u64 = 3
+pub const WEATHER_SNOW: u64 = 4
+pub const WEATHER_FOG: u64 = 5
+pub const WEATHER_WIND: u64 = 6
+pub const WEATHER_AUTO: u64 = 99 // CLI only: rotating states
+
+pub const PRECIP_NONE: u64 = 0
+pub const PRECIP_RAIN: u64 = 1
+pub const PRECIP_SNOW: u64 = 2
+
+// Precip pool ceiling: 2 tris/flake in the dyn stream,
+// DYN_TRI_MAX is 4096 shared with cloth/crates/particles.
+pub const WEATHER_PRECIP_MAX: u64 = 1100
+
+pub fn weather_parse(name: str) -> u64 {
+    if name == "overcast" { WEATHER_OVERCAST }
+    else if name == "rain" { WEATHER_RAIN }
+    else if name == "storm" { WEATHER_STORM }
+    else if name == "snow" { WEATHER_SNOW }
+    else if name == "fog" { WEATHER_FOG }
+    else if name == "wind" { WEATHER_WIND }
+    else if name == "auto" { WEATHER_AUTO }
+    else { WEATHER_CLEAR }
+}
+
+pub fn weather_label(state: u64) -> str {
+    if state == WEATHER_OVERCAST { "overcast" }
+    else if state == WEATHER_RAIN { "rain" }
+    else if state == WEATHER_STORM { "storm" }
+    else if state == WEATHER_SNOW { "snow" }
+    else if state == WEATHER_FOG { "fog" }
+    else if state == WEATHER_WIND { "wind" }
+    else if state == WEATHER_AUTO { "auto" }
+    else { "clear" }
+}
+
+// Per-state target parameters. Transitions blend these;
+// wetness/puddle/snow-cover integrate toward them over
+// minutes, so ground state lags the sky (rain stops, ground
+// stays wet; snow keeps lying after the fall ends).
+@derive(Copy)
+pub struct WeatherParams {
+    precip: f64      // 0..1 precipitation intensity
+    precip_kind: u64 // PRECIP_*
+    fog_sigma: f64   // extinction 1/m (froxel + far fog)
+    coverage: f64    // cloud slab coverage 0..1
+    sun_dim: f64     // direct sun multiplier 0..1
+    grey: f64        // sky desaturation toward grey 0..1
+    wind_speed: f64  // mean wind m/s before gusts
+    gustiness: f64   // gust amplitude 0..~1.5
+    lightning: f64   // strike rate scale, 0 = never
+}
+
+pub fn weather_state_params(state: u64) -> WeatherParams {
+    // Clear reproduces the pre-weather frame exactly: fog
+    // sigma is the old froxel constant, coverage the old
+    // cloud default, sun/grey untouched.
+    if state == WEATHER_OVERCAST {
+        WeatherParams { precip: 0.0, precip_kind: PRECIP_NONE,
+            fog_sigma: 0.020, coverage: 0.90, sun_dim: 0.45,
+            grey: 0.70, wind_speed: 4.0, gustiness: 0.4,
+            lightning: 0.0 }
+    } else if state == WEATHER_RAIN {
+        WeatherParams { precip: 0.65, precip_kind: PRECIP_RAIN,
+            fog_sigma: 0.032, coverage: 0.95, sun_dim: 0.35,
+            grey: 0.85, wind_speed: 6.0, gustiness: 0.6,
+            lightning: 0.0 }
+    } else if state == WEATHER_STORM {
+        WeatherParams { precip: 1.0, precip_kind: PRECIP_RAIN,
+            fog_sigma: 0.045, coverage: 1.0, sun_dim: 0.22,
+            grey: 0.95, wind_speed: 11.0, gustiness: 1.2,
+            lightning: 1.0 }
+    } else if state == WEATHER_SNOW {
+        WeatherParams { precip: 0.70, precip_kind: PRECIP_SNOW,
+            fog_sigma: 0.038, coverage: 0.90, sun_dim: 0.55,
+            grey: 0.60, wind_speed: 5.0, gustiness: 0.7,
+            lightning: 0.0 }
+    } else if state == WEATHER_FOG {
+        WeatherParams { precip: 0.05, precip_kind: PRECIP_RAIN,
+            fog_sigma: 0.110, coverage: 0.70, sun_dim: 0.50,
+            grey: 0.90, wind_speed: 1.0, gustiness: 0.1,
+            lightning: 0.0 }
+    } else if state == WEATHER_WIND {
+        WeatherParams { precip: 0.0, precip_kind: PRECIP_NONE,
+            fog_sigma: 0.010, coverage: 0.55, sun_dim: 0.90,
+            grey: 0.15, wind_speed: 13.0, gustiness: 1.4,
+            lightning: 0.0 }
+    } else {
+        WeatherParams { precip: 0.0, precip_kind: PRECIP_NONE,
+            fog_sigma: 0.014, coverage: 0.45, sun_dim: 1.0,
+            grey: 0.0, wind_speed: 3.0, gustiness: 0.3,
+            lightning: 0.0 }
+    }
+}
+
+pub struct Weather {
+    state: u64        // target state (WEATHER_*)
+    from_state: u64   // transition source
+    blend: f64        // 0..1, 1 = settled on state
+    blend_rate: f64   // blend units per second
+    auto: bool        // rotate states on a timer
+    auto_timer: f64   // seconds to next auto change
+    time: f64         // seconds since creation (gust phase)
+    rng: u64
+    wind_angle: f64   // radians, veers slowly
+    gust: f64         // current gust envelope 0..~1.5
+    gust_target: f64
+    gust_timer: f64
+    wetness: f64      // ground wet 0..1 (darkening)
+    puddle: f64       // standing water 0..1 (shine mask)
+    snow_cover: f64   // lying snow 0..1
+    flash: f64        // lightning flash 0..~1.7 envelope
+    flash_t: f64      // s since strike, -1 = none recent
+    next_strike: f64  // countdown, storm only
+    thunder_timer: f64 // s to thunder, -1 = none pending
+    thunder_gain: f64 // 0..1 by strike distance
+    thunder_due: bool // set by step, consumed by caller
+    strikes: u64
+    thunders: u64
+    precip_acc: f64   // fractional spawn accumulator
+}
+
+fn weather_rand(mut w: Weather) -> f64 {
+    w.rng = (w.rng * 1103515245u64 + 12345u64) % 2147483648u64
+    w.rng.to_f64() / 2147483648.0
+}
+
+pub fn weather_new(state: u64, seed: u64) -> Weather {
+    let auto = state == WEATHER_AUTO
+    let start = if auto { WEATHER_CLEAR } else { state }
+    Weather {
+        state: start, from_state: start,
+        blend: 1.0, blend_rate: 0.05,
+        auto: auto, auto_timer: 75.0,
+        time: 0.0,
+        rng: if seed == 0u64 { 987654321u64 } else { seed },
+        wind_angle: 0.7, gust: 0.3, gust_target: 0.3,
+        gust_timer: 2.0,
+        // Starting in rain/snow means it has been falling:
+        // ground starts part-wet / part-covered, not bone dry
+        // under a downpour.
+        wetness: if start == WEATHER_RAIN { 0.55 }
+            else if start == WEATHER_STORM { 0.8 }
+            else { 0.0 },
+        puddle: if start == WEATHER_STORM { 0.5 }
+            else if start == WEATHER_RAIN { 0.25 }
+            else { 0.0 },
+        snow_cover: if start == WEATHER_SNOW { 0.45 }
+            else { 0.0 },
+        flash: 0.0, flash_t: -1.0,
+        next_strike: 6.0, thunder_timer: -1.0,
+        thunder_gain: 0.0, thunder_due: false,
+        strikes: 0u64, thunders: 0u64, precip_acc: 0.0,
+    }
+}
+
+// Begin a transition. duration_s <= 0 snaps. Re-targeting
+// mid-blend restarts from the nearer state so params never
+// jump more than the remaining blend.
+pub fn weather_set(mut w: Weather, state: u64,
+    duration_s: f64) {
+    if state == WEATHER_AUTO {
+        w.auto = true
+        w.auto_timer = 5.0
+        return
+    }
+    w.auto = false
+    if state == w.state && w.blend >= 1.0 { return }
+    w.from_state = if w.blend < 0.5 { w.from_state }
+        else { w.state }
+    w.state = state
+    w.blend = if w.from_state == state { 1.0 } else { 0.0 }
+    w.blend_rate = if duration_s > 0.0 {
+        1.0 / duration_s } else { 1000.0 }
+}
+
+fn weather_smooth(t: f64) -> f64 {
+    let x = clampf(t, 0.0, 1.0)
+    x * x * (3.0 - 2.0 * x)
+}
+
+// Current blended parameters (smoothstep over the blend).
+pub fn weather_params(w: Weather) -> WeatherParams {
+    let a = weather_state_params(w.from_state)
+    let b = weather_state_params(w.state)
+    let t = weather_smooth(w.blend)
+    WeatherParams {
+        precip: lerpf(a.precip, b.precip, t),
+        precip_kind: if t < 0.5 { a.precip_kind }
+            else { b.precip_kind },
+        fog_sigma: lerpf(a.fog_sigma, b.fog_sigma, t),
+        coverage: lerpf(a.coverage, b.coverage, t),
+        sun_dim: lerpf(a.sun_dim, b.sun_dim, t),
+        grey: lerpf(a.grey, b.grey, t),
+        wind_speed: lerpf(a.wind_speed, b.wind_speed, t),
+        gustiness: lerpf(a.gustiness, b.gustiness, t),
+        lightning: lerpf(a.lightning, b.lightning, t),
+    }
+}
+
+// Instantaneous wind vector (m/s): mean speed scaled by the
+// gust envelope, direction veering slowly. This is the one
+// vector every consumer shares -- grass bend, cloud drift,
+// cloth, precip slant -- so gusts agree across systems.
+pub fn weather_wind_vector(w: Weather) -> V3 {
+    let p = weather_params(w)
+    let speed = p.wind_speed * (0.55 + 0.75 * w.gust)
+    v3(w.wind_angle.cos() * speed, 0.0,
+        w.wind_angle.sin() * speed)
+}
+
+pub fn weather_wind_speed(w: Weather) -> f64 {
+    vlen(weather_wind_vector(w))
+}
+
+// How badly NPCs want cover, 0..1: rain/storm drive it,
+// snow mildly, fog/wind barely. Play orders shelter above
+// ~0.45; the hook itself is npc_weather_shelter below.
+pub fn weather_shelter_urgency(w: Weather) -> f64 {
+    let p = weather_params(w)
+    let base = if p.precip_kind == PRECIP_RAIN {
+        p.precip } else if p.precip_kind == PRECIP_SNOW {
+        p.precip * 0.45 } else { 0.0 }
+    clampf(base + p.lightning * 0.35
+        + clampf((weather_wind_speed(w) - 12.0) / 30.0,
+            0.0, 0.25), 0.0, 1.0)
+}
+
+// Force a strike at a known distance (tests, scripted
+// moments). Flash is immediate; thunder is delayed by the
+// speed of sound and lands in thunder_due for the caller
+// to voice (audio_play_noise in play).
+pub fn weather_force_strike(mut w: Weather, dist_m: f64) {
+    w.flash_t = 0.0
+    w.flash = 1.0
+    w.strikes = w.strikes + 1u64
+    w.thunder_timer = clampf(dist_m, 0.0, 12000.0) / 343.0
+    w.thunder_gain = clampf(900.0 / (300.0 + dist_m),
+        0.05, 1.0)
+    if w.thunder_timer <= 0.0 {
+        w.thunder_due = true
+        w.thunders = w.thunders + 1u64
+        w.thunder_timer = -1.0
+    }
+}
+
+fn weather_auto_next(mut w: Weather) {
+    // Weighted rotation: clear/overcast common, storm rare.
+    // Never repeats the current state.
+    let table = [WEATHER_CLEAR, WEATHER_CLEAR,
+        WEATHER_OVERCAST, WEATHER_OVERCAST, WEATHER_RAIN,
+        WEATHER_RAIN, WEATHER_FOG, WEATHER_WIND,
+        WEATHER_SNOW, WEATHER_STORM]
+    let pick = (weather_rand(mut w) * 10.0).floor().to_u64()
+    let next = table[std.num.min(pick, 9u64)]
+    if next == w.state {
+        w.auto_timer = 20.0
+        return
+    }
+    let keep_auto = w.auto
+    weather_set(mut w, next, 25.0)
+    w.auto = keep_auto
+    w.auto_timer = 75.0 + weather_rand(mut w) * 90.0
+}
+
+pub fn weather_step(mut w: Weather, dt: f64) {
+    if dt <= 0.0 { return }
+    w.time = w.time + dt
+    if w.blend < 1.0 {
+        w.blend = clampf(w.blend + w.blend_rate * dt,
+            0.0, 1.0)
+        if w.blend >= 1.0 { w.from_state = w.state }
+    }
+    if w.auto {
+        w.auto_timer = w.auto_timer - dt
+        if w.auto_timer <= 0.0 { weather_auto_next(mut w) }
+    }
+    let p = weather_params(w)
+    // Ground integration: wetting is faster than drying,
+    // puddles lag wetness both ways, snow accumulates slow
+    // and melts slower still (faster once rain falls on it).
+    let rain = if p.precip_kind == PRECIP_RAIN {
+        p.precip } else { 0.0 }
+    let snow = if p.precip_kind == PRECIP_SNOW {
+        p.precip } else { 0.0 }
+    if rain > 0.02 {
+        w.wetness = clampf(w.wetness
+            + dt * 0.045 * rain, 0.0, 1.0)
+    } else {
+        w.wetness = clampf(w.wetness - dt * 0.006,
+            0.0, 1.0)
+    }
+    let puddle_target = clampf((w.wetness - 0.45) * 1.9,
+        0.0, 1.0)
+    let puddle_rate = if puddle_target > w.puddle {
+        0.020 } else { 0.004 }
+    w.puddle = clampf(w.puddle
+        + clampf(puddle_target - w.puddle,
+            -puddle_rate * dt, puddle_rate * dt), 0.0, 1.0)
+    if snow > 0.02 {
+        w.snow_cover = clampf(w.snow_cover
+            + dt * 0.012 * snow, 0.0, 1.0)
+        w.wetness = clampf(w.wetness - dt * 0.01, 0.0, 1.0)
+    } else {
+        let melt = 0.0025 + rain * 0.02
+            + clampf(p.sun_dim - 0.6, 0.0, 0.4) * 0.004
+        w.snow_cover = clampf(w.snow_cover - dt * melt,
+            0.0, 1.0)
+    }
+    // Gusts: random-walk envelope, retargeted every few
+    // seconds, scaled by state gustiness; direction veers.
+    w.gust_timer = w.gust_timer - dt
+    if w.gust_timer <= 0.0 {
+        w.gust_timer = 1.5 + weather_rand(mut w) * 3.5
+        w.gust_target = weather_rand(mut w)
+            * weather_rand(mut w) * 1.6 * p.gustiness
+            + 0.15 * p.gustiness
+    }
+    let gust_k = clampf(dt * 0.55, 0.0, 1.0)
+    w.gust = lerpf(w.gust, w.gust_target, gust_k)
+    w.wind_angle = w.wind_angle
+        + (w.time * 0.021).sin() * dt * 0.01
+    // Lightning: storm-dominant only (blended rate), strike
+    // distance 250..3200 m sets thunder delay/gain.
+    if p.lightning > 0.35 {
+        w.next_strike = w.next_strike - dt * p.lightning
+        if w.next_strike <= 0.0 {
+            let dist = 250.0 + weather_rand(mut w) * 2950.0
+            weather_force_strike(mut w, dist)
+            w.next_strike = 4.0 + weather_rand(mut w) * 11.0
+        }
+    }
+    // Flash envelope: hard attack, fast decay, one restrike
+    // pulse ~0.14 s later (the double-flicker read).
+    if w.flash_t >= 0.0 {
+        w.flash_t = w.flash_t + dt
+        let t = w.flash_t
+        let pulse = (t - 0.14) * (t - 0.14)
+        w.flash = (-t * 16.0).exp()
+            + 0.75 * (-pulse / 0.0018).exp()
+        if t > 0.9 {
+            w.flash = 0.0
+            w.flash_t = -1.0
+        }
+    }
+    if w.thunder_timer >= 0.0 {
+        w.thunder_timer = w.thunder_timer - dt
+        if w.thunder_timer <= 0.0 {
+            w.thunder_timer = -1.0
+            w.thunder_due = true
+            w.thunders = w.thunders + 1u64
+        }
+    }
+}
+
+// Apply weather to a FRESH hour lighting (call after
+// lighting_set_hour / lighting_at_zones each frame; applying
+// twice to the same value compounds sun_dim/grey). Copies
+// the ground/fog/wind terms the GPU paths read.
+pub fn weather_apply_lighting(w: Weather, mut l: Lighting) {
+    let p = weather_params(w)
+    let day = l.day_factor
+    // Grey sky: desaturate toward a luminance-matched grey,
+    // darker as coverage closes. Night sky barely moves.
+    let grey_top = col(0.16, 0.18, 0.21)
+    let grey_hor = col(0.42, 0.45, 0.48)
+    l.sky_top = clerp(l.sky_top,
+        cscale(grey_top, 0.25 + 0.75 * day), p.grey * 0.85)
+    l.sky_horizon = clerp(l.sky_horizon,
+        cscale(grey_hor, 0.20 + 0.80 * day), p.grey * 0.85)
+    l.sun_color = cscale(l.sun_color, p.sun_dim)
+    l.ambient = cscale(l.ambient,
+        0.55 + 0.45 * p.sun_dim)
+    // Snow bounce: lying snow lifts ambient, whiter.
+    if w.snow_cover > 0.01 {
+        l.ambient = cadd(l.ambient, cscale(
+            col(0.20, 0.21, 0.24),
+            w.snow_cover * day * 0.6))
+    }
+    // Lightning flash: blue-white wash over sky + ambient +
+    // direct, strongest at night by construction (same add,
+    // darker base).
+    if w.flash > 0.001 {
+        let f = cscale(col(0.72, 0.78, 1.0), w.flash)
+        l.sky_top = cadd(l.sky_top, cscale(f, 1.4))
+        l.sky_horizon = cadd(l.sky_horizon, cscale(f, 1.8))
+        l.ambient = cadd(l.ambient, cscale(f, 0.55))
+        l.sun_color = cadd(l.sun_color, cscale(f, 0.8))
+    }
+    l.wetness = w.wetness
+    l.puddle = w.puddle
+    l.snow_cover = w.snow_cover
+    l.fog_density = p.fog_sigma
+    l.cloud_coverage = p.coverage
+    l.wind = weather_wind_vector(w)
+    l.flash = w.flash
+}
+
+// ---- precipitation particles ---------------------------------
+// Spawn around `centre` (the player) in a box that follows
+// them; existing flakes keep world positions, so walking
+// through rain reads correctly and the box edge is behind
+// the spawn radius. Returns spawned count.
+pub fn weather_precip_step(mut w: Weather,
+    mut pool: ParticlePool, centre: V3, dt: f64) -> u64 {
+    let p = weather_params(w)
+    if p.precip < 0.02 || dt <= 0.0 { return 0u64 }
+    let wind = weather_wind_vector(w)
+    let snow = p.precip_kind == PRECIP_SNOW
+    // Terminal velocities: rain ~17 m/s slanting with wind,
+    // snow ~1.6 m/s drifting. Pool gravity is a small
+    // correction only; spawn velocity is already terminal.
+    pool.gravity = if snow { -0.25 } else { -1.5 }
+    pool.drag = if snow { 0.35 } else { 0.02 }
+    let rate = if snow { 420.0 } else { 1500.0 }
+        * p.precip
+    w.precip_acc = w.precip_acc + rate * dt
+    let want = w.precip_acc.floor().to_u64()
+    w.precip_acc = w.precip_acc - want.to_f64()
+    let radius = if snow { 24.0 } else { 20.0 }
+    let height = if snow { 15.0 } else { 22.0 }
+    let spawned: u64 = 0
+    for _i in 0..want {
+        if pool.pos.len() >= WEATHER_PRECIP_MAX { break }
+        let ox = (weather_rand(mut w) * 2.0 - 1.0) * radius
+        let oz = (weather_rand(mut w) * 2.0 - 1.0) * radius
+        // Bias spawn upwind so flakes drift across the view
+        // instead of materialising downwind of the player.
+        let pos = v3(centre.x + ox - wind.x * 0.7,
+            centre.y + height * (0.55
+                + 0.45 * weather_rand(mut w)),
+            centre.z + oz - wind.z * 0.7)
+        let vel = if snow {
+            v3(wind.x * 0.55
+                + (weather_rand(mut w) - 0.5) * 0.9,
+                -1.3 - weather_rand(mut w) * 0.7,
+                wind.z * 0.55
+                + (weather_rand(mut w) - 0.5) * 0.9)
+        } else {
+            v3(wind.x * 0.85, -16.0
+                - weather_rand(mut w) * 3.5, wind.z * 0.85)
+        }
+        let life = if snow { 7.0 } else { 1.35 }
+        let colr = if snow { col(0.92, 0.94, 0.98) }
+            else { col(0.55, 0.62, 0.72) }
+        let size = if snow {
+            0.035 + weather_rand(mut w) * 0.04
+        } else { 0.012 }
+        if particles_spawn(mut pool, pos, vel, colr, size,
+            life) {
+            spawned = spawned + 1u64
+        }
+    }
+    spawned
+}
+
+// Precip tris: rain is a velocity-aligned streak (billboard
+// squares read as confetti), snow a small eye-facing flake
+// with sway from its own velocity. Appends to dyn tris.
+pub fn weather_precip_tris(w: Weather, pool: ParticlePool,
+    eye: V3, mut tris: Vec<Tri>) -> u64 {
+    let p = weather_params(w)
+    let snow = p.precip_kind == PRECIP_SNOW
+    let emitted: u64 = 0
+    for i in 0..pool.pos.len() {
+        let pos = pool.pos[i]
+        let vel = pool.vel[i]
+        let fade = clampf(pool.life[i] / pool.life0[i],
+            0.0, 1.0)
+        let c = cscale(pool.col[i],
+            0.35 + 0.65 * clampf(fade * 3.0, 0.0, 1.0))
+        if snow {
+            let to_eye = vsub(eye, pos)
+            let fwd = vnorm(to_eye)
+            let right_raw = vcross(v3(0.0, 1.0, 0.0), fwd)
+            let right = if vlen(right_raw) < 0.01 {
+                v3(1.0, 0.0, 0.0) } else { vnorm(right_raw) }
+            let up = vcross(fwd, right)
+            let s = pool.size[i]
+            let a = vadd(pos, vadd(vscale(right, -s),
+                vscale(up, -s)))
+            let b = vadd(pos, vadd(vscale(right, s),
+                vscale(up, -s)))
+            let cc = vadd(pos, vadd(vscale(right, s),
+                vscale(up, s)))
+            let d = vadd(pos, vadd(vscale(right, -s),
+                vscale(up, s)))
+            tris.push(Tri { a: a, b: b, c: cc,
+                ca: c, cb: c, cc: c })
+            tris.push(Tri { a: a, b: cc, c: d,
+                ca: c, cb: c, cc: c })
+        } else {
+            // Streak along velocity, width across the view.
+            let dir = vnorm(vel)
+            let to_eye = vnorm(vsub(eye, pos))
+            let side_raw = vcross(dir, to_eye)
+            let side = if vlen(side_raw) < 0.01 {
+                v3(1.0, 0.0, 0.0) } else { vnorm(side_raw) }
+            let half_len = 0.34
+            let half_w = pool.size[i]
+            let head = vadd(pos, vscale(dir, half_len))
+            let tail = vadd(pos, vscale(dir, -half_len))
+            let a = vadd(tail, vscale(side, -half_w))
+            let b = vadd(tail, vscale(side, half_w))
+            let cc = vadd(head, vscale(side, half_w))
+            let d = vadd(head, vscale(side, -half_w))
+            tris.push(Tri { a: a, b: b, c: cc,
+                ca: c, cb: c, cc: c })
+            tris.push(Tri { a: a, b: cc, c: d,
+                ca: c, cb: c, cc: c })
+        }
+        emitted = emitted + 2u64
+    }
+    emitted
+}
+
+// ---- NPC seek-shelter hook -----------------------------------
+// Order every group leader (companions follow via slot
+// goals in the brain) to their home anchor when urgency is
+// high. Skips mounted/possessed (pawn layer owns them) and
+// anyone already home. Returns leaders ordered. Caller
+// throttles (play: on urgency crossing + every ~6 s while
+// it stays high); when weather clears the brain's normal
+// decide-on-arrival resumes wandering on its own.
+pub fn npc_weather_shelter(mut world: NpcWorld,
+    urgency: f64) -> u64 {
+    if urgency < 0.45 { return 0u64 }
+    let ordered: u64 = 0
+    for i in 0..world.npcs.len() {
+        let npc = world.npcs[i].clone()
+        if npc.slot != 0u64 || npc.mounted
+            || npc.possessed { continue }
+        let dx = npc.pos.x - npc.home.x
+        let dz = npc.pos.z - npc.home.z
+        if dx * dx + dz * dz < 16.0 { continue }
+        if npc_order_to(mut world, i, npc.home) {
+            ordered = ordered + 1u64
+        }
+    }
+    ordered
+}
+
+pub fn weather_self_test() -> (u64, u64, str) {
+    let passed: u64 = 0
+    let failed: u64 = 0
+    let log = ""
+    // Parse/label roundtrip + clear = pre-weather defaults.
+    let clear_p = weather_state_params(WEATHER_CLEAR)
+    if weather_parse("storm") == WEATHER_STORM
+        && weather_parse("auto") == WEATHER_AUTO
+        && weather_parse("bogus") == WEATHER_CLEAR
+        && weather_label(WEATHER_SNOW) == "snow"
+        && clear_p.fog_sigma == 0.014
+        && clear_p.coverage == 0.45
+        && clear_p.sun_dim == 1.0 && clear_p.grey == 0.0 {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+    // Transition: params blend monotonically, settle exact.
+    let w = weather_new(WEATHER_CLEAR, 42u64)
+    weather_set(mut w, WEATHER_STORM, 20.0)
+    let mid_fog: f64 = 0.0
+    for _i in 0..200u64 { weather_step(mut w, 0.05) }
+    mid_fog = weather_params(w).fog_sigma
+    for _i in 0..400u64 { weather_step(mut w, 0.05) }
+    let settled = weather_params(w)
+    if mid_fog > clear_p.fog_sigma
+        && mid_fog < settled.fog_sigma
+        && settled.fog_sigma == 0.045
+        && settled.precip_kind == PRECIP_RAIN
+        && w.blend == 1.0 {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+    log = "${log}blend-fog=${mid_fog} settled=${settled.fog_sigma} "
+    // Wetness/puddle integrate in rain, dry after; snow
+    // cover accumulates then melts under clear sun.
+    let r = weather_new(WEATHER_CLEAR, 7u64)
+    weather_set(mut r, WEATHER_RAIN, 1.0)
+    for _i in 0..3600u64 { weather_step(mut r, 0.1) }
+    let wet_peak = r.wetness
+    let puddle_peak = r.puddle
+    weather_set(mut r, WEATHER_CLEAR, 1.0)
+    for _i in 0..3600u64 { weather_step(mut r, 0.1) }
+    if wet_peak > 0.9 && puddle_peak > 0.5
+        && r.wetness < wet_peak - 0.3
+        && r.puddle <= puddle_peak {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+    log = "${log}wet=${wet_peak} puddle=${puddle_peak} dried=${r.wetness} "
+    let s = weather_new(WEATHER_SNOW, 9u64)
+    for _i in 0..3600u64 { weather_step(mut s, 0.1) }
+    let cover_peak = s.snow_cover
+    weather_set(mut s, WEATHER_CLEAR, 1.0)
+    for _i in 0..7200u64 { weather_step(mut s, 0.1) }
+    if cover_peak > 0.8 && s.snow_cover < cover_peak - 0.2 {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+    log = "${log}snow=${cover_peak} melted=${s.snow_cover} "
+    // Gusts: storm wind exceeds clear wind and varies.
+    let g = weather_new(WEATHER_STORM, 123u64)
+    let gust_min: f64 = 1000.0
+    let gust_max: f64 = 0.0
+    for _i in 0..1200u64 {
+        weather_step(mut g, 0.05)
+        let sp = weather_wind_speed(g)
+        if sp < gust_min { gust_min = sp }
+        if sp > gust_max { gust_max = sp }
+    }
+    let calm = weather_new(WEATHER_FOG, 123u64)
+    if gust_max > 12.0 && gust_max > gust_min + 2.0
+        && weather_wind_speed(calm) < 3.0 {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+    log = "${log}wind=[${gust_min},${gust_max}] "
+    // Lightning: flash immediate + decays, thunder delayed
+    // by distance/343 and delivered exactly once.
+    let l = weather_new(WEATHER_STORM, 5u64)
+    l.next_strike = 1000.0 // isolate from auto-strikes
+    weather_force_strike(mut l, 1715.0) // 5 s at 343 m/s
+    let flash0 = l.flash
+    for _i in 0..40u64 { weather_step(mut l, 0.1) }
+    let early = l.thunder_due
+    for _i in 0..30u64 { weather_step(mut l, 0.1) }
+    if flash0 == 1.0 && l.flash < 0.05 && !early
+        && l.thunder_due && l.thunders >= 1u64
+        && l.thunder_gain > 0.3 && l.thunder_gain < 0.6 {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+    log = "${log}strikes=${l.strikes} thunder-gain=${l.thunder_gain} "
+    // Storm auto-strikes over a few minutes; clear never.
+    let st = weather_new(WEATHER_STORM, 77u64)
+    for _i in 0..3600u64 { weather_step(mut st, 0.1) }
+    let cl = weather_new(WEATHER_CLEAR, 77u64)
+    for _i in 0..3600u64 { weather_step(mut cl, 0.1) }
+    if st.strikes >= 10u64 && cl.strikes == 0u64 {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+    log = "${log}storm-strikes=${st.strikes} "
+    // Lighting apply: storm dims sun, greys sky, copies
+    // ground terms; clear apply is identity on colours.
+    let base = lighting_at_hour(12.0, Vec.new<Light>(),
+        140.0)
+    let storm_w = weather_new(WEATHER_STORM, 3u64)
+    let lit = lighting_at_hour(12.0, Vec.new<Light>(),
+        140.0)
+    weather_apply_lighting(storm_w, mut lit)
+    let clear_w = weather_new(WEATHER_CLEAR, 3u64)
+    let lit_clear = lighting_at_hour(12.0,
+        Vec.new<Light>(), 140.0)
+    weather_apply_lighting(clear_w, mut lit_clear)
+    if lit.sun_color.r < base.sun_color.r * 0.3
+        && lit.wetness > 0.7 && lit.puddle > 0.4
+        && lit.fog_density == 0.045
+        && lit.cloud_coverage == 1.0
+        && lit_clear.sun_color.r == base.sun_color.r
+        && lit_clear.sky_top.r == base.sky_top.r
+        && lit_clear.fog_density == 0.014 {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+    log = "${log}sun-dim=${lit.sun_color.r / base.sun_color.r} "
+    // Precip: rain spawns capped, streak tris emitted;
+    // snow spawns slower flakes; clear spawns nothing.
+    let pool = particles_new(WEATHER_PRECIP_MAX)
+    let rw = weather_new(WEATHER_RAIN, 11u64)
+    let spawned: u64 = 0
+    for _i in 0..120u64 {
+        spawned = spawned + weather_precip_step(mut rw,
+            mut pool, v3(0.0, 2.0, 0.0), 1.0 / 60.0)
+        particles_step(mut pool, 1.0 / 60.0)
+    }
+    let tris = Vec.new<Tri>()
+    let emitted = weather_precip_tris(rw, pool,
+        v3(0.0, 3.0, -10.0), mut tris)
+    let pool2 = particles_new(WEATHER_PRECIP_MAX)
+    let cw = weather_new(WEATHER_CLEAR, 11u64)
+    let none = weather_precip_step(mut cw, mut pool2,
+        v3(0.0, 2.0, 0.0), 1.0)
+    if spawned > 500u64 && pool.pos.len()
+            <= WEATHER_PRECIP_MAX
+        && emitted == pool.pos.len() * 2u64
+        && tris.len() == emitted && none == 0u64 {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+    log = "${log}precip-spawned=${spawned} alive=${pool.pos.len()} "
+    // Shelter urgency ordering + hook orders leaders home.
+    let urg_storm = weather_shelter_urgency(
+        weather_new(WEATHER_STORM, 1u64))
+    let urg_snow = weather_shelter_urgency(
+        weather_new(WEATHER_SNOW, 1u64))
+    let urg_clear = weather_shelter_urgency(
+        weather_new(WEATHER_CLEAR, 1u64))
+    let grid = nav_grid_new(60u64, 60u64, 4.0,
+        -120.0, -120.0)
+    let world = npc_world_new(move grid, 8u64, 42u64,
+        v3(0.0, 0.0, 0.0))
+    // Move everyone far from home so shelter must order.
+    for i in 0..world.npcs.len() {
+        let npc = world.npcs[i].clone()
+        npc.pos = v3(npc.home.x + 60.0, npc.pos.y,
+            npc.home.z + 60.0)
+        world.npcs[i] = npc
+    }
+    let ordered = npc_weather_shelter(mut world, urg_storm)
+    let ordered_calm = npc_weather_shelter(mut world,
+        urg_clear)
+    if urg_storm > 0.9 && urg_snow > 0.2
+        && urg_snow < urg_storm && urg_clear < 0.45
+        && ordered >= 1u64 && ordered_calm == 0u64 {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+    log = "${log}urgency storm=${urg_storm} snow=${urg_snow} shelter-ordered=${ordered} "
+    // Auto rotation eventually leaves clear and stays valid.
+    let au = weather_new(WEATHER_AUTO, 2024u64)
+    let saw_change = false
+    for _i in 0..6000u64 {
+        weather_step(mut au, 0.1)
+        if au.state != WEATHER_CLEAR { saw_change = true }
+    }
+    if au.auto && saw_change && au.wetness >= 0.0
+        && au.wetness <= 1.0 && au.snow_cover <= 1.0 {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+    log = "${log}auto-state=${weather_label(au.state)} "
+    (passed, failed, log)
+}
+
+test "weather states transitions wetness gusts lightning shelter" {
+    let (passed, failed, _log) = weather_self_test()
+    assert failed == 0u64
+    assert passed >= 10u64
+}

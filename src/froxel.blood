@@ -588,8 +588,10 @@ pub fn froxel_uniform_bytes(tier: u64, cam: FroxelCam,
         [lighting.sun_color.r, lighting.sun_color.g,
             lighting.sun_color.b,
             if shadow_on { 1.0 } else { 0.0 }],
+        // ambient.w = fog sigma (weather.blood); clear
+        // weather carries the old 0.014 constant exactly.
         [lighting.ambient.r, lighting.ambient.g,
-            lighting.ambient.b, 0.014],
+            lighting.ambient.b, lighting.fog_density],
         [18.0, cam.eye.y - 2.0, 0.45, FROXEL_FAR],
         [gw.to_f64(), gh.to_f64(), gd.to_f64(),
             froxel_temporal_blend(tier)],
@@ -1036,14 +1038,18 @@ pub fn froxel_gpu_resize(mut g: FroxelGpu,
 
 // Inject + integrate compute passes into encoder. Uniform
 // upload is the caller's (counted in upload bytes there).
+// ts = optional pass timestamp writes (gpu.blood GpuTs
+// froxel pair); .None = untimed (bench/validate-off).
 pub fn froxel_encode_compute(mut g: FroxelGpu,
-    mut encoder: bgpu.CommandEncoder)
+    mut encoder: bgpu.CommandEncoder,
+    ts: Option<bgpu.PassTimestampWrites>)
     needs { bgpu.Gpu, std.Log } {
     if g.tier >= 99u64 { return }
     let flip = g.frame % 2u64
     let (gw, gh, _gd) = froxel_grid(g.tier)
     let count = froxel_count(g.tier)
-    let pass = encoder.begin_compute_pass()
+    let pass = encoder.begin_compute_pass(
+        timestamp_writes: ts)
     pass.set_pipeline(g.inject_pipe[0u64])
     pass.set_bind_group(0u32, g.inject_groups[flip])
     pass.dispatch_workgroups(((count + 63u64) / 64u64).to_u32())
@@ -1062,23 +1068,30 @@ pub fn froxel_encode_compute(mut g: FroxelGpu,
 // UI batches before ending. Blood has no closures over
 // linear pass handles, so: froxel_encode_post opens,
 // froxel_end_post closes.
+// ts = per-pass timestamp writes [bright, blurH, blurV]
+// (gpu.blood GpuTs bloom pairs); empty/.None = untimed.
 pub fn froxel_encode_bloom(mut g: FroxelGpu,
     device: bgpu.Device, mut encoder: bgpu.CommandEncoder,
-    w: u64, h: u64) needs { bgpu.Gpu, std.Log } {
+    w: u64, h: u64,
+    ts: Vec<Option<bgpu.PassTimestampWrites>>)
+    needs { bgpu.Gpu, std.Log } {
     if g.tier >= 99u64 { return }
     let bw = std.num.max(w / 4u64, 1u64)
     let bh = std.num.max(h / 4u64, 1u64)
+    let ts0: Option<bgpu.PassTimestampWrites> = if ts.len() > 0u64 { ts[0u64] } else { .None }
+    let ts1: Option<bgpu.PassTimestampWrites> = if ts.len() > 1u64 { ts[1u64] } else { .None }
+    let ts2: Option<bgpu.PassTimestampWrites> = if ts.len() > 2u64 { ts[2u64] } else { .None }
     // Bright: scene -> bloom0.
     froxel_bloom_uniform(device, g, bw, bh, 0.0, 0.0)
     froxel_bloom_pass(g, mut encoder, g.bloom_pipe_bright[0u64],
-        g.bloom_groups[0u64], g.bloom_views[0u64])
+        g.bloom_groups[0u64], g.bloom_views[0u64], ts0)
     // Blur H: bloom0 -> bloom1; V: bloom1 -> bloom0.
     froxel_bloom_uniform(device, g, bw, bh, 1.0, 0.0)
     froxel_bloom_pass(g, mut encoder, g.bloom_pipe_blur[0u64],
-        g.bloom_groups[1u64], g.bloom_views[1u64])
+        g.bloom_groups[1u64], g.bloom_views[1u64], ts1)
     froxel_bloom_uniform(device, g, bw, bh, 0.0, 1.0)
     froxel_bloom_pass(g, mut encoder, g.bloom_pipe_blur[0u64],
-        g.bloom_groups[2u64], g.bloom_views[0u64])
+        g.bloom_groups[2u64], g.bloom_views[0u64], ts2)
 }
 
 fn froxel_bloom_uniform(device: bgpu.Device, g: FroxelGpu,
@@ -1095,13 +1108,16 @@ fn froxel_bloom_uniform(device: bgpu.Device, g: FroxelGpu,
 fn froxel_bloom_pass(g: FroxelGpu,
     mut encoder: bgpu.CommandEncoder,
     pipe: bgpu.RenderPipeline, group: bgpu.BindGroup,
-    view: bgpu.TextureView) needs { bgpu.Gpu, std.Log } {
+    view: bgpu.TextureView,
+    ts: Option<bgpu.PassTimestampWrites>)
+    needs { bgpu.Gpu, std.Log } {
     let pass = encoder.begin_render_pass(
         color_attachments: [.Some(
             bgpu.RenderPassColorAttachment { view: view,
                 ops: bgpu_types.Operations {
                     load: .Clear(bgpu_types.Color {
-                        r: 0.0, g: 0.0, b: 0.0, a: 1.0 }) } })])
+                        r: 0.0, g: 0.0, b: 0.0, a: 1.0 }) } })],
+        timestamp_writes: ts)
     pass.set_pipeline(pipe)
     pass.set_bind_group(0u32, group)
     pass.draw(0..3)
@@ -1216,8 +1232,9 @@ pub fn froxel_bench_gpu(tier: u64, frames: u64, w: u64,
                     depth_ops: .Some(bgpu_types.Operations {
                         load: .Clear(1.0) }) }))
         clear.end(mut encoder)
-        froxel_encode_compute(mut g, mut encoder)
-        froxel_encode_bloom(mut g, device, mut encoder, w, h)
+        froxel_encode_compute(mut g, mut encoder, .None)
+        froxel_encode_bloom(mut g, device, mut encoder, w, h,
+            Vec.new<Option<bgpu.PassTimestampWrites>>())
         let pass = encoder.begin_render_pass(
             color_attachments: [.Some(
                 bgpu.RenderPassColorAttachment {

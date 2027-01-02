@@ -1,0 +1,968 @@
+// Actor memory, gossip, town chronicle, door faces
+// (docs/MEMORY.md). Spine over the quest event bus:
+//
+//   registry   43 event types: salience/decay/valence/flags
+//   memory     sparse per actor, cap 64, witnessed or hearsay
+//   gossip     retelling over time, mutation per hop:
+//              confidence falls, valence exaggerates, detail
+//              (place, then name) is lost; bad news dilutes
+//              slower than good news
+//   opinion    derived from memory at query, never stored
+//   barks      generated from the strongest memory only;
+//              no memory, no bark
+//   chronicle  append-only town log of notable events,
+//              persistent text (save.blood carries it too),
+//              mural/sign render of the recent tail
+//   doors      registry + face grammar: appearance encodes
+//              household (colour/knocker/pattern) and status
+//              (material/pips), readable back off the face
+namespace atrium
+
+pub const MEMORY_CAP: u64 = 64
+pub const GOSSIP_MAX_HOPS: u64 = 4
+pub const GOSSIP_MIN_SALIENCE: f64 = 0.12
+pub const GOSSIP_FIRST_DELAY: u64 = 300   // 5 s after seeing
+pub const GOSSIP_RETELL_DELAY: u64 = 900  // 15 s between tells
+pub const GOSSIP_RETRY_DELAY: u64 = 120
+
+// ---- Event type registry (43 types: stealth 15-26, inventory 27-29, memory 30-43) ---------------------------
+
+pub struct EventTypeInfo {
+    salience: f64   // base, before proximity falloff
+    decay: f64      // per second, exponential
+    valence: f64    // -1..1, opinion seed
+    memorable: bool // witnesses store it
+    gossipable: bool
+    chronicle: bool // appended to the town log
+}
+
+fn info(salience: f64, decay: f64, valence: f64,
+    memorable: bool, gossipable: bool, chronicle: bool)
+    -> EventTypeInfo {
+    EventTypeInfo { salience: salience, decay: decay,
+        valence: valence, memorable: memorable,
+        gossipable: gossipable, chronicle: chronicle }
+}
+
+pub fn event_type_info(kind: u64) -> EventTypeInfo {
+    match kind {
+        1u64 => info(0.30, 0.020, 0.0, true, false, false),
+        2u64 => info(0.10, 0.030, 0.0, false, false, false),
+        3u64 => info(0.05, 0.050, 0.0, false, false, false),
+        4u64 => info(0.40, 0.012, 0.1, true, false, false),
+        5u64 => info(0.50, 0.010, 0.4, true, true, false),
+        6u64 => info(0.90, 0.004, -0.5, true, true, true),
+        7u64 => info(0.70, 0.006, 0.7, true, true, true),
+        8u64 => info(0.35, 0.012, 0.0, true, false, false),
+        9u64 => info(0.20, 0.020, 0.0, true, false, false),
+        10u64 => info(0.20, 0.020, 0.0, false, false, false),
+        11u64 => info(0.60, 0.006, 0.5, true, true, true),
+        12u64 => info(0.20, 0.020, 0.0, false, false, false),
+        13u64 => info(0.60, 0.008, 0.0, true, true, true),
+        14u64 => info(0.10, 0.030, 0.0, false, false, false),
+        15u64 => info(0.25, 0.020, -0.2, true, false, false),
+        16u64 => info(0.35, 0.015, -0.3, true, false, false),
+        17u64 => info(0.80, 0.004, -0.7, true, true, true),
+        18u64 => info(0.30, 0.015, 0.1, true, false, false),
+        19u64 => info(0.45, 0.015, -0.2, true, false, false),
+        20u64 => info(0.90, 0.003, -0.9, true, true, true),
+        21u64 => info(0.95, 0.002, -1.0, true, true, true),
+        22u64 => info(0.40, 0.012, -0.3, true, false, false),
+        23u64 => info(0.60, 0.008, 0.2, true, true, true),
+        24u64 => info(0.80, 0.004, -0.6, true, true, true),
+        25u64 => info(0.50, 0.010, -0.4, true, true, false),
+        26u64 => info(0.85, 0.004, -0.8, true, true, true),
+        27u64 => info(0.90, 0.004, -0.5, true, true, true),
+        28u64 => info(0.30, 0.012, 0.0, true, false, false),
+        29u64 => info(0.40, 0.010, 0.1, true, false, false),
+        30u64 => info(0.70, 0.006, 0.8, true, true, true),
+        31u64 => info(0.95, 0.003, -1.0, true, true, true),
+        32u64 => info(0.85, 0.004, -0.8, true, true, true),
+        33u64 => info(0.50, 0.008, 0.3, true, true, true),
+        34u64 => info(0.80, 0.004, -0.7, true, true, true),
+        35u64 => info(0.95, 0.003, 1.0, true, true, true),
+        36u64 => info(0.60, 0.007, -0.6, true, true, true),
+        37u64 => info(0.55, 0.007, 0.6, true, true, true),
+        38u64 => info(0.85, 0.004, -0.9, true, true, true),
+        39u64 => info(0.55, 0.008, 0.2, true, true, true),
+        40u64 => info(0.55, 0.008, -0.1, true, true, true),
+        41u64 => info(0.90, 0.004, -0.8, true, true, true),
+        42u64 => info(0.65, 0.006, 0.7, true, true, true),
+        43u64 => info(1.00, 0.002, -0.6, true, true, true),
+        _ => info(0.15, 0.010, 0.0, false, false, false),
+    }
+}
+
+// ---- Chronicle entry (append-only log record) -----------------
+
+pub struct ChronicleEntry {
+    id: u64
+    tick: u64
+    kind: u64
+    actor: u64
+    target: u64
+    name: str
+    place: str
+    pos: V3
+    salience: f64
+    witnesses: u64
+}
+
+// Append only: entries are never edited, reordered or removed
+// by any code path here (memory prune/gossip do not touch the
+// log; load merges by id, skipping what is already present).
+pub fn chronicle_append(mut w: QuestWorld, ev: GameEvent,
+    id: u64, witnesses: u64, salience: f64) {
+    w.chronicle.push(ChronicleEntry {
+        id: id, tick: ev.tick, kind: ev.kind,
+        actor: ev.actor, target: ev.target,
+        name: ev.name.clone(), place: ev.place.clone(),
+        pos: ev.pos, salience: salience,
+        witnesses: witnesses })
+}
+
+// ---- Actor memory store (sparse, cap 64 per owner) ------------
+
+pub fn memory_count_owner(w: QuestWorld, owner: u64) -> u64 {
+    let n: u64 = 0
+    for m in w.memories {
+        if m.owner == owner { n = n + 1u64 }
+    }
+    n
+}
+
+// Store one memory. Same owner+event refreshes in place only
+// when the new copy is more confident (witness beats hearsay);
+// at cap the weakest effective memory is evicted, and a new
+// memory weaker than everything kept is dropped (sparse).
+// Returns true when stored/refreshed.
+pub fn actor_memory_store(mut w: QuestWorld, owner: u64,
+    ev: GameEvent, salience: f64, event_id: u64, source: u64,
+    hops: u64, confidence: f64, valence: f64,
+    event_tick: u64) -> bool {
+    let sal = clampf(salience, 0.0, 1.0)
+    if sal < 0.02 { return false }
+    for i in 0..w.memories.len() {
+        let m = w.memories[i].clone()
+        if m.owner == owner && m.event_id == event_id {
+            if confidence <= m.confidence
+                && sal <= memory_salience_at(m.clone(), w.tick) {
+                return false
+            }
+            m.name = ev.name.clone()
+            m.place = ev.place.clone()
+            m.tick = w.tick
+            m.salience = std.num.max(sal,
+                memory_salience_at(m.clone(), w.tick))
+            m.source = source
+            m.hops = hops
+            m.confidence = std.num.max(confidence,
+                m.confidence)
+            m.valence = valence
+            m.next_tell = w.tick + GOSSIP_FIRST_DELAY
+            w.memories[i] = m
+            return true
+        }
+    }
+    if memory_count_owner(w, owner) >= MEMORY_CAP {
+        let weak: u64 = w.memories.len()
+        let weak_s: f64 = 1000000.0
+        for i in 0..w.memories.len() {
+            if w.memories[i].owner != owner { continue }
+            let s = memory_salience_at(
+                w.memories[i].clone(), w.tick)
+                * w.memories[i].confidence
+            if s < weak_s { weak_s = s; weak = i }
+        }
+        if weak >= w.memories.len()
+            || sal * confidence <= weak_s {
+            return false
+        }
+        w.memories[weak] = memory_make(owner, ev, sal,
+            event_id, source, hops, confidence, valence,
+            event_tick, w.tick)
+        return true
+    }
+    w.memories.push(memory_make(owner, ev, sal, event_id,
+        source, hops, confidence, valence, event_tick, w.tick))
+    true
+}
+
+fn memory_make(owner: u64, ev: GameEvent, salience: f64,
+    event_id: u64, source: u64, hops: u64, confidence: f64,
+    valence: f64, event_tick: u64, tick: u64) -> Memory {
+    Memory {
+        owner: owner, who: ev.actor, kind: ev.kind,
+        name: ev.name.clone(), place: ev.place.clone(),
+        pos: ev.pos, tick: tick, salience: salience,
+        decay: event_type_info(ev.kind).decay,
+        event_id: event_id, event_tick: event_tick,
+        source: source, hops: hops, confidence: confidence,
+        valence: valence,
+        next_tell: tick + GOSSIP_FIRST_DELAY }
+}
+
+// Strongest effective memory of an owner (index, or len).
+pub fn memory_strongest(w: QuestWorld, owner: u64) -> u64 {
+    let best: u64 = w.memories.len()
+    let best_s: f64 = 0.0
+    for i in 0..w.memories.len() {
+        if w.memories[i].owner != owner { continue }
+        let s = memory_salience_at(w.memories[i].clone(),
+            w.tick) * w.memories[i].confidence
+        if s > best_s { best_s = s; best = i }
+    }
+    best
+}
+
+// ---- Opinion + barks: derived from memory, never stored -------
+
+// -100..100 opinion of `owner` about `who`, summed live from
+// memories: valence x effective salience x confidence. Decay
+// or prune the memories and the opinion moves with them.
+pub fn memory_opinion(w: QuestWorld, owner: u64, who: u64)
+    -> f64 {
+    let total: f64 = 0.0
+    for m in w.memories {
+        if m.owner != owner || m.who != who { continue }
+        total = total + m.valence
+            * memory_salience_at(m.clone(), w.tick)
+            * m.confidence
+    }
+    clampf(total * 60.0, -100.0, 100.0)
+}
+
+// Bark from the strongest memory only. No memory -> "" (the
+// caller stays silent; there is no canned fallback line).
+pub fn memory_bark(w: QuestWorld, owner: u64) -> str {
+    let i = memory_strongest(w, owner)
+    if i >= w.memories.len() { return "" }
+    let m = w.memories[i].clone()
+    let what = if m.name != "" { m.name.clone() }
+        else { event_kind_name(m.kind) }
+    let where = if m.place != "" { " at ${m.place}" }
+        else { "" }
+    if m.hops == 0u64 {
+        "I saw ${event_kind_name(m.kind)}: ${what}${where}."
+    } else if m.confidence >= 0.55 {
+        "Heard about ${event_kind_name(m.kind)}: ${what}${where}."
+    } else {
+        "Maybe ${event_kind_name(m.kind)}: ${what}?"
+    }
+}
+
+// ---- Gossip propagation with mutation -------------------------
+// Contacts are actor positions with a talk radius (host
+// supplies, like witnesses). Each step, every teller retells
+// at most one memory -- the strongest eligible -- to the
+// nearest listener in radius who does not already know it
+// better. Deterministic mutation from (event, teller,
+// listener, hops): confidence falls, valence exaggerates,
+// salience dilutes (bad news slower), place drops from hop 2,
+// name garbles to "something" once confidence is low.
+
+fn gossip_seed(event_id: u64, teller: u64, listener: u64,
+    hops: u64) -> u64 {
+    (event_id % 100000u64) * 7919u64
+        + (teller % 1000u64) * 104729u64
+        + (listener % 1000u64) * 1299709u64
+        + hops * 15485863u64
+}
+
+pub fn memory_gossip_step(mut w: QuestWorld,
+    contacts: Vec<Witness>) -> u64 {
+    let told: u64 = 0
+    for teller in contacts.clone() {
+        // Strongest eligible memory of this teller.
+        let pick: u64 = w.memories.len()
+        let pick_s: f64 = 0.0
+        for i in 0..w.memories.len() {
+            let m = w.memories[i].clone()
+            if m.owner != teller.owner { continue }
+            if m.hops >= GOSSIP_MAX_HOPS { continue }
+            if w.tick < m.next_tell { continue }
+            if !event_type_info(m.kind).gossipable { continue }
+            let s = memory_salience_at(m.clone(), w.tick)
+            if s < GOSSIP_MIN_SALIENCE { continue }
+            if s * m.confidence > pick_s {
+                pick_s = s * m.confidence
+                pick = i
+            }
+        }
+        if pick >= w.memories.len() { continue }
+        let m = w.memories[pick].clone()
+        // Nearest listener: not self, not the remembered
+        // actor, inside talk radius.
+        let listener: u64 = PAWN_NONE
+        let listener_d: f64 = 1000000.0
+        for c in contacts.clone() {
+            if c.owner == teller.owner { continue }
+            if c.owner == m.who { continue }
+            let d = vlen(vsub(c.pos, teller.pos))
+            if d <= teller.radius && d < listener_d {
+                listener_d = d
+                listener = c.owner
+            }
+        }
+        if listener == PAWN_NONE {
+            let mm = w.memories[pick].clone()
+            mm.next_tell = w.tick + GOSSIP_RETRY_DELAY
+            w.memories[pick] = mm
+            continue
+        }
+        let seed = gossip_seed(m.event_id, teller.owner,
+            listener, m.hops)
+        let conf = clampf(m.confidence * 0.82
+            - (seed % 10u64).to_f64() * 0.005, 0.05, 1.0)
+        let eff = memory_salience_at(m.clone(), w.tick)
+        let dilute = if m.valence < -0.05 { 0.92 }
+            else if m.valence > 0.05 { 0.72 } else { 0.82 }
+        let jitter = ((seed / 10u64) % 11u64).to_f64()
+            * 0.01 - 0.05
+        let sal = clampf(eff * (dilute + jitter), 0.0, 1.0)
+        let valence = clampf(m.valence * 1.18, -1.0, 1.0)
+        let name = if conf < 0.55 && seed % 2u64 == 0u64 {
+            "something" } else { m.name.clone() }
+        let place = if m.hops + 1u64 >= 2u64 { "" }
+            else { m.place.clone() }
+        let ev = GameEvent {
+            kind: m.kind, name: name, actor: m.who,
+            target: PAWN_NONE, place: place, pos: m.pos,
+            tick: w.tick, value: 0.0 }
+        let stored = actor_memory_store(mut w, listener, ev,
+            sal, m.event_id, teller.owner, m.hops + 1u64,
+            conf, valence, m.event_tick)
+        let mm = w.memories[pick].clone()
+        mm.next_tell = w.tick + GOSSIP_RETELL_DELAY
+        w.memories[pick] = mm
+        if stored {
+            told = told + 1u64
+            w.gossip_told = w.gossip_told + 1u64
+        }
+    }
+    told
+}
+
+// ---- Chronicle persistence (text, checksum, append-merge) -----
+
+fn chron_milli(v: f64) -> i64 {
+    let scaled = v * 1000.0
+    if scaled >= 0.0 { (scaled + 0.5).floor().to_i64() }
+    else { (scaled - 0.5).ceil().to_i64() }
+}
+
+fn chron_token(s: str) -> str {
+    if s == "" { return "-" }
+    let bytes = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 48u8 && b <= 57u8)
+            || (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+            || b == 45u8 || b == 95u8
+        bytes.push_byte(if ok { b } else { 95u8 })
+    }
+    match try bytes.to_str() {
+        Result.Ok(t) => t,
+        Result.Err(_) => "-",
+    }
+}
+
+fn chron_untoken(s: str) -> str {
+    if s == "-" { "" } else { s.clone() }
+}
+
+// event id tick kind actor target sal_milli witnesses
+//       x_milli y_milli z_milli name place
+pub fn chronicle_line(e: ChronicleEntry) -> str {
+    "event ${e.id} ${e.tick} ${e.kind} ${e.actor} ${e.target} ${chron_milli(e.salience)} ${e.witnesses} ${chron_milli(e.pos.x)} ${chron_milli(e.pos.y)} ${chron_milli(e.pos.z)} ${chron_token(e.name)} ${chron_token(e.place)}"
+}
+
+pub fn chronicle_parse_line(words: Vec<str>)
+    -> (ChronicleEntry, bool) {
+    let empty = ChronicleEntry {
+        id: 0u64, tick: 0u64, kind: 0u64, actor: PAWN_NONE,
+        target: PAWN_NONE, name: "", place: "",
+        pos: v3(0.0, 0.0, 0.0), salience: 0.0,
+        witnesses: 0u64 }
+    if words.len() < 13u64 || words[0u64] != "event" {
+        return (empty, false)
+    }
+    (ChronicleEntry {
+        id: parse_u64(words[1u64]),
+        tick: parse_u64(words[2u64]),
+        kind: parse_u64(words[3u64]),
+        actor: parse_u64(words[4u64]),
+        target: parse_u64(words[5u64]),
+        salience: save_parse_i64(words[6u64]).to_f64()
+            / 1000.0,
+        witnesses: parse_u64(words[7u64]),
+        pos: v3(save_parse_i64(words[8u64]).to_f64() / 1000.0,
+            save_parse_i64(words[9u64]).to_f64() / 1000.0,
+            save_parse_i64(words[10u64]).to_f64() / 1000.0),
+        name: chron_untoken(words[11u64]),
+        place: chron_untoken(words[12u64]),
+    }, true)
+}
+
+pub fn chronicle_serialize(w: QuestWorld) -> str {
+    let body = "cannibal-chronicle 1\n"
+    for e in w.chronicle.clone() {
+        body = "${body}${chronicle_line(e)}\n"
+    }
+    "${body}checksum ${save_hex(save_hash_str(body))}\nend\n"
+}
+
+// Load = append-merge: entries whose id is already in the log
+// are skipped, existing entries are never touched. Bad magic
+// or checksum refuses the whole load. Returns entries added,
+// or PAWN_NONE on refusal.
+pub fn chronicle_load(mut w: QuestWorld, text: str) -> u64 {
+    let body = ""
+    let seen_checksum = ""
+    let magic = false
+    let entries = Vec.new<ChronicleEntry>()
+    for line in split_lines(text) {
+        let words = split_words(line)
+        if words.is_empty() { continue }
+        if words[0u64] == "checksum" && words.len() > 1u64 {
+            seen_checksum = words[1u64].clone()
+            continue
+        }
+        if words[0u64] == "end" { continue }
+        body = "${body}${line}\n"
+        if words[0u64] == "cannibal-chronicle" {
+            magic = words.len() > 1u64
+                && words[1u64] == "1"
+        } else {
+            let (e, ok) = chronicle_parse_line(words)
+            if ok { entries.push(e) }
+        }
+    }
+    if !magic || seen_checksum == ""
+        || seen_checksum != save_hex(save_hash_str(body)) {
+        return PAWN_NONE
+    }
+    let added: u64 = 0
+    for e in entries {
+        let present = false
+        for old in w.chronicle.clone() {
+            if old.id == e.id { present = true; break }
+        }
+        if present { continue }
+        w.chronicle.push(e.clone())
+        if e.id >= w.next_event_id {
+            w.next_event_id = e.id + 1u64
+        }
+        added = added + 1u64
+    }
+    added
+}
+
+// ---- Mural / sign render (recent tail, minimal text) ----------
+
+pub fn chronicle_mural_lines(w: QuestWorld, count: u64)
+    -> Vec<str> {
+    let lines = Vec.new<str>()
+    let n = w.chronicle.len()
+    let take = std.num.min(count, n)
+    for k in 0..take {
+        let e = w.chronicle[n - 1u64 - k].clone()
+        let v = event_type_info(e.kind).valence
+        let mark = if v > 0.05 { "+" }
+            else if v < -0.05 { "!" } else { "-" }
+        let where = if e.place != "" { " ${e.place}" }
+            else { "" }
+        lines.push(
+            "${mark} ${event_kind_name(e.kind)} ${e.name}${where}")
+    }
+    lines
+}
+
+// Mural panel as a UI tree (world sign or HUD): title + the
+// recent lines, valence-tinted. Same tree the GPU UI draws.
+pub fn chronicle_mural_ui(w: QuestWorld, font: UiFont,
+    ptr: UiPointer, count: u64) -> UiDraw {
+    let kids = Vec.new<UiNode>()
+    let head = ui_label("CHRONICLE", 20.0)
+    head.r = 1.0; head.g = 0.88; head.b = 0.60
+    head.weight = 1.25
+    kids.push(head)
+    let lines = chronicle_mural_lines(w, count)
+    if lines.is_empty() {
+        let quiet = ui_label("- quiet -", 16.0)
+        quiet.r = 0.70; quiet.g = 0.75; quiet.b = 0.80
+        kids.push(quiet)
+    }
+    for line in lines {
+        let lbl = ui_label(line, 17.0)
+        if line.byte(0u64) == 43u8 {
+            lbl.r = 0.55; lbl.g = 1.0; lbl.b = 0.65
+        } else if line.byte(0u64) == 33u8 {
+            lbl.r = 1.0; lbl.g = 0.55; lbl.b = 0.45
+        } else {
+            lbl.r = 0.85; lbl.g = 0.88; lbl.b = 0.92
+        }
+        kids.push(lbl)
+    }
+    let panel = ui_panel(kids)
+    panel.pad = 14.0
+    panel.gap = 6.0
+    panel.bg_r = 0.10; panel.bg_g = 0.08; panel.bg_b = 0.06
+    panel.bg_a = 0.94
+    panel.border = 2.0
+    panel.bd_r = 0.85; panel.bd_g = 0.65; panel.bd_b = 0.35
+    let d = ui_draw_new()
+    ui_emit_root(mut d, font, panel, ptr)
+    d
+}
+
+// Software-rasterise the mural panel + a strip of door faces
+// into a Frame (headless PNG proof; play draws the same UI
+// tree on the town sign through the GPU UI path).
+pub fn chronicle_mural_frame(w: QuestWorld, doors: DoorRegistry,
+    width: u64, height: u64) -> Frame {
+    let f = frame_new(width, height)
+    frame_sky(mut f, col(0.16, 0.13, 0.10),
+        col(0.42, 0.33, 0.22))
+    let font = ui_font_new()
+    let d = chronicle_mural_ui(w, font, ui_pointer_new(), 6u64)
+    let scale = std.num.min(
+        (width.to_f64() - 80.0) / d.root_w,
+        (height.to_f64() - 220.0) / d.root_h)
+    let ox = (width.to_f64() - d.root_w * scale) * 0.5
+    let oy = 36.0
+    for q in d.quads.clone() {
+        mural_raster_quad(mut f, q, ox, oy, scale)
+    }
+    // Door-face strip along the bottom.
+    let shown = std.num.min(doors.doors.len(), 8u64)
+    if shown > 0u64 {
+        let dw = (width.to_f64() - 80.0) / shown.to_f64()
+        for i in 0..shown {
+            let face = door_face(doors.doors[i].household,
+                doors.doors[i].status)
+            let x0 = 40.0 + i.to_f64() * dw + 6.0
+            let y0 = height.to_f64() - 170.0
+            mural_rect(mut f, x0, y0, dw - 12.0, 140.0,
+                col(face.r, face.g, face.b))
+            mural_rect(mut f, x0 + 8.0, y0 + 8.0,
+                dw - 28.0, 124.0,
+                col(face.r * 0.72, face.g * 0.72,
+                    face.b * 0.72))
+            // Status pips across the lintel.
+            for p in 0..face.pips {
+                mural_rect(mut f,
+                    x0 + 14.0 + p.to_f64() * 16.0,
+                    y0 + 14.0, 9.0, 9.0,
+                    col(1.0, 0.85, 0.40))
+            }
+            // Knocker block, shape index shifts its height.
+            mural_rect(mut f, x0 + dw * 0.5 - 16.0,
+                y0 + 52.0 + face.knocker.to_f64() * 7.0,
+                20.0, 20.0, col(0.85, 0.70, 0.30))
+        }
+    }
+    f
+}
+
+fn mural_rect(mut f: Frame, x: f64, y: f64, w: f64, h: f64,
+    c: Col) {
+    let x0 = std.num.max(x.floor().to_i64(), 0i64)
+    let y0 = std.num.max(y.floor().to_i64(), 0i64)
+    let x1 = std.num.min((x + w).ceil().to_i64(),
+        f.w.to_i64())
+    let y1 = std.num.min((y + h).ceil().to_i64(),
+        f.h.to_i64())
+    let py = y0
+    while py < y1 {
+        let px = x0
+        while px < x1 {
+            let i = (py.to_u64() * f.w + px.to_u64()) * 3u64
+            f.rgb[i] = c.r
+            f.rgb[i + 1u64] = c.g
+            f.rgb[i + 2u64] = c.b
+            px = px + 1i64
+        }
+        py = py + 1i64
+    }
+}
+
+fn mural_raster_quad(mut f: Frame, q: UiQuad, ox: f64,
+    oy: f64, scale: f64) {
+    let x0 = ox + q.x * scale
+    let y0 = oy + q.y * scale
+    if q.kind == 0.0 {
+        // Rounded rect: fill, then border frame if present.
+        mural_rect(mut f, x0, y0, q.w * scale, q.h * scale,
+            col(q.r, q.g, q.b))
+        if q.border > 0.0 {
+            let bw = std.num.max(q.border * scale, 2.0)
+            let bc = col(q.bd_r, q.bd_g, q.bd_b)
+            mural_rect(mut f, x0, y0, q.w * scale, bw, bc)
+            mural_rect(mut f, x0,
+                y0 + q.h * scale - bw, q.w * scale, bw, bc)
+            mural_rect(mut f, x0, y0, bw, q.h * scale, bc)
+            mural_rect(mut f, x0 + q.w * scale - bw, y0,
+                bw, q.h * scale, bc)
+        }
+        return
+    }
+    // Text segment: stamp along the segment.
+    let sx = ox + (q.x + q.ax) * scale
+    let sy = oy + (q.y + q.ay) * scale
+    let ex = sx + q.bx * scale
+    let ey = sy + q.by * scale
+    let half = std.num.max(q.halfwidth * scale, 1.2)
+    let steps = 24u64
+    for s in 0..steps + 1u64 {
+        let t = s.to_f64() / steps.to_f64()
+        mural_rect(mut f, sx + (ex - sx) * t - half,
+            sy + (ey - sy) * t - half, half * 2.0,
+            half * 2.0, col(q.r, q.g, q.b))
+    }
+}
+
+// ---- Door registry + face grammar -----------------------------
+// Face = household identity x status tier, readable at a
+// glance: colour band + knocker shape + panel pattern name
+// the household (exact below 192 households), material +
+// lintel pips name the status (0..5). Same household, rising
+// status: colour/knocker stay, material/pips change.
+
+pub const DOOR_STATUS_MAX: u64 = 5
+
+pub struct DoorFace {
+    household: u64
+    status: u64
+    material: u64  // = status tier
+    colour: u64    // 0..7 palette band
+    knocker: u64   // 0..5 shape
+    pattern: u64   // 0..3 panel pattern
+    pips: u64      // = status
+    wreath: bool
+    r: f64, g: f64, b: f64
+}
+
+pub struct DoorRecord {
+    name: str
+    household: u64
+    status: u64
+    pos: V3
+}
+
+pub struct DoorRegistry {
+    doors: Vec<DoorRecord>
+}
+
+pub fn door_registry_new() -> DoorRegistry {
+    DoorRegistry { doors: Vec.new<DoorRecord>() }
+}
+
+pub fn door_register(mut reg: DoorRegistry, name: str,
+    household: u64, status: u64, pos: V3) {
+    let st = std.num.min(status, DOOR_STATUS_MAX)
+    for i in 0..reg.doors.len() {
+        if reg.doors[i].name == name {
+            reg.doors[i].household = household
+            reg.doors[i].status = st
+            reg.doors[i].pos = pos
+            return
+        }
+    }
+    reg.doors.push(DoorRecord { name: name.clone(),
+        household: household, status: st, pos: pos })
+}
+
+pub fn door_face(household: u64, status: u64) -> DoorFace {
+    let st = std.num.min(status, DOOR_STATUS_MAX)
+    let colour = household % 8u64
+    let r: f64 = 0.30
+    let g: f64 = 0.20
+    let b: f64 = 0.12
+    match colour {
+        0u64 => { r = 0.55; g = 0.16; b = 0.14 }
+        1u64 => { r = 0.14; g = 0.30; b = 0.55 }
+        2u64 => { r = 0.16; g = 0.42; b = 0.20 }
+        3u64 => { r = 0.72; g = 0.52; b = 0.14 }
+        4u64 => { r = 0.42; g = 0.20; b = 0.52 }
+        5u64 => { r = 0.75; g = 0.72; b = 0.66 }
+        6u64 => { r = 0.12; g = 0.45; b = 0.48 }
+        _ => { }
+    }
+    // Higher status, richer finish of the same colour.
+    let lift = 0.82 + st.to_f64() * 0.07
+    DoorFace {
+        household: household, status: st, material: st,
+        colour: colour, knocker: (household / 8u64) % 6u64,
+        pattern: (household / 48u64) % 4u64, pips: st,
+        wreath: household % 3u64 == 0u64,
+        r: clampf(r * lift, 0.0, 1.0),
+        g: clampf(g * lift, 0.0, 1.0),
+        b: clampf(b * lift, 0.0, 1.0) }
+}
+
+// Read a face back: (household, status). Household exact for
+// ids < 192 (colour 8 x knocker 6 x pattern 4); status exact.
+pub fn door_face_decode(face: DoorFace) -> (u64, u64) {
+    (face.pattern * 48u64 + face.knocker * 8u64
+        + face.colour, face.pips)
+}
+
+pub fn door_material_name(material: u64) -> str {
+    match material {
+        0u64 => "pine", 1u64 => "oak", 2u64 => "painted",
+        3u64 => "ironbound", 4u64 => "bronze",
+        _ => "marble",
+    }
+}
+
+pub fn door_colour_name(colour: u64) -> str {
+    match colour {
+        0u64 => "red", 1u64 => "blue", 2u64 => "green",
+        3u64 => "ochre", 4u64 => "violet", 5u64 => "bone",
+        6u64 => "teal", _ => "brown",
+    }
+}
+
+pub fn door_knocker_name(knocker: u64) -> str {
+    match knocker {
+        0u64 => "ring", 1u64 => "hand", 2u64 => "lion",
+        3u64 => "key", 4u64 => "bell", _ => "disc",
+    }
+}
+
+pub fn door_face_label(face: DoorFace) -> str {
+    "${door_material_name(face.material)}/${door_colour_name(face.colour)}/${door_knocker_name(face.knocker)}/${face.pips}"
+}
+
+pub fn door_lookup(reg: DoorRegistry, name: str)
+    -> (DoorFace, bool) {
+    for d in reg.doors.clone() {
+        if d.name == name {
+            return (door_face(d.household, d.status), true)
+        }
+    }
+    (door_face(0u64, 0u64), false)
+}
+
+
+// Demo town for the mural PNG: witnessed events + door strip.
+pub fn memory_demo() -> (QuestWorld, DoorRegistry) {
+    let w = quest_world_new()
+    w.player_actor = 1u64
+    w.witnesses.push(Witness { owner: 2u64,
+        pos: v3(2.0, 0.0, 0.0), radius: 30.0 })
+    w.witnesses.push(Witness { owner: 3u64,
+        pos: v3(-3.0, 0.0, 0.0), radius: 30.0 })
+    quest_publish(mut w, event_new(EV_ARRIVAL, 5u64,
+        "courier", "pad", v3(0.0, 0.0, 0.0), 0u64))
+    quest_publish(mut w, event_new(EV_HELP, 1u64, "cart",
+        "pad", v3(0.0, 0.0, 0.0), 60u64))
+    quest_publish(mut w, event_new(EV_ITEM_TAKEN, 1u64,
+        "parcel", "town-pad", v3(0.0, 0.0, 0.0), 120u64))
+    quest_publish(mut w, event_new(EV_TRADE, 6u64, "bread",
+        "market", v3(0.0, 0.0, 0.0), 180u64))
+    quest_publish(mut w, event_new(EV_CELEBRATION, 5u64,
+        "bell", "pad", v3(0.0, 0.0, 0.0), 240u64))
+    let reg = door_registry_new()
+    door_register(mut reg, "ada", 17u64, 2u64, v3(0.0, 0.0, 0.0))
+    door_register(mut reg, "ben", 42u64, 5u64, v3(4.0, 0.0, 0.0))
+    door_register(mut reg, "cleo", 3u64, 0u64, v3(8.0, 0.0, 0.0))
+    door_register(mut reg, "dario", 91u64, 3u64, v3(12.0, 0.0, 0.0))
+    door_register(mut reg, "elin", 130u64, 1u64, v3(16.0, 0.0, 0.0))
+    door_register(mut reg, "felix", 17u64, 4u64, v3(20.0, 0.0, 0.0))
+    (w, reg)
+}
+
+// ---- Self-test (memory-test verb) -----------------------------
+
+fn mem_check(mut passed: u64, mut failed: u64,
+    mut log: str, name: str, ok: bool) {
+    if ok { passed = passed + 1u64 }
+    else { failed = failed + 1u64 }
+    let verdict = if ok { "PASS" } else { "FAIL" }
+    log = "${log}  ${name} ${verdict}\n"
+}
+
+pub fn memory_self_test() -> (u64, u64, str) {
+    let passed: u64 = 0
+    let failed: u64 = 0
+    let log = ""
+
+    // Registry: 43 types, all named, roundtrip names.
+    let named: u64 = 0
+    for kind in 1u64..EV_KIND_COUNT + 1u64 {
+        if event_kind_from_name(event_kind_name(kind))
+            == kind {
+            named = named + 1u64
+        }
+    }
+    mem_check(mut passed, mut failed, mut log,
+        "registry 43 types named+roundtrip (${named})",
+        named == 43u64 && EV_KIND_COUNT == 44u64)
+
+    // Witnessed store + chronicle append via the bus.
+    let w = quest_world_new()
+    w.player_actor = 1u64
+    w.witnesses.push(Witness { owner: 2u64,
+        pos: v3(2.0, 0.0, 0.0), radius: 30.0 })
+    w.witnesses.push(Witness { owner: 3u64,
+        pos: v3(90.0, 0.0, 0.0), radius: 10.0 })
+    quest_publish(mut w, event_new(EV_HARM, 1u64, "gate",
+        "pad", v3(0.0, 0.0, 0.0), 0u64))
+    quest_publish(mut w, event_new(EV_HELP, 1u64, "cart",
+        "pad", v3(0.0, 0.0, 0.0), 0u64))
+    let first_id = w.chronicle[0u64].id
+    let first_name = w.chronicle[0u64].name.clone()
+    mem_check(mut passed, mut failed, mut log,
+        "witness stores, far actor does not, chronicle=2",
+        memory_count_owner(w, 2u64) == 2u64
+            && memory_count_owner(w, 3u64) == 0u64
+            && w.chronicle.len() == 2u64
+            && w.chronicle[0u64].witnesses == 1u64)
+
+    // Opinion derived: harm+help net negative, no stored field;
+    // pruning memories moves it to zero.
+    let opinion = memory_opinion(w, 2u64, 1u64)
+    mem_check(mut passed, mut failed, mut log,
+        "derived opinion harm>help (${opinion})",
+        opinion < -5.0 && opinion > -100.0)
+    mem_check(mut passed, mut failed, mut log,
+        "bark from strongest memory, silent when none",
+        memory_bark(w, 2u64)
+            == "I saw harm: gate at pad."
+            && memory_bark(w, 3u64) == "")
+
+    // Gossip: not before the delay, then 2 tells 3, 3 tells 4.
+    let contacts = Vec.new<Witness>()
+    contacts.push(Witness { owner: 2u64,
+        pos: v3(0.0, 0.0, 0.0), radius: 4.0 })
+    contacts.push(Witness { owner: 3u64,
+        pos: v3(2.0, 0.0, 0.0), radius: 4.0 })
+    contacts.push(Witness { owner: 4u64,
+        pos: v3(30.0, 0.0, 0.0), radius: 4.0 })
+    let early = memory_gossip_step(mut w, contacts.clone())
+    w.tick = GOSSIP_FIRST_DELAY + 1u64
+    let told1 = memory_gossip_step(mut w, contacts.clone())
+    let heard = memory_query(w, 3u64, EV_HARM, 1u64, "gate")
+    // Move 4 next to 3 (2 walks away, so 4 is nearest);
+    // wait out 3's first-tell delay.
+    contacts[0u64].pos = v3(-30.0, 0.0, 0.0)
+    contacts[2u64].pos = v3(3.0, 0.0, 0.0)
+    w.tick = w.tick + GOSSIP_FIRST_DELAY + 1u64
+    let told2 = memory_gossip_step(mut w, contacts.clone())
+    let heard2 = memory_query(w, 4u64, EV_HARM, 1u64, "")
+    let i3 = memory_strongest(w, 3u64)
+    let i4 = memory_strongest(w, 4u64)
+    let m3 = w.memories[std.num.min(i3,
+        w.memories.len() - 1u64)].clone()
+    let m4 = w.memories[std.num.min(i4,
+        w.memories.len() - 1u64)].clone()
+    mem_check(mut passed, mut failed, mut log,
+        "gossip delay then hop1/hop2 (early=${early} told=${told1}+${told2})",
+        early == 0u64 && told1 == 1u64 && told2 >= 1u64
+            && heard > 0.5 && heard2 > 0.3
+            && i4 < w.memories.len()
+            && m3.hops == 1u64 && m4.hops == 2u64
+            && m3.source == 2u64)
+    mem_check(mut passed, mut failed, mut log,
+        "mutation: confidence falls, valence exaggerates, place lost hop2 (conf ${m3.confidence}->${m4.confidence})",
+        m3.confidence < 1.0
+            && m4.confidence < m3.confidence
+            && m4.valence <= m3.valence
+            && m3.place == "pad" && m4.place == "")
+    mem_check(mut passed, mut failed, mut log,
+        "hearsay bark + opinion follows gossip",
+        memory_bark(w, 3u64)
+            == "Heard about harm: gate at pad."
+            && memory_opinion(w, 3u64, 1u64) < 0.0)
+
+    // Cap 64: flood one owner, weakest evicted, count pinned.
+    let w2 = quest_world_new()
+    for k in 0..200u64 {
+        let ev = event_new(EV_CUSTOM, 9u64, "e${k}", "pad",
+            v3(0.0, 0.0, 0.0), k)
+        actor_memory_store(mut w2, 7u64, ev,
+            0.2 + (k % 50u64).to_f64() * 0.01,
+            1000u64 + k, PAWN_NONE, 0u64, 1.0, 0.0, k)
+    }
+    mem_check(mut passed, mut failed, mut log,
+        "cap 64 under flood (${memory_count_owner(w2, 7u64)})",
+        memory_count_owner(w2, 7u64) == MEMORY_CAP)
+
+    // Append-only: more events + gossip + prune never rewrite
+    // the log prefix; serialize/load roundtrips and merges.
+    quest_publish(mut w, event_new(EV_CELEBRATION, 5u64,
+        "bell", "pad", v3(0.0, 0.0, 0.0), w.tick))
+    memory_prune(mut w, 0.99)
+    let text = chronicle_serialize(w)
+    let w3 = quest_world_new()
+    let added = chronicle_load(mut w3, text.clone())
+    let added_again = chronicle_load(mut w3, text.clone())
+    let tampered = chronicle_load(mut w3,
+        "cannibal-chronicle 1\nevent 9 0 16 1 0 900 1 0 0 0 x y\nchecksum 0000000000000000\nend\n")
+    mem_check(mut passed, mut failed, mut log,
+        "append-only prefix + persist/merge/tamper (added=${added})",
+        w.chronicle.len() == 3u64
+            && w.chronicle[0u64].id == first_id
+            && w.chronicle[0u64].name == first_name
+            && added == 3u64 && added_again == 0u64
+            && tampered == PAWN_NONE
+            && chronicle_serialize(w3) == text
+            && memory_opinion(w, 2u64, 1u64) == 0.0)
+
+    // Mural lines + UI quads + frame pixels.
+    let lines = chronicle_mural_lines(w, 6u64)
+    let font = ui_font_new()
+    let draw = chronicle_mural_ui(w, font,
+        ui_pointer_new(), 6u64)
+    let reg = door_registry_new()
+    door_register(mut reg, "ada", 17u64, 2u64,
+        v3(0.0, 0.0, 0.0))
+    door_register(mut reg, "ben", 42u64, 5u64,
+        v3(4.0, 0.0, 0.0))
+    door_register(mut reg, "cleo", 3u64, 0u64,
+        v3(8.0, 0.0, 0.0))
+    let frame = chronicle_mural_frame(w, reg, 960u64, 540u64)
+    let lit: u64 = 0
+    for v in frame.rgb {
+        if v > 0.05 { lit = lit + 1u64 }
+    }
+    mem_check(mut passed, mut failed, mut log,
+        "mural lines/ui/frame (lines=${lines.len()} quads=${draw.quads.len()})",
+        lines.len() == 3u64
+            && lines[0u64] == "+ celebration bell pad"
+            && draw.quads.len() > 40u64 && lit > 100000u64)
+
+    // Door grammar: decode exact, status change keeps identity.
+    let (face_a, found_a) = door_lookup(reg, "ada")
+    let (hh, st) = door_face_decode(face_a)
+    let richer = door_face(17u64, 5u64)
+    let (hh2, st2) = door_face_decode(richer)
+    mem_check(mut passed, mut failed, mut log,
+        "door face grammar ${door_face_label(face_a)} -> ${door_face_label(richer)}",
+        found_a && hh == 17u64 && st == 2u64
+            && hh2 == 17u64 && st2 == 5u64
+            && richer.colour == face_a.colour
+            && richer.knocker == face_a.knocker
+            && richer.pips > face_a.pips)
+    (passed, failed, log)
+}
+
+test "memory cap mutation opinion append-only" {
+    let (passed, failed, _log) = memory_self_test()
+    assert failed == 0u64
+    assert passed >= 10u64
+}
+
+test "door face decode sweep" {
+    for household in 0u64..192u64 {
+        for status in 0u64..6u64 {
+            let (hh, st) = door_face_decode(
+                door_face(household, status))
+            assert hh == household
+            assert st == status
+        }
+    }
+}

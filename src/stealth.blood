@@ -1,0 +1,1651 @@
+// Stealth senses (docs/STEALTH.md): vision cones scaled by
+// light level, pose and concealment; hearing by noise radius;
+// per-observer suspicion meters with hysteresis states;
+// witnessed crimes recorded precisely (only observers who
+// actually saw the actor) into the quest event bus + memory
+// and the NPC's own episodic memory. Pure CPU, deterministic.
+//
+// Host contract: the host supplies observers (NPCs), targets
+// (player/any pawn) and per-observer line-of-sight each tick.
+// LOS raycasts, concealment volumes (bush/closet/shadow) and
+// crime detection are host policy; this module is the sense
+// math + state + bus/memory feed. Play wires NPC observers +
+// the player target (crouch = Ctrl on the ground); replay
+// drives the same path headless.
+//
+// Avelune model: one shared lit/loud/silhouette profile per
+// target drives both senses (stealth_profile) -- light only
+// feeds lit, pose/concealment/motion feed silhouette and
+// loud together, so crouching in shadow is quiet AND small
+// and running in daylight is loud AND obvious, from the same
+// numbers. Fairness: raycast LOS (stealth_los_clear against
+// host boxes) plus a per-observer reaction delay before any
+// meter moves. Suspicion is telegraphed by the body only
+// (stop, turn, bark -- npc_telegraph); there is deliberately
+// NO detection meter UI. Civilians who witness a crime flee
+// and report it into guard memory after a delay.
+//
+// Policy split: seeing a normal person is not suspicion. A
+// meter fills only when the observer is guarding (guards) or
+// the target is conspicuous (running, crouching, airborne,
+// weapon out -- host flags it). Non-guards cap at suspicious:
+// they witness/report, they do not go hostile-alerted.
+namespace atrium
+
+// ---- Poses / hiding -------------------------------------------
+pub const STEALTH_POSE_STAND: u64 = 0
+pub const STEALTH_POSE_CROUCH: u64 = 1
+pub const STEALTH_POSE_PRONE: u64 = 2
+
+pub fn stealth_pose_name(pose: u64) -> str {
+    match pose {
+        1u64 => "crouch", 2u64 => "prone", _ => "stand",
+    }
+}
+
+// Body height (m): silhouette the vision cone works against.
+pub fn stealth_pose_height(pose: u64) -> f64 {
+    match pose { 1u64 => 1.05, 2u64 => 0.45, _ => 1.72 }
+}
+
+pub fn stealth_pose_eye(pose: u64) -> f64 {
+    match pose { 1u64 => 1.15, 2u64 => 0.40, _ => 1.70 }
+}
+
+// Movement cap per pose (m/s). Stand cap is the run speed;
+// crouch/prone trade speed for a smaller, quieter profile.
+pub fn stealth_pose_speed_cap(pose: u64) -> f64 {
+    match pose { 1u64 => 1.6, 2u64 => 0.7, _ => 7.0 }
+}
+
+fn stealth_pose_visibility(pose: u64) -> f64 {
+    match pose { 1u64 => 0.58, 2u64 => 0.35, _ => 1.0 }
+}
+
+// ---- Suspicion states -----------------------------------------
+pub const STEALTH_UNAWARE: u64 = 0
+pub const STEALTH_CURIOUS: u64 = 1
+pub const STEALTH_SUSPICIOUS: u64 = 2
+pub const STEALTH_ALERTED: u64 = 3
+// Alerted, lost the target, investigating last known position.
+pub const STEALTH_SEARCHING: u64 = 4
+
+// Actor condition: surrendered/downed actors neither perceive
+// (as observers) nor fill meters (as targets -- threat over).
+pub const STEALTH_ACTIVE: u64 = 0
+pub const STEALTH_SURRENDERED: u64 = 1
+pub const STEALTH_DOWNED: u64 = 2
+
+pub fn stealth_state_name(state: u64) -> str {
+    match state {
+        1u64 => "curious", 2u64 => "suspicious",
+        3u64 => "alerted", 4u64 => "searching",
+        _ => "unaware",
+    }
+}
+
+// Meter 0..100 -> state, with hysteresis so a meter hovering
+// on a threshold does not flicker events: enter curious 25 /
+// suspicious 60 / alerted 100, leave at 15 / 45 / 80.
+pub fn stealth_state_for(meter: f64, prev: u64) -> u64 {
+    if meter >= 100.0 { return STEALTH_ALERTED }
+    // Searching persists while the meter is still warm; the
+    // step enters it from alerted-on-losing-the-target and
+    // reacquiring during search refills at double rate.
+    if prev == STEALTH_SEARCHING && meter >= 25.0 {
+        return STEALTH_SEARCHING
+    }
+    if prev == STEALTH_ALERTED && meter >= 80.0 {
+        return STEALTH_ALERTED
+    }
+    if meter >= 60.0 { return STEALTH_SUSPICIOUS }
+    if prev >= STEALTH_SUSPICIOUS && meter >= 45.0 {
+        return STEALTH_SUSPICIOUS
+    }
+    if meter >= 25.0 { return STEALTH_CURIOUS }
+    if prev >= STEALTH_CURIOUS && meter >= 15.0 {
+        return STEALTH_CURIOUS
+    }
+    STEALTH_UNAWARE
+}
+
+// ---- Noise -----------------------------------------------------
+pub const NOISE_NONE: u64 = 0
+pub const NOISE_CROUCH_STEP: u64 = 1
+pub const NOISE_WALK: u64 = 2
+pub const NOISE_RUN: u64 = 3
+pub const NOISE_DOOR: u64 = 4
+pub const NOISE_DOOR_SLAM: u64 = 5
+pub const NOISE_SHOOT: u64 = 6
+pub const NOISE_SHOUT: u64 = 7
+pub const NOISE_BREAK: u64 = 8
+
+pub fn stealth_noise_name(kind: u64) -> str {
+    match kind {
+        1u64 => "crouch-step", 2u64 => "walk",
+        3u64 => "run", 4u64 => "door", 5u64 => "door-slam",
+        6u64 => "shoot", 7u64 => "shout", 8u64 => "break",
+        _ => "none",
+    }
+}
+
+// Audible radius (m) in the open, before hearing acuity and
+// wall muffling. A shot carries across a town block; a
+// crouched step is a couple of metres.
+pub fn stealth_noise_radius(kind: u64) -> f64 {
+    match kind {
+        1u64 => 2.5, 2u64 => 7.0, 3u64 => 16.0,
+        4u64 => 11.0, 5u64 => 20.0, 6u64 => 80.0,
+        7u64 => 35.0, 8u64 => 25.0, _ => 0.0,
+    }
+}
+
+fn stealth_noise_loudness(kind: u64) -> f64 {
+    match kind {
+        1u64 => 0.35, 2u64 => 0.55, 3u64 => 0.8,
+        4u64 => 0.6, 5u64 => 0.85, 6u64 => 1.0,
+        7u64 => 0.9, 8u64 => 0.85, _ => 0.0,
+    }
+}
+
+// Footstep noise a moving body makes, by pose + speed.
+pub fn stealth_noise_for_motion(pose: u64, speed: f64) -> u64 {
+    if speed < 0.15 { return NOISE_NONE }
+    if pose == STEALTH_POSE_PRONE { return NOISE_CROUCH_STEP }
+    if pose == STEALTH_POSE_CROUCH {
+        return if speed <= 1.8 { NOISE_CROUCH_STEP }
+            else { NOISE_WALK }
+    }
+    if speed > 4.5 { return NOISE_RUN }
+    NOISE_WALK
+}
+
+// ---- Crime -----------------------------------------------------
+pub const CRIME_NONE: u64 = 0
+pub const CRIME_STEAL: u64 = 1
+pub const CRIME_TRESPASS: u64 = 2
+pub const CRIME_ASSAULT: u64 = 3
+pub const CRIME_SHOOT: u64 = 4
+pub const CRIME_BREAK_IN: u64 = 5
+pub const CRIME_VANDAL: u64 = 6
+
+pub fn stealth_crime_name(kind: u64) -> str {
+    match kind {
+        1u64 => "steal", 2u64 => "trespass",
+        3u64 => "assault", 4u64 => "shoot",
+        5u64 => "break-in", 6u64 => "vandal",
+        _ => "none",
+    }
+}
+
+// Severity 0..1: memory salience, relationship hit, and how
+// far a witness's meter jumps all scale off this.
+pub fn stealth_crime_severity(kind: u64) -> f64 {
+    match kind {
+        1u64 => 0.55, 2u64 => 0.35, 3u64 => 0.85,
+        4u64 => 1.0, 5u64 => 0.65, 6u64 => 0.4,
+        _ => 0.0,
+    }
+}
+
+fn stealth_crime_noise(kind: u64) -> u64 {
+    match kind {
+        4u64 => NOISE_SHOOT, 5u64 => NOISE_BREAK,
+        3u64 => NOISE_SHOUT, 6u64 => NOISE_BREAK,
+        _ => NOISE_NONE,
+    }
+}
+
+// ---- Observer / target profiles --------------------------------
+@derive(Copy)
+pub struct StealthObserver {
+    id: u64        // pawn id (bus actor/target, memory owner)
+    npc_idx: u64   // NpcWorld index, or PAWN_NONE
+    pos: V3        // feet
+    forward: V3    // unit, XZ (host converts yaw conventions)
+    range: f64     // daylight vision range, metres
+    fov_cos: f64   // cos(half-angle) of the core cone
+    acuity: f64    // vision multiplier (guard > social)
+    hearing: f64   // hearing radius multiplier
+    guarding: bool // any person seen fills the meter
+    los_clear: bool // host raycast to the target this tick
+    condition: u64 // STEALTH_ACTIVE / SURRENDERED / DOWNED
+    // Fairness: continuous stimulus ticks before the meter
+    // may move (guard ~0.3 s, civilian ~0.6 s at 60 Hz).
+    reaction_ticks: u64
+}
+
+pub fn stealth_observer(id: u64, pos: V3, forward: V3)
+    -> StealthObserver {
+    StealthObserver {
+        id: id, npc_idx: PAWN_NONE, pos: pos,
+        forward: vnorm(v3(forward.x, 0.0, forward.z)),
+        range: 42.0, fov_cos: 0.469, // ~62 deg half-angle
+        acuity: 1.0, hearing: 1.0,
+        guarding: false, los_clear: true,
+        condition: STEALTH_ACTIVE, reaction_ticks: 30u64 }
+}
+
+// Observers for every NPC who can perceive: possessed NPCs are
+// the player (skip), resting NPCs barely see/hear. Guards
+// guard (longer range, sharper senses); socials/workers only
+// react to conspicuous targets and cap at suspicious.
+// LOS is left clear: play has no occlusion raycast yet, the
+// host narrows los_clear when one lands.
+pub fn stealth_observers_from_npcs(world: NpcWorld)
+    -> Vec<StealthObserver> {
+    let out = Vec.new<StealthObserver>()
+    for i in 0..world.npcs.len() {
+        let npc = world.npcs[i]
+        if npc.possessed { continue }
+        let guard = npc.kind == NPC_KIND_GUARD
+        let resting = npc.state == NPC_REST
+        let obs = StealthObserver {
+            id: if npc.pawn_id != PAWN_NONE { npc.pawn_id }
+                else { i },
+            npc_idx: i, pos: npc.pos,
+            // NPC model forward is +Z at yaw 0.
+            forward: v3(npc.yaw.sin(), 0.0, npc.yaw.cos()),
+            range: if guard { 48.0 } else { 36.0 },
+            fov_cos: 0.469,
+            acuity: (if guard { 1.25 } else { 0.9 })
+                * (if resting { 0.15 } else { 1.0 }),
+            hearing: (if guard { 1.2 } else { 1.0 })
+                * (if resting { 0.4 } else { 1.0 }),
+            guarding: guard, los_clear: true,
+            condition: STEALTH_ACTIVE,
+            reaction_ticks: (if guard { 18u64 } else { 36u64 })
+                + (if resting { 30u64 } else { 0u64 }) }
+        out.push(obs)
+    }
+    out
+}
+
+// Same observers with raycast LOS to one target point
+// (eye height to body centre) against host boxes.
+pub fn stealth_observers_from_npcs_los(world: NpcWorld,
+    target_pos: V3, boxes: Vec<PhysBox>)
+    -> Vec<StealthObserver> {
+    let out = stealth_observers_from_npcs(world)
+    for i in 0..out.len() {
+        let eye = v3(out[i].pos.x, out[i].pos.y + 1.6,
+            out[i].pos.z)
+        let centre = v3(target_pos.x, target_pos.y + 0.9,
+            target_pos.z)
+        out[i].los_clear = stealth_los_clear(eye, centre,
+            boxes)
+    }
+    out
+}
+
+@derive(Copy)
+pub struct StealthTarget {
+    id: u64          // pawn id
+    pos: V3          // feet
+    pose: u64        // STEALTH_POSE_*
+    speed: f64       // m/s, drives motion visibility + noise
+    light: f64       // light level at the target, 0 dark..1+
+    concealment: f64 // 0 exposed..1 fully hidden (host volume)
+    conspicuous: bool // running/crouched/airborne/weapon out
+    airborne: bool
+    condition: u64 // STEALTH_ACTIVE / SURRENDERED / DOWNED
+}
+
+pub fn stealth_target(id: u64, pos: V3) -> StealthTarget {
+    StealthTarget {
+        id: id, pos: pos, pose: STEALTH_POSE_STAND,
+        speed: 0.0, light: 1.0, concealment: 0.0,
+        conspicuous: false, airborne: false,
+        condition: STEALTH_ACTIVE }
+}
+
+// Hidden = a still, low, concealed body in low light: vision
+// score collapses to proximity-only. Host/HUD predicate.
+pub fn stealth_is_hidden(t: StealthTarget) -> bool {
+    t.pose != STEALTH_POSE_STAND && t.speed < 0.2
+        && t.concealment >= 0.7 && t.light < 0.35
+}
+
+// ---- Shared lit/loud/silhouette profile -------------------------
+// The one exposure model both senses read. lit: light level
+// at the body. silhouette: how big/obvious the body is (pose
+// x concealment x motion). loud: movement noise 0..1. Vision
+// exposure = lit x silhouette; hearing reads loud. Changing
+// pose/speed/light moves every sense together, by construction.
+@derive(Copy)
+pub struct StealthProfile {
+    lit: f64
+    loud: f64
+    silhouette: f64
+}
+
+pub fn stealth_profile(t: StealthTarget) -> StealthProfile {
+    let motion = if t.airborne { 1.3 }
+        else { 0.75 + 0.25 * clampf(t.speed / 4.0, 0.0, 1.0) }
+    let conceal = 1.0 - 0.88 * clampf(t.concealment, 0.0, 1.0)
+    let noise = stealth_noise_for_motion(t.pose, t.speed)
+    StealthProfile {
+        lit: clampf(t.light, 0.0, 1.25),
+        loud: stealth_noise_loudness(noise)
+            * clampf(t.speed / 2.8, 0.0, 1.0),
+        silhouette: stealth_pose_visibility(t.pose)
+            * conceal * motion }
+}
+
+pub fn stealth_exposure(t: StealthTarget) -> f64 {
+    let p = stealth_profile(t)
+    clampf(p.lit, 0.0, 1.0) * p.silhouette
+}
+
+// ---- Light level at a point ------------------------------------
+// 0 = moonless dark, 1 = full daylight / brightly lit. Sun via
+// day_factor with a moonlight floor; local lights add through
+// the same attenuation/spot/area factors the renderer uses,
+// so standing in a torch pool at night really is exposed.
+pub fn stealth_light_level(day_factor: f64,
+    lights: Vec<Light>, pos: V3) -> f64 {
+    let level = 0.04 + 0.96 * clampf(day_factor, 0.0, 1.0)
+    for light in lights {
+        let d = vlen(vsub(pos, light.pos))
+        if d >= light.radius { continue }
+        let shape = if light.kind == LIGHT_SPOT {
+            spot_factor(light, pos)
+        } else if light.kind == LIGHT_AREA {
+            clampf(area_light_factor(light, pos, 0.5).0,
+                0.0, 1.0)
+        } else { 1.0 }
+        level = level + light.intensity
+            * light_attenuation(d, light.radius) * shape
+    }
+    clampf(level, 0.0, 1.25)
+}
+
+pub fn stealth_light_level_at(lighting: Lighting, pos: V3)
+    -> f64 {
+    stealth_light_level(lighting.day_factor, lighting.lights,
+        pos)
+}
+
+// ---- Vision -----------------------------------------------------
+// Exposure score 0..1 for one observer/target pair this tick:
+// cone (core/peripheral/behind) x distance against an
+// effective range shrunk by darkness, low pose, concealment
+// and stillness. The score drives the meter fill rate, so a
+// bright close target alerts in under a second and a dark
+// crouched one at range never registers at all.
+pub fn stealth_vision_score(obs: StealthObserver,
+    t: StealthTarget) -> f64 {
+    if !obs.los_clear { return 0.0 }
+    let dx = t.pos.x - obs.pos.x
+    let dz = t.pos.z - obs.pos.z
+    let dist = (dx * dx + dz * dz).sqrt()
+    let profile = stealth_profile(t)
+    let light = clampf(profile.lit, 0.0, 1.0)
+    let light_factor = 0.10 + 0.90 * light
+    let eff_range = obs.range * obs.acuity * light_factor
+        * profile.silhouette
+    // Proximity sense: a body within arm's reach registers
+    // regardless of cone/darkness, unless fully hidden+still.
+    let prox = if stealth_is_hidden(t) { 0.9 } else { 2.0 }
+    if dist > eff_range && dist > prox { return 0.0 }
+    if dist <= prox {
+        return clampf(1.0 - 0.3 * dist / prox, 0.0, 1.0)
+            * (0.4 + 0.6 * obs.acuity)
+    }
+    let cosang = (obs.forward.x * dx + obs.forward.z * dz)
+        / std.num.max(dist, 0.001)
+    let cone = if cosang >= obs.fov_cos {
+        0.55 + 0.45 * (cosang - obs.fov_cos)
+            / std.num.max(1.0 - obs.fov_cos, 0.001)
+    } else if cosang >= -0.17 {
+        // Peripheral: ~100 deg half-angle, weak.
+        0.18 * (cosang + 0.17)
+            / std.num.max(obs.fov_cos + 0.17, 0.001)
+    } else { 0.0 }
+    if cone <= 0.0 { return 0.0 }
+    let dist_factor = 1.0 - 0.75
+        * clampf(dist / std.num.max(eff_range, 0.001), 0.0, 1.0)
+    // Vertical separation (roof/balcony) softens the score;
+    // hosts with real LOS still gate through los_clear.
+    let dy = (t.pos.y - obs.pos.y).abs()
+    let vert = if dy > 3.0 {
+        clampf(1.0 - (dy - 3.0) * 0.08, 0.35, 1.0)
+    } else { 1.0 }
+    clampf(cone * dist_factor * (0.25 + 0.75 * light) * vert,
+        0.0, 1.0)
+}
+
+// ---- Hearing ----------------------------------------------------
+// Score 0..1 for a discrete noise at a point. Muffle 0..1 is
+// the host's wall/door factor: a fully muffled shot still
+// carries ~1/5 of its open radius, a crouched step nothing.
+pub fn stealth_hearing_score(obs: StealthObserver, pos: V3,
+    kind: u64, muffle: f64) -> f64 {
+    let radius = stealth_noise_radius(kind) * obs.hearing
+        * (1.0 - 0.78 * clampf(muffle, 0.0, 1.0))
+    if radius <= 0.0 { return 0.0 }
+    let d = vlen(vsub(pos, obs.pos))
+    if d >= radius { return 0.0 }
+    clampf((1.0 - d / radius) * stealth_noise_loudness(kind)
+        * 1.6, 0.0, 1.0)
+}
+
+// Wall attenuation for hearing: muffle 0..1 from the walls
+// between noise and listener (host counts them / raycasts).
+// One wall already cuts a door to a thud; a shot through two
+// walls is still audible, which is the point.
+pub fn stealth_wall_muffle(walls: u64, thickness_m: f64)
+    -> f64 {
+    clampf(walls.to_f64() * 0.35 + thickness_m * 0.10,
+        0.0, 1.0)
+}
+
+// ---- Raycast line-of-sight -------------------------------------
+// Segment vs host AABBs (town/building boxes). A box the eye
+// is inside does not block (looking out of a room); hits in
+// the middle 96% of the segment block. Hosts with a real
+// physics raycast feed los_clear directly instead.
+pub fn stealth_los_clear(eye: V3, point: V3,
+    boxes: Vec<PhysBox>) -> bool {
+    let d = vsub(point, eye)
+    for b in boxes {
+        if eye.x > b.min.x && eye.x < b.max.x
+            && eye.y > b.min.y && eye.y < b.max.y
+            && eye.z > b.min.z && eye.z < b.max.z {
+            continue
+        }
+        let tmin: f64 = 0.0
+        let tmax: f64 = 1.0
+        let blocked = true
+        // Slab test per axis.
+        let axes = Vec.new<f64>()
+        axes.push(eye.x); axes.push(d.x)
+        axes.push(b.min.x); axes.push(b.max.x)
+        axes.push(eye.y); axes.push(d.y)
+        axes.push(b.min.y); axes.push(b.max.y)
+        axes.push(eye.z); axes.push(d.z)
+        axes.push(b.min.z); axes.push(b.max.z)
+        for a in 0..3u64 {
+            let o = axes[a * 4u64]
+            let dir = axes[a * 4u64 + 1u64]
+            let lo = axes[a * 4u64 + 2u64]
+            let hi = axes[a * 4u64 + 3u64]
+            if dir.abs() < 0.000001 {
+                if o < lo || o > hi { blocked = false }
+            } else {
+                let t1 = (lo - o) / dir
+                let t2 = (hi - o) / dir
+                let near = std.num.min(t1, t2)
+                let far = std.num.max(t1, t2)
+                if near > tmin { tmin = near }
+                if far < tmax { tmax = far }
+                if tmin > tmax { blocked = false }
+            }
+        }
+        if blocked && tmax > 0.02 && tmin < 0.98 {
+            return false
+        }
+    }
+    true
+}
+
+// ---- Sense state ------------------------------------------------
+@derive(Copy)
+pub struct StealthSense {
+    observer: u64
+    npc_idx: u64
+    target: u64
+    meter: f64
+    state: u64
+    seen: bool        // vision score registered this tick
+    heard: bool       // motion/discrete noise registered
+    last_seen_pos: V3
+    last_seen_tick: u64
+    has_seen: bool
+    last_heard_pos: V3
+    last_heard_tick: u64
+    has_heard: bool
+    // Reaction delay: continuous stimulus accumulation, and a
+    // queued discrete meter jump (noise/crime) that lands
+    // only after the observer's reaction time.
+    stimulus_ticks: u64
+    stimulus_gap: u64
+    has_pending: bool
+    pending_meter: f64
+    pending_cap: f64
+    pending_ready_tick: u64
+    observer_condition: u64
+    target_condition: u64
+}
+
+// Civilian flee-and-report: a non-guard witness runs from the
+// actor and, after a delay, reports into guard memory. The
+// report is never instant and never silent; downing the
+// reporter before it lands cancels it (counterplay).
+pub struct StealthReport {
+    reporter: u64
+    npc_idx: u64
+    actor: u64
+    crime: u64
+    name: str
+    pos: V3       // crime position
+    flee_pos: V3  // where the reporter runs to
+    ready_tick: u64
+    active: bool
+    reported: bool
+    ordered: bool // host already pathed the reporter away
+}
+
+pub struct StealthWorld {
+    tick: u64
+    senses: Vec<StealthSense>
+    curious_events: u64
+    suspicious_events: u64
+    spotted_events: u64
+    lost_events: u64
+    heard_events: u64
+    crimes: u64
+    witnessed: u64
+    refused: u64 // sense pairs refused at capacity
+    reports: Vec<StealthReport>
+    flee_events: u64
+    reports_filed: u64
+    reports_cancelled: u64
+    searching_events: u64
+}
+
+pub const STEALTH_SENSE_CAP: u64 = 4096
+
+pub fn stealth_world_new() -> StealthWorld {
+    StealthWorld {
+        tick: 0u64, senses: Vec.new<StealthSense>(),
+        curious_events: 0u64, suspicious_events: 0u64,
+        spotted_events: 0u64, lost_events: 0u64,
+        heard_events: 0u64, crimes: 0u64, witnessed: 0u64,
+        refused: 0u64, reports: Vec.new<StealthReport>(),
+        flee_events: 0u64, reports_filed: 0u64,
+        reports_cancelled: 0u64, searching_events: 0u64 }
+}
+
+fn stealth_sense_index(mut w: StealthWorld, observer: u64,
+    npc_idx: u64, target: u64) -> u64 {
+    for i in 0..w.senses.len() {
+        if w.senses[i].observer == observer
+            && w.senses[i].target == target {
+            return i
+        }
+    }
+    if w.senses.len() >= STEALTH_SENSE_CAP {
+        w.refused = w.refused + 1u64
+        return w.senses.len()
+    }
+    w.senses.push(StealthSense {
+        observer: observer, npc_idx: npc_idx, target: target,
+        meter: 0.0, state: STEALTH_UNAWARE,
+        seen: false, heard: false,
+        last_seen_pos: v3(0.0, 0.0, 0.0), last_seen_tick: 0u64,
+        has_seen: false,
+        last_heard_pos: v3(0.0, 0.0, 0.0),
+        last_heard_tick: 0u64, has_heard: false,
+        stimulus_ticks: 0u64, stimulus_gap: 0u64,
+        has_pending: false, pending_meter: 0.0,
+        pending_cap: 100.0, pending_ready_tick: 0u64,
+        observer_condition: STEALTH_ACTIVE,
+        target_condition: STEALTH_ACTIVE })
+    w.senses.len() - 1u64
+}
+
+// State transition -> bus event (+ counters, spotted memory).
+// Down-transitions only publish STEALTH_LOST when a real
+// search ends (was suspicious/alerted), not curious flicker.
+fn stealth_transition(mut w: StealthWorld,
+    mut quests: QuestWorld, mut npcs: NpcWorld, si: u64,
+    pos: V3) {
+    let sense = w.senses[si]
+    let next = stealth_state_for(sense.meter, sense.state)
+    // Alerted + target gone + grace over = searching the last
+    // known position, not an instant drop to suspicious. A
+    // downed/surrendered observer does not search.
+    if sense.state == STEALTH_ALERTED
+        && next == STEALTH_SUSPICIOUS && !sense.seen
+        && sense.observer_condition == STEALTH_ACTIVE
+        && sense.target_condition == STEALTH_ACTIVE {
+        next = STEALTH_SEARCHING
+    }
+    if next == sense.state { return }
+    let prev = sense.state
+    w.senses[si].state = next
+    let kind = if next == STEALTH_SEARCHING {
+        EV_STEALTH_SEARCHING
+    } else if prev == STEALTH_SEARCHING
+        && next < STEALTH_SEARCHING {
+        EV_STEALTH_LOST
+    } else if next == STEALTH_CURIOUS {
+        EV_STEALTH_CURIOUS
+    } else if next == STEALTH_SUSPICIOUS {
+        EV_STEALTH_SUSPICIOUS
+    } else if next == STEALTH_ALERTED {
+        EV_STEALTH_SPOTTED
+    } else if prev >= STEALTH_SUSPICIOUS {
+        EV_STEALTH_LOST
+    } else { EV_NONE }
+    if kind == EV_NONE { return }
+    if kind == EV_STEALTH_CURIOUS {
+        w.curious_events = w.curious_events + 1u64
+    } else if kind == EV_STEALTH_SUSPICIOUS {
+        w.suspicious_events = w.suspicious_events + 1u64
+    } else if kind == EV_STEALTH_SPOTTED {
+        w.spotted_events = w.spotted_events + 1u64
+    } else if kind == EV_STEALTH_SEARCHING {
+        w.searching_events = w.searching_events + 1u64
+    } else {
+        w.lost_events = w.lost_events + 1u64
+    }
+    let ev = event_new(kind, sense.target,
+        stealth_state_name(next), "", pos, quests.tick)
+    ev.target = sense.observer
+    ev.value = sense.meter
+    quest_publish(mut quests, ev)
+    // Body telegraph only: stop, turn, bark. No meter UI.
+    if (kind == EV_STEALTH_CURIOUS
+        || kind == EV_STEALTH_SUSPICIOUS
+        || kind == EV_STEALTH_SPOTTED
+        || kind == EV_STEALTH_SEARCHING)
+        && sense.npc_idx != PAWN_NONE
+        && sense.npc_idx < npcs.npcs.len() {
+        let guard = npcs.npcs[sense.npc_idx].kind
+            == NPC_KIND_GUARD
+        let line = if next == STEALTH_CURIOUS { "Hmm?" }
+            else if next == STEALTH_SUSPICIOUS {
+                if guard { "Hey-- what are you doing?" }
+                else { "What are you doing?" }
+            } else if next == STEALTH_SEARCHING {
+                "Where did they go?"
+            } else if guard { "Stop! Hands where I can see them!" }
+            else { "Help! Guards!" }
+        let dur = if next == STEALTH_CURIOUS { 90u64 }
+            else if next == STEALTH_SUSPICIOUS { 150u64 }
+            else { 240u64 }
+        npc_telegraph(mut npcs, sense.npc_idx, line, dur)
+    }
+    if next == STEALTH_ALERTED
+        && sense.npc_idx != PAWN_NONE
+        && sense.npc_idx < npcs.npcs.len() {
+        npc_memory_record(mut npcs, sense.npc_idx,
+            MEM_SPOTTED, sense.target, 1.0)
+        let npc = npcs.npcs[sense.npc_idx].clone()
+        if npc.kind == NPC_KIND_GUARD {
+            npc.alert = std.num.max(npc.alert, 80.0)
+            npcs.npcs[sense.npc_idx] = npc
+        }
+    }
+}
+
+// Queue a discrete meter jump behind the reaction delay.
+// Already-alerted observers react instantly; everyone else
+// gets the fairness window. Applied in stealth_step.
+fn stealth_queue_meter(mut w: StealthWorld, si: u64,
+    desired: f64, cap: f64, reaction_ticks: u64) {
+    if w.senses[si].state == STEALTH_ALERTED {
+        w.senses[si].meter = std.num.min(cap,
+            std.num.max(w.senses[si].meter, desired))
+        return
+    }
+    let want = std.num.min(cap, desired)
+    if !w.senses[si].has_pending
+        || want > w.senses[si].pending_meter {
+        w.senses[si].pending_meter = want
+        w.senses[si].pending_cap = cap
+    }
+    w.senses[si].has_pending = true
+    w.senses[si].pending_ready_tick
+        = w.tick + reaction_ticks
+}
+
+// File matured civilian reports into guard memory. Called
+// from stealth_step; the delay is the reporter's run to a
+// guard, so a report is never instant.
+fn stealth_report_step(mut w: StealthWorld,
+    mut quests: QuestWorld, mut npcs: NpcWorld) {
+    for ri in 0..w.reports.len() {
+        if !w.reports[ri].active
+            || w.tick < w.reports[ri].ready_tick {
+            continue
+        }
+        let report = w.reports[ri].clone()
+        w.reports[ri].active = false
+        w.reports[ri].reported = true
+        w.reports_filed = w.reports_filed + 1u64
+        let ev = event_new(EV_CRIME_REPORTED, report.reporter,
+            report.name, "", report.pos, quests.tick)
+        ev.target = report.actor
+        ev.value = stealth_crime_severity(report.crime)
+        quest_publish(mut quests, ev.clone())
+        memory_record(mut quests, report.reporter, ev, 0.85)
+        if report.npc_idx != PAWN_NONE
+            && report.npc_idx < npcs.npcs.len() {
+            npc_memory_record(mut npcs, report.npc_idx,
+                MEM_REPORTED_CRIME, report.actor, 0.85)
+        }
+        for gi in 0..npcs.npcs.len() {
+            if npcs.npcs[gi].kind != NPC_KIND_GUARD {
+                continue
+            }
+            npc_memory_record(mut npcs, gi,
+                MEM_REPORTED_CRIME, report.actor, 0.85)
+            let guard = npcs.npcs[gi].clone()
+            guard.alert = std.num.max(guard.alert, 70.0)
+            npcs.npcs[gi] = guard
+        }
+    }
+}
+
+// One sense tick for every observer x target pair. Vision
+// fills fast close/bright, slow far/dark; motion hearing
+// fills slower and alone caps at suspicious (a sound is not
+// an identity). Unseen meters decay after a 1.5 s grace.
+// Returns the number of pairs currently seeing a target.
+pub fn stealth_step(mut w: StealthWorld,
+    mut quests: QuestWorld, mut npcs: NpcWorld,
+    observers: Vec<StealthObserver>,
+    targets: Vec<StealthTarget>, dt: f64) -> u64 {
+    w.tick = w.tick + 1u64
+    let step_dt = clampf(dt, 0.0, 0.25)
+    stealth_report_step(mut w, mut quests, mut npcs)
+    let seeing: u64 = 0
+    for obs in observers {
+        for t in targets {
+            if obs.id == t.id { continue }
+            let si = stealth_sense_index(mut w, obs.id,
+                obs.npc_idx, t.id)
+            if si >= w.senses.len() { continue }
+            w.senses[si].npc_idx = obs.npc_idx
+            w.senses[si].observer_condition = obs.condition
+            w.senses[si].target_condition = t.condition
+            // Pending discrete jump lands after reaction time.
+            if w.senses[si].has_pending
+                && w.tick >= w.senses[si].pending_ready_tick {
+                w.senses[si].meter = std.num.min(
+                    w.senses[si].pending_cap,
+                    std.num.max(w.senses[si].meter,
+                        w.senses[si].pending_meter))
+                w.senses[si].has_pending = false
+            }
+            let score = if obs.condition == STEALTH_ACTIVE {
+                stealth_vision_score(obs, t) } else { 0.0 }
+            let seen = score > 0.02
+            w.senses[si].seen = seen
+            if seen {
+                seeing = seeing + 1u64
+                w.senses[si].last_seen_pos = t.pos
+                w.senses[si].last_seen_tick = w.tick
+                w.senses[si].has_seen = true
+            }
+            // Motion hearing: running feet, or any movement a
+            // guard hears on watch. Quiet walking past a
+            // social is not suspicion.
+            let noise = stealth_noise_for_motion(t.pose,
+                t.speed)
+            let profile = stealth_profile(t)
+            let hscore = if obs.condition == STEALTH_ACTIVE
+                && (noise == NOISE_RUN || obs.guarding) {
+                stealth_hearing_score(obs, t.pos, noise, 0.0)
+                    * clampf(profile.loud / 0.8, 0.2, 1.0)
+            } else { 0.0 }
+            w.senses[si].heard = hscore > 0.05
+            if w.senses[si].heard {
+                w.senses[si].last_heard_pos = t.pos
+                w.senses[si].last_heard_tick = w.tick
+                w.senses[si].has_heard = true
+            }
+            let fills = (obs.guarding || t.conspicuous)
+                && obs.condition == STEALTH_ACTIVE
+                && t.condition == STEALTH_ACTIVE
+            let cap = if obs.guarding { 100.0 } else { 85.0 }
+            // Reaction delay: stimulus must be continuous
+            // (12-tick flicker grace) before the meter moves.
+            if fills && (seen || hscore > 0.05) {
+                w.senses[si].stimulus_ticks
+                    = w.senses[si].stimulus_ticks + 1u64
+                w.senses[si].stimulus_gap = 0u64
+            } else {
+                w.senses[si].stimulus_gap
+                    = w.senses[si].stimulus_gap + 1u64
+                if w.senses[si].stimulus_gap > 12u64 {
+                    w.senses[si].stimulus_ticks = 0u64
+                }
+            }
+            let reacted = w.senses[si].stimulus_ticks
+                > obs.reaction_ticks
+                || w.senses[si].state == STEALTH_ALERTED
+                || w.senses[si].state == STEALTH_SEARCHING
+            if seen && fills && reacted {
+                // score^1.5: edge-of-cone glimpses crawl,
+                // centre-frame daylight snaps to alerted.
+                // Reacquiring during search refills double.
+                let rate = 170.0 * score * score.sqrt()
+                    * (if w.senses[si].state
+                        == STEALTH_SEARCHING { 2.0 }
+                        else { 1.0 })
+                if w.senses[si].state == STEALTH_SEARCHING {
+                    w.senses[si].meter = std.num.max(
+                        w.senses[si].meter, 85.0)
+                }
+                w.senses[si].meter = std.num.min(cap,
+                    w.senses[si].meter + rate * step_dt)
+            } else if hscore > 0.05 && fills && reacted {
+                w.senses[si].meter = std.num.min(
+                    std.num.min(cap, 85.0),
+                    w.senses[si].meter
+                        + 55.0 * hscore * step_dt)
+            } else if !seen || !fills {
+                let grace = fills && w.senses[si].has_seen
+                    && w.tick - w.senses[si].last_seen_tick
+                        <= 90u64
+                if !grace {
+                    let decay = match w.senses[si].state {
+                        3u64 => 5.0, 4u64 => 6.0, 2u64 => 7.0,
+                        1u64 => 10.0, _ => 12.0,
+                    }
+                    w.senses[si].meter = std.num.max(0.0,
+                        w.senses[si].meter - decay * step_dt)
+                }
+            }
+            stealth_transition(mut w, mut quests, mut npcs,
+                si, t.pos)
+        }
+    }
+    seeing
+}
+
+// Discrete noise (door, shot, shout, break): instant meter
+// bump per hearer, capped below alerted -- hearing a shot
+// makes you suspicious, seeing the shooter makes you alert.
+// Publishes EV_NOISE_HEARD per hearer and records quest
+// memory for loud kinds. Returns hearer count.
+pub fn stealth_emit_noise(mut w: StealthWorld,
+    mut quests: QuestWorld, mut npcs: NpcWorld,
+    observers: Vec<StealthObserver>, actor: u64, kind: u64,
+    pos: V3, muffle: f64) -> u64 {
+    let hearers: u64 = 0
+    for obs in observers {
+        if obs.id == actor { continue }
+        let score = stealth_hearing_score(obs, pos, kind,
+            muffle)
+        if score <= 0.08 { continue }
+        hearers = hearers + 1u64
+        let si = stealth_sense_index(mut w, obs.id,
+            obs.npc_idx, actor)
+        if si >= w.senses.len() { continue }
+        w.senses[si].npc_idx = obs.npc_idx
+        w.senses[si].heard = true
+        w.senses[si].last_heard_pos = pos
+        w.senses[si].last_heard_tick = w.tick
+        w.senses[si].has_heard = true
+        stealth_queue_meter(mut w, si,
+            w.senses[si].meter + 18.0 + 55.0 * score, 88.0,
+            obs.reaction_ticks)
+        w.heard_events = w.heard_events + 1u64
+        let ev = event_new(EV_NOISE_HEARD, actor,
+            stealth_noise_name(kind), "", pos, quests.tick)
+        ev.target = obs.id
+        ev.value = score
+        quest_publish(mut quests, ev.clone())
+        if kind == NOISE_SHOOT || kind == NOISE_BREAK
+            || kind == NOISE_DOOR_SLAM {
+            memory_record(mut quests, obs.id, ev,
+                0.35 + 0.45 * score)
+            if obs.npc_idx != PAWN_NONE
+                && obs.npc_idx < npcs.npcs.len() {
+                npc_memory_record(mut npcs, obs.npc_idx,
+                    MEM_HEARD_NOISE, PAWN_NONE,
+                    0.4 + 0.5 * score)
+            }
+        }
+        stealth_transition(mut w, mut quests, mut npcs, si,
+            pos)
+    }
+    hearers
+}
+
+// A crime happens at the target's position. Only observers
+// whose vision actually registers the actor witness it
+// (identity memory, relationship hit, meter jump); observers
+// who merely hear it get suspicion + a heard memory with no
+// identity attached. Publishes EV_CRIME_COMMITTED once, then
+// EV_CRIME_WITNESSED per witness. Returns witness count.
+pub fn stealth_commit_crime(mut w: StealthWorld,
+    mut quests: QuestWorld, mut npcs: NpcWorld,
+    observers: Vec<StealthObserver>, t: StealthTarget,
+    crime: u64, name: str, place: str) -> u64 {
+    let severity = stealth_crime_severity(crime)
+    let label = if name != "" { name.clone() }
+        else { stealth_crime_name(crime) }
+    w.crimes = w.crimes + 1u64
+    let committed = event_new(EV_CRIME_COMMITTED, t.id,
+        label.clone(), place.clone(), t.pos, quests.tick)
+    committed.value = severity
+    quest_publish(mut quests, committed)
+    let noise = stealth_crime_noise(crime)
+    let witnesses: u64 = 0
+    for obs in observers {
+        if obs.id == t.id { continue }
+        let si = stealth_sense_index(mut w, obs.id,
+            obs.npc_idx, t.id)
+        if si >= w.senses.len() { continue }
+        w.senses[si].npc_idx = obs.npc_idx
+        let score = stealth_vision_score(obs, t)
+        let dist = vlen(vsub(t.pos, obs.pos))
+        let witnessed_it = score >= 0.18
+            || (obs.los_clear && dist <= 2.5)
+        if witnessed_it {
+            witnesses = witnesses + 1u64
+            w.witnessed = w.witnessed + 1u64
+            w.senses[si].seen = true
+            w.senses[si].last_seen_pos = t.pos
+            w.senses[si].last_seen_tick = w.tick
+            w.senses[si].has_seen = true
+            let cap = if obs.guarding { 100.0 } else { 88.0 }
+            stealth_queue_meter(mut w, si,
+                70.0 + 30.0 * severity, cap,
+                obs.reaction_ticks)
+            let ev = event_new(EV_CRIME_WITNESSED, t.id,
+                label.clone(), place.clone(), t.pos,
+                quests.tick)
+            ev.target = obs.id
+            ev.value = severity
+            quest_publish(mut quests, ev.clone())
+            // Precise memory: this witness only, salience by
+            // severity with distance falloff. The bus memory
+            // hook deliberately skips crime events so a blind
+            // bystander in radius does not "remember" it.
+            let falloff = clampf(1.0 - dist / 120.0,
+                0.4, 1.0)
+            memory_record(mut quests, obs.id, ev,
+                clampf((0.55 + 0.45 * severity) * falloff,
+                    0.0, 1.0))
+            if obs.npc_idx != PAWN_NONE
+                && obs.npc_idx < npcs.npcs.len() {
+                npc_memory_record(mut npcs, obs.npc_idx,
+                    MEM_WITNESSED_CRIME, t.id,
+                    clampf(0.6 + 0.4 * severity, 0.0, 1.0))
+                npc_rel_adjust(mut npcs, obs.npc_idx,
+                    -(6.0 + 14.0 * severity))
+                let npc = npcs.npcs[obs.npc_idx].clone()
+                if npc.kind == NPC_KIND_GUARD {
+                    npc.alert = 100.0
+                    npcs.npcs[obs.npc_idx] = npc
+                }
+            }
+            // Civilian witness: flee now, report after the
+            // run to a guard (~8 s). Never instant, never
+            // cut; deduped per reporter+actor.
+            if !obs.guarding && severity >= 0.4 {
+                let queued = false
+                for r in w.reports {
+                    if r.active && r.reporter == obs.id
+                        && r.actor == t.id {
+                        queued = true
+                    }
+                }
+                if !queued {
+                    let away = vsub(obs.pos, t.pos)
+                    let alen = vlen(away)
+                    let dir = if alen > 0.01 {
+                        vscale(away, 1.0 / alen)
+                    } else {
+                        v3(-obs.forward.x, 0.0, -obs.forward.z)
+                    }
+                    let flee_pos = vadd(obs.pos,
+                        vscale(dir, 25.0))
+                    w.reports.push(StealthReport {
+                        reporter: obs.id, npc_idx: obs.npc_idx,
+                        actor: t.id, crime: crime,
+                        name: label.clone(), pos: t.pos,
+                        flee_pos: flee_pos,
+                        ready_tick: w.tick + 480u64,
+                        active: true, reported: false,
+                        ordered: false })
+                    w.flee_events = w.flee_events + 1u64
+                    let fev = event_new(EV_CIVILIAN_FLEE,
+                        obs.id, label.clone(), place.clone(),
+                        flee_pos, quests.tick)
+                    fev.target = t.id
+                    fev.value = severity
+                    quest_publish(mut quests, fev)
+                }
+            }
+            stealth_transition(mut w, mut quests, mut npcs,
+                si, t.pos)
+        } else if noise != NOISE_NONE {
+            // Heard, not seen: suspicion + investigate point,
+            // no identity memory.
+            let hscore = stealth_hearing_score(obs, t.pos,
+                noise, 0.0)
+            if hscore > 0.08 {
+                w.senses[si].heard = true
+                w.senses[si].last_heard_pos = t.pos
+                w.senses[si].last_heard_tick = w.tick
+                w.senses[si].has_heard = true
+                stealth_queue_meter(mut w, si,
+                    w.senses[si].meter + 15.0 + 45.0 * hscore,
+                    85.0, obs.reaction_ticks)
+                w.heard_events = w.heard_events + 1u64
+                let ev = event_new(EV_NOISE_HEARD, t.id,
+                    stealth_noise_name(noise), place.clone(),
+                    t.pos, quests.tick)
+                ev.target = obs.id
+                ev.value = hscore
+                quest_publish(mut quests, ev.clone())
+                memory_record(mut quests, obs.id, ev,
+                    0.3 + 0.4 * hscore)
+                if obs.npc_idx != PAWN_NONE
+                    && obs.npc_idx < npcs.npcs.len() {
+                    npc_memory_record(mut npcs, obs.npc_idx,
+                        MEM_HEARD_NOISE, PAWN_NONE,
+                        0.4 + 0.5 * hscore)
+                }
+                stealth_transition(mut w, mut quests,
+                    mut npcs, si, t.pos)
+            }
+        }
+    }
+    witnesses
+}
+
+// Surrender: witnesses who see it stand down (meters capped
+// to curious, threat over), memory records who surrendered.
+// Returns witness count. Host sets target.condition too.
+pub fn stealth_surrender(mut w: StealthWorld,
+    mut quests: QuestWorld, mut npcs: NpcWorld,
+    observers: Vec<StealthObserver>, t: StealthTarget)
+    -> u64 {
+    let ev = event_new(EV_SURRENDERED, t.id, "surrender",
+        "", t.pos, quests.tick)
+    quest_publish(mut quests, ev.clone())
+    let witnesses: u64 = 0
+    for obs in observers {
+        if obs.id == t.id
+            || obs.condition != STEALTH_ACTIVE { continue }
+        let dist = vlen(vsub(t.pos, obs.pos))
+        if stealth_vision_score(obs, t) < 0.1
+            && !(obs.los_clear && dist <= 4.0) {
+            continue
+        }
+        witnesses = witnesses + 1u64
+        let si = stealth_sense_index(mut w, obs.id,
+            obs.npc_idx, t.id)
+        if si < w.senses.len() {
+            w.senses[si].meter = std.num.min(
+                w.senses[si].meter, 40.0)
+            w.senses[si].has_pending = false
+            w.senses[si].target_condition
+                = STEALTH_SURRENDERED
+            stealth_transition(mut w, mut quests, mut npcs,
+                si, t.pos)
+        }
+        let wev = ev.clone()
+        wev.target = obs.id
+        memory_record(mut quests, obs.id, wev, 0.6)
+        if obs.npc_idx != PAWN_NONE
+            && obs.npc_idx < npcs.npcs.len() {
+            npc_memory_record(mut npcs, obs.npc_idx,
+                MEM_SAW_SURRENDER, t.id, 0.7)
+        }
+    }
+    witnesses
+}
+
+// Downed: witnesses record it, senses on the actor cool,
+// and a pending civilian report by the downed actor is
+// cancelled -- they never reached a guard. Returns witnesses.
+pub fn stealth_down(mut w: StealthWorld,
+    mut quests: QuestWorld, mut npcs: NpcWorld,
+    observers: Vec<StealthObserver>, t: StealthTarget,
+    cause: str) -> u64 {
+    let ev = event_new(EV_ACTOR_DOWNED, t.id, cause.clone(),
+        "", t.pos, quests.tick)
+    quest_publish(mut quests, ev.clone())
+    for ri in 0..w.reports.len() {
+        if w.reports[ri].active
+            && w.reports[ri].reporter == t.id {
+            w.reports[ri].active = false
+            w.reports_cancelled = w.reports_cancelled + 1u64
+        }
+    }
+    let witnesses: u64 = 0
+    for obs in observers {
+        if obs.id == t.id
+            || obs.condition != STEALTH_ACTIVE { continue }
+        let dist = vlen(vsub(t.pos, obs.pos))
+        if stealth_vision_score(obs, t) < 0.1
+            && !(obs.los_clear && dist <= 4.0) {
+            continue
+        }
+        witnesses = witnesses + 1u64
+        let si = stealth_sense_index(mut w, obs.id,
+            obs.npc_idx, t.id)
+        if si < w.senses.len() {
+            w.senses[si].meter = std.num.min(
+                w.senses[si].meter, 30.0)
+            w.senses[si].has_pending = false
+            w.senses[si].target_condition = STEALTH_DOWNED
+            stealth_transition(mut w, mut quests, mut npcs,
+                si, t.pos)
+        }
+        let wev = ev.clone()
+        wev.target = obs.id
+        memory_record(mut quests, obs.id, wev, 0.8)
+        if obs.npc_idx != PAWN_NONE
+            && obs.npc_idx < npcs.npcs.len() {
+            npc_memory_record(mut npcs, obs.npc_idx,
+                MEM_SAW_DOWNED, t.id, 0.85)
+        }
+    }
+    witnesses
+}
+
+// ---- Queries ----------------------------------------------------
+pub fn stealth_sense(w: StealthWorld, observer: u64,
+    target: u64) -> StealthSense {
+    for s in w.senses {
+        if s.observer == observer && s.target == target {
+            return s
+        }
+    }
+    StealthSense {
+        observer: observer, npc_idx: PAWN_NONE, target: target,
+        meter: 0.0, state: STEALTH_UNAWARE,
+        seen: false, heard: false,
+        last_seen_pos: v3(0.0, 0.0, 0.0), last_seen_tick: 0u64,
+        has_seen: false, last_heard_pos: v3(0.0, 0.0, 0.0),
+        last_heard_tick: 0u64, has_heard: false,
+        stimulus_ticks: 0u64, stimulus_gap: 0u64,
+        has_pending: false, pending_meter: 0.0,
+        pending_cap: 100.0, pending_ready_tick: 0u64,
+        observer_condition: STEALTH_ACTIVE,
+        target_condition: STEALTH_ACTIVE }
+}
+
+pub fn stealth_max_meter(w: StealthWorld, target: u64) -> f64 {
+    let best: f64 = 0.0
+    for s in w.senses {
+        if s.target == target && s.meter > best {
+            best = s.meter
+        }
+    }
+    best
+}
+
+fn stealth_state_rank(state: u64) -> u64 {
+    match state {
+        4u64 => 3u64, 3u64 => 4u64, _ => state,
+    }
+}
+
+pub fn stealth_max_state(w: StealthWorld, target: u64) -> u64 {
+    let best: u64 = 0
+    let best_rank: u64 = 0
+    for s in w.senses {
+        if s.target == target
+            && stealth_state_rank(s.state) > best_rank {
+            best_rank = stealth_state_rank(s.state)
+            best = s.state
+        }
+    }
+    best
+}
+
+// Where a fleeing civilian reporter is running, if any.
+pub fn stealth_flee_target(w: StealthWorld, npc_idx: u64)
+    -> (V3, bool) {
+    for r in w.reports {
+        if r.active && r.npc_idx == npc_idx {
+            return (r.flee_pos, true)
+        }
+    }
+    (v3(0.0, 0.0, 0.0), false)
+}
+
+pub fn stealth_pending_reports(w: StealthWorld) -> u64 {
+    let n: u64 = 0
+    for r in w.reports { if r.active { n = n + 1u64 } }
+    n
+}
+
+pub fn stealth_seen_by(w: StealthWorld, target: u64) -> u64 {
+    let n: u64 = 0
+    for s in w.senses {
+        if s.target == target && s.seen { n = n + 1u64 }
+    }
+    n
+}
+
+// Where this observer should investigate for this target:
+// the fresher of last-seen / last-heard. (pos, state, known)
+pub fn stealth_investigate(w: StealthWorld, observer: u64,
+    target: u64) -> (V3, u64, bool) {
+    let s = stealth_sense(w, observer, target)
+    if s.has_seen
+        && (!s.has_heard
+            || s.last_seen_tick >= s.last_heard_tick) {
+        return (s.last_seen_pos, s.state, true)
+    }
+    if s.has_heard {
+        return (s.last_heard_pos, s.state, true)
+    }
+    (v3(0.0, 0.0, 0.0), s.state, false)
+}
+
+fn stealth_count_events(quests: QuestWorld, kind: u64) -> u64 {
+    let n: u64 = 0
+    for ev in quests.events {
+        if ev.kind == kind { n = n + 1u64 }
+    }
+    n
+}
+
+// ---- Self test (stealth-test verb) ------------------------------
+pub fn stealth_self_test() -> (u64, u64, str) {
+    let passed: u64 = 0
+    let failed: u64 = 0
+    let log = ""
+    let grid = nav_grid_new(100u64, 100u64, 4.0, -200.0,
+        -200.0)
+    let npcs = npc_world_new(move grid, 6u64, 42u64,
+        v3(0.0, 0.0, 0.0))
+    // Index 4 is the guard in the deterministic type mix.
+    let guard_idx: u64 = 4
+
+    // 1. Light: noon bright, midnight moon-floor, torch pool
+    // at night exposes nearby and fades with distance.
+    let noon = lighting_at_hour(12.0, Vec.new<Light>(), 140.0)
+    let night = lighting_at_hour(0.0, Vec.new<Light>(), 140.0)
+    let torches = Vec.new<Light>()
+    torches.push(light_point(v3(0.0, 2.0, 0.0),
+        col(1.0, 0.62, 0.3), 3.0, 14.0))
+    let lit_night = lighting_at_hour(0.0, torches, 140.0)
+    let near_torch = stealth_light_level_at(lit_night,
+        v3(2.0, 0.0, 0.0))
+    let far_torch = stealth_light_level_at(lit_night,
+        v3(13.0, 0.0, 0.0))
+    if stealth_light_level_at(noon, v3(0.0, 0.0, 0.0)) > 0.9
+        && stealth_light_level_at(night, v3(0.0, 0.0, 0.0))
+            < 0.12
+        && near_torch > 0.3 && far_torch < near_torch * 0.5 {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+    log = "${log}light noon=${stealth_light_level_at(noon, v3(0.0, 0.0, 0.0))} night=${stealth_light_level_at(night, v3(0.0, 0.0, 0.0))} torch2m=${near_torch} torch13m=${far_torch} "
+
+    // 2. Vision matrix: facing/behind/peripheral, dark +
+    // crouch + concealment collapses range, occlusion zeroes.
+    let obs = stealth_observer(10u64, v3(0.0, 0.0, 0.0),
+        v3(0.0, 0.0, 1.0))
+    let front = stealth_target(1u64, v3(0.0, 0.0, 15.0))
+    let behind = stealth_target(1u64, v3(0.0, 0.0, -15.0))
+    let side = stealth_target(1u64, v3(15.0, 0.0, 2.0))
+    let dark_crouch = stealth_target(1u64, v3(0.0, 0.0, 8.0))
+    dark_crouch.pose = STEALTH_POSE_CROUCH
+    dark_crouch.light = 0.05
+    dark_crouch.concealment = 0.6
+    let dark_stand = stealth_target(1u64, v3(0.0, 0.0, 4.0))
+    dark_stand.light = 0.05
+    dark_stand.speed = 2.8
+    let blocked_obs = obs
+    blocked_obs.los_clear = false
+    let front_score = stealth_vision_score(obs, front)
+    if front_score > 0.5
+        && stealth_vision_score(obs, behind) == 0.0
+        && stealth_vision_score(obs, side) > 0.0
+        && stealth_vision_score(obs, side) < front_score
+        && stealth_vision_score(obs, dark_crouch) == 0.0
+        && stealth_vision_score(obs, dark_stand) > 0.0
+        && stealth_vision_score(obs, dark_stand) < 0.3
+        && stealth_vision_score(blocked_obs, front) == 0.0 {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+    log = "${log}vision front15=${front_score} side=${stealth_vision_score(obs, side)} darkstand4=${stealth_vision_score(obs, dark_stand)} "
+
+    // 3. Hearing: radii order, wall muffle, shot carries.
+    let hear_obs = stealth_observer(10u64, v3(0.0, 0.0, 0.0),
+        v3(0.0, 0.0, 1.0))
+    if stealth_noise_radius(NOISE_SHOOT)
+            > stealth_noise_radius(NOISE_RUN)
+        && stealth_noise_radius(NOISE_RUN)
+            > stealth_noise_radius(NOISE_DOOR)
+        && stealth_noise_radius(NOISE_DOOR)
+            > stealth_noise_radius(NOISE_WALK)
+        && stealth_noise_radius(NOISE_WALK)
+            > stealth_noise_radius(NOISE_CROUCH_STEP)
+        && stealth_hearing_score(hear_obs, v3(0.0, 0.0, 40.0),
+            NOISE_SHOOT, 0.0) > 0.2
+        && stealth_hearing_score(hear_obs, v3(0.0, 0.0, 40.0),
+            NOISE_DOOR, 0.0) == 0.0
+        && stealth_hearing_score(hear_obs, v3(0.0, 0.0, 6.0),
+            NOISE_DOOR, 1.0)
+            < stealth_hearing_score(hear_obs, v3(0.0, 0.0, 6.0),
+                NOISE_DOOR, 0.0) {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+
+    // 4. Suspicion: guard + conspicuous daylight target alerts
+    // fast, publishes spotted, writes NPC memory; a social
+    // seeing a normal person notices without suspicion, and
+    // caps at suspicious for a conspicuous one.
+    let quests = quest_world_new()
+    quests.player_actor = 1u64
+    let stealth = stealth_world_new()
+    let guard_obs = stealth_observer(10u64, v3(0.0, 0.0, 0.0),
+        v3(0.0, 0.0, 1.0))
+    guard_obs.npc_idx = guard_idx
+    guard_obs.guarding = true
+    guard_obs.range = 48.0
+    guard_obs.acuity = 1.25
+    let social_obs = stealth_observer(11u64,
+        v3(0.0, 0.0, 0.0), v3(0.0, 0.0, 1.0))
+    social_obs.npc_idx = 0u64
+    let runner = stealth_target(1u64, v3(0.0, 0.0, 8.0))
+    runner.speed = 7.0
+    runner.conspicuous = true
+    let pair = Vec.new<StealthObserver>()
+    pair.push(guard_obs)
+    pair.push(social_obs)
+    let targets = Vec.new<StealthTarget>()
+    targets.push(runner)
+    for _i in 0..180u64 {
+        stealth_step(mut stealth, mut quests, mut npcs, pair,
+            targets, sim_step_dt())
+    }
+    let guard_sense = stealth_sense(stealth, 10u64, 1u64)
+    let social_sense = stealth_sense(stealth, 11u64, 1u64)
+    if guard_sense.state == STEALTH_ALERTED
+        && social_sense.state == STEALTH_SUSPICIOUS
+        && stealth.spotted_events == 1u64
+        && stealth_count_events(quests, EV_STEALTH_SPOTTED)
+            == 1u64
+        && npc_memory_salience(npcs, guard_idx, MEM_SPOTTED)
+            > 0.9 {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+    log = "${log}guard-meter=${guard_sense.meter} social-meter=${social_sense.meter} spotted=${stealth.spotted_events} "
+    // Normal person past a social: seen, zero suspicion.
+    let stealth2 = stealth_world_new()
+    let quests2 = quest_world_new()
+    let walker = stealth_target(1u64, v3(0.0, 0.0, 6.0))
+    walker.speed = 2.8
+    let social_only = Vec.new<StealthObserver>()
+    social_only.push(social_obs)
+    let walker_targets = Vec.new<StealthTarget>()
+    walker_targets.push(walker)
+    for _i in 0..180u64 {
+        stealth_step(mut stealth2, mut quests2, mut npcs,
+            social_only, walker_targets, sim_step_dt())
+    }
+    let calm = stealth_sense(stealth2, 11u64, 1u64)
+    if calm.seen && calm.meter == 0.0
+        && calm.state == STEALTH_UNAWARE && calm.has_seen {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+
+    // 5. Decay: alerted guard loses the target (occluded, far)
+    // and the search ends with a lost event.
+    let gone = stealth_target(1u64, v3(0.0, 0.0, 200.0))
+    gone.conspicuous = true
+    let gone_targets = Vec.new<StealthTarget>()
+    gone_targets.push(gone)
+    for _i in 0..1800u64 {
+        stealth_step(mut stealth, mut quests, mut npcs, pair,
+            gone_targets, sim_step_dt())
+    }
+    let cooled = stealth_sense(stealth, 10u64, 1u64)
+    if cooled.state == STEALTH_UNAWARE && cooled.meter < 15.0
+        && stealth.lost_events >= 1u64
+        && stealth.searching_events >= 1u64
+        && stealth_count_events(quests,
+            EV_STEALTH_SEARCHING) >= 1u64 {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+    log = "${log}cooled=${cooled.meter} lost=${stealth.lost_events} "
+
+    // 6. Discrete noise: door behind the guard is heard (not
+    // seen), bumps suspicion, sets the investigate point.
+    let stealth3 = stealth_world_new()
+    let quests3 = quest_world_new()
+    let hearers = stealth_emit_noise(mut stealth3,
+        mut quests3, mut npcs, pair, 1u64, NOISE_DOOR_SLAM,
+        v3(0.0, 0.0, -6.0), 0.0)
+    // Reaction delay: meter has not moved yet.
+    let pre_reaction = stealth_sense(stealth3, 10u64, 1u64)
+    let noise_targets = Vec.new<StealthTarget>()
+    noise_targets.push(stealth_target(1u64,
+        v3(0.0, 0.0, -6.0)))
+    for _i in 0..90u64 {
+        stealth_step(mut stealth3, mut quests3, mut npcs,
+            pair, noise_targets, sim_step_dt())
+    }
+    let heard_sense = stealth_sense(stealth3, 10u64, 1u64)
+    let (inv_pos, _inv_state, inv_known)
+        = stealth_investigate(stealth3, 10u64, 1u64)
+    if hearers == 2u64 && pre_reaction.meter == 0.0
+        && heard_sense.has_heard
+        && heard_sense.state >= STEALTH_CURIOUS
+        && heard_sense.state < STEALTH_ALERTED
+        && inv_known && inv_pos.z == -6.0
+        && stealth_count_events(quests3, EV_NOISE_HEARD)
+            == 2u64 {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+
+    // 7. Witnessed crime: front witness records identity
+    // memory + relationship hit; behind/occluded observers do
+    // not witness a silent theft; a shot behind is heard-only.
+    let stealth4 = stealth_world_new()
+    let quests4 = quest_world_new()
+    quests4.player_actor = 1u64
+    // A blind bystander registered on the bus must NOT gain
+    // crime memory from the radius hook.
+    quests4.witnesses.push(Witness { owner: 12u64,
+        pos: v3(0.0, 0.0, -5.0), radius: 30.0 })
+    let rel_before = npcs.npcs[0u64].rel_player
+    let thief = stealth_target(1u64, v3(0.0, 0.0, 7.0))
+    thief.conspicuous = true
+    let front_wit = stealth_observer(10u64, v3(0.0, 0.0, 0.0),
+        v3(0.0, 0.0, 1.0))
+    front_wit.npc_idx = 0u64
+    let back_wit = stealth_observer(12u64, v3(0.0, 0.0, 0.0),
+        v3(0.0, 0.0, -1.0))
+    back_wit.npc_idx = 1u64
+    let crime_obs = Vec.new<StealthObserver>()
+    crime_obs.push(front_wit)
+    crime_obs.push(back_wit)
+    let witnesses = stealth_commit_crime(mut stealth4,
+        mut quests4, mut npcs, crime_obs, thief, CRIME_STEAL,
+        "parcel", "town-pad")
+    let wit_mem = memory_query(quests4, 10u64,
+        EV_CRIME_WITNESSED, 1u64, "parcel")
+    let blind_mem = memory_query(quests4, 12u64,
+        EV_CRIME_WITNESSED, 1u64, "parcel")
+    if witnesses == 1u64 && wit_mem > 0.7 && blind_mem == 0.0
+        && stealth_count_events(quests4, EV_CRIME_COMMITTED)
+            == 1u64
+        && stealth_count_events(quests4, EV_CRIME_WITNESSED)
+            == 1u64
+        && npc_memory_salience(npcs, 0u64, MEM_WITNESSED_CRIME)
+            > 0.7
+        && npcs.npcs[0u64].rel_player < rel_before - 5.0
+        && npc_dialogue_line(npcs, 0u64).contains("saw") {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+    log = "${log}crime witnesses=${witnesses} wit-mem=${wit_mem} blind-mem=${blind_mem} rel=${npcs.npcs[0u64].rel_player} flee=${stealth4.flee_events} pending=${stealth_pending_reports(stealth4)} "
+    if stealth4.flee_events == 1u64
+        && stealth_pending_reports(stealth4) == 1u64
+        && stealth_count_events(quests4, EV_CIVILIAN_FLEE)
+            == 1u64
+        && stealth_flee_target(stealth4, 0u64).1 {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+    // Shot with back turned: heard, suspicious, no witness.
+    let shooter = stealth_target(1u64, v3(0.0, 0.0, 30.0))
+    shooter.conspicuous = true
+    let back_only = Vec.new<StealthObserver>()
+    back_only.push(back_wit)
+    let shot_witnesses = stealth_commit_crime(mut stealth4,
+        mut quests4, mut npcs, back_only, shooter, CRIME_SHOOT,
+        "", "town-pad")
+    // Step past reaction delay + report delay (~8 s): the
+    // heard shot lands as suspicion, the civilian report
+    // files into guard memory. Thief is long gone.
+    let far_targets = Vec.new<StealthTarget>()
+    far_targets.push(stealth_target(1u64,
+        v3(0.0, 0.0, 500.0)))
+    for _i in 0..90u64 {
+        stealth_step(mut stealth4, mut quests4, mut npcs,
+            crime_obs, far_targets, sim_step_dt())
+    }
+    let back_sense = stealth_sense(stealth4, 12u64, 1u64)
+    for _i in 0..620u64 {
+        stealth_step(mut stealth4, mut quests4, mut npcs,
+            crime_obs, far_targets, sim_step_dt())
+    }
+    if shot_witnesses == 0u64 && back_sense.has_heard
+        && back_sense.state >= STEALTH_CURIOUS
+        && memory_query(quests4, 12u64, EV_CRIME_WITNESSED,
+            1u64, "") == 0.0
+        && stealth4.reports_filed == 1u64
+        && stealth_count_events(quests4, EV_CRIME_REPORTED)
+            == 1u64
+        && npc_memory_salience(npcs, guard_idx,
+            MEM_REPORTED_CRIME) > 0.7 {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+
+    // 8. Crouch/hiding profile + motion noise ladder, and
+    // observers built from the NPC world (guard guards).
+    let hidden = stealth_target(1u64, v3(0.0, 0.0, 5.0))
+    hidden.pose = STEALTH_POSE_CROUCH
+    hidden.concealment = 0.85
+    hidden.light = 0.1
+    let npc_obs = stealth_observers_from_npcs(npcs)
+    let guards: u64 = 0
+    for o in npc_obs { if o.guarding { guards = guards + 1u64 } }
+    if stealth_is_hidden(hidden)
+        && stealth_pose_eye(STEALTH_POSE_CROUCH)
+            < stealth_pose_eye(STEALTH_POSE_STAND)
+        && stealth_pose_speed_cap(STEALTH_POSE_CROUCH) < 2.0
+        && stealth_noise_for_motion(STEALTH_POSE_CROUCH, 1.4)
+            == NOISE_CROUCH_STEP
+        && stealth_noise_for_motion(STEALTH_POSE_STAND, 2.8)
+            == NOISE_WALK
+        && stealth_noise_for_motion(STEALTH_POSE_STAND, 7.0)
+            == NOISE_RUN
+        && stealth_noise_for_motion(STEALTH_POSE_CROUCH, 0.0)
+            == NOISE_NONE
+        && npc_obs.len() == 6u64 && guards == 1u64 {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+    log = "${log}npc-observers=${npc_obs.len()} guards=${guards} "
+
+    // 9. Fairness: reaction delay (brief glimpse = no meter),
+    // raycast LOS blocked by a box, wall muffle ordering, and
+    // the shared lit/loud/silhouette profile ordering.
+    let stealth5 = stealth_world_new()
+    let quests5 = quest_world_new()
+    let guard_only = Vec.new<StealthObserver>()
+    guard_only.push(guard_obs)
+    for _i in 0..12u64 {
+        stealth_step(mut stealth5, mut quests5, mut npcs,
+            guard_only, targets, sim_step_dt())
+    }
+    let glimpse = stealth_sense(stealth5, 10u64, 1u64)
+    let wall = Vec.new<PhysBox>()
+    wall.push(PhysBox { min: v3(-1.0, 0.0, 4.0),
+        max: v3(1.0, 3.0, 6.0) })
+    let run_profile = stealth_profile(runner)
+    let hide_profile = stealth_profile(hidden)
+    if glimpse.seen && glimpse.meter == 0.0
+        && !stealth_los_clear(v3(0.0, 1.6, 0.0),
+            v3(0.0, 0.9, 10.0), wall)
+        && stealth_los_clear(v3(5.0, 1.6, 0.0),
+            v3(5.0, 0.9, 10.0), wall)
+        && stealth_wall_muffle(2u64, 0.3)
+            > stealth_wall_muffle(1u64, 0.3)
+        && stealth_wall_muffle(1u64, 0.3) > 0.0
+        && run_profile.lit > hide_profile.lit
+        && run_profile.loud > hide_profile.loud
+        && run_profile.silhouette > hide_profile.silhouette
+        && stealth_exposure(runner) > stealth_exposure(hidden) {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+
+    // 10. Surrender stands witnesses down; downing a fleeing
+    // reporter cancels the pending report.
+    for _i in 0..180u64 {
+        stealth_step(mut stealth5, mut quests5, mut npcs,
+            guard_only, targets, sim_step_dt())
+    }
+    let alerted5 = stealth_sense(stealth5, 10u64, 1u64)
+    let surr_wit = stealth_surrender(mut stealth5,
+        mut quests5, mut npcs, guard_only, runner)
+    let stood_down = stealth_sense(stealth5, 10u64, 1u64)
+    let stealth6 = stealth_world_new()
+    let quests6 = quest_world_new()
+    let civ_only = Vec.new<StealthObserver>()
+    civ_only.push(front_wit)
+    let _w6 = stealth_commit_crime(mut stealth6,
+        mut quests6, mut npcs, civ_only, thief, CRIME_STEAL,
+        "parcel", "town-pad")
+    let reporter_down = stealth_target(10u64,
+        v3(0.0, 0.0, 0.0))
+    reporter_down.condition = STEALTH_DOWNED
+    let _dw = stealth_down(mut stealth6, mut quests6,
+        mut npcs, guard_only, reporter_down, "shot")
+    for _i in 0..700u64 {
+        stealth_step(mut stealth6, mut quests6, mut npcs,
+            civ_only, far_targets, sim_step_dt())
+    }
+    if alerted5.state == STEALTH_ALERTED && surr_wit == 1u64
+        && stood_down.meter <= 40.0
+        && stood_down.state <= STEALTH_CURIOUS
+        && npc_memory_salience(npcs, guard_idx,
+            MEM_SAW_SURRENDER) > 0.5
+        && stealth6.reports_cancelled == 1u64
+        && stealth6.reports_filed == 0u64
+        && stealth_count_events(quests6, EV_CRIME_REPORTED)
+            == 0u64
+        && stealth_count_events(quests6, EV_ACTOR_DOWNED)
+            == 1u64 {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+    log = "${log}surrender-wit=${surr_wit} stood-down=${stood_down.meter} cancelled=${stealth6.reports_cancelled} "
+    (passed, failed, log)
+}
+
+test "stealth senses light vision hearing suspicion crime" {
+    let (passed, failed, _log) = stealth_self_test()
+    assert failed == 0u64
+    assert passed >= 12u64
+}
+
+test "stealth state hysteresis and noise ladder" {
+    assert stealth_state_for(24.0, STEALTH_UNAWARE)
+        == STEALTH_UNAWARE
+    assert stealth_state_for(25.0, STEALTH_UNAWARE)
+        == STEALTH_CURIOUS
+    assert stealth_state_for(20.0, STEALTH_CURIOUS)
+        == STEALTH_CURIOUS
+    assert stealth_state_for(14.0, STEALTH_CURIOUS)
+        == STEALTH_UNAWARE
+    assert stealth_state_for(50.0, STEALTH_SUSPICIOUS)
+        == STEALTH_SUSPICIOUS
+    assert stealth_state_for(90.0, STEALTH_ALERTED)
+        == STEALTH_ALERTED
+    assert stealth_state_for(90.0, STEALTH_SUSPICIOUS)
+        == STEALTH_SUSPICIOUS
+    assert stealth_state_for(50.0, STEALTH_SEARCHING)
+        == STEALTH_SEARCHING
+    assert stealth_state_for(20.0, STEALTH_SEARCHING)
+        == STEALTH_CURIOUS
+    assert stealth_noise_radius(NOISE_SHOOT) == 80.0
+    assert stealth_crime_severity(CRIME_SHOOT)
+        > stealth_crime_severity(CRIME_STEAL)
+}

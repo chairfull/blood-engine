@@ -191,6 +191,16 @@ pub struct Lighting {
     shadow_far: f64
     shadow_tier: u64 // SHADOW_TIER_*; far/blend/PCF tier
     static_sig: u64 // static caster signature (set tris)
+    // Weather frame terms (weather.blood, docs/WEATHER.md):
+    // copied by weather_apply_lighting, packed by gpu.blood
+    // into spare Globals .w slots; defaults = clear frame.
+    wetness: f64       // ground wet 0..1 (darkening)
+    puddle: f64        // standing water 0..1 (shine)
+    snow_cover: f64    // lying snow 0..1
+    fog_density: f64   // extinction sigma 1/m
+    cloud_coverage: f64 // cloud slab coverage 0..1
+    wind: V3           // instantaneous wind m/s (gusts incl.)
+    flash: f64         // lightning flash envelope
 }
 
 pub fn lighting_default() -> Lighting {
@@ -208,6 +218,9 @@ pub fn lighting_at_hour(hour: f64, move lights: Vec<Light>,
         lights: lights, shadow_far: shadow_far,
         shadow_tier: SHADOW_TIER_DEFAULT,
         static_sig: 0u64,
+        wetness: 0.0, puddle: 0.0, snow_cover: 0.0,
+        fog_density: 0.014, cloud_coverage: 0.45,
+        wind: v3(2.4, 0.0, 1.2), flash: 0.0,
     }
     lighting_set_hour(mut l, hour)
     l
@@ -328,6 +341,11 @@ pub fn lighting_at_zones(base: Lighting,
         shadow_far: base.shadow_far,
         shadow_tier: base.shadow_tier,
         static_sig: base.static_sig,
+        wetness: base.wetness, puddle: base.puddle,
+        snow_cover: base.snow_cover,
+        fog_density: base.fog_density,
+        cloud_coverage: base.cloud_coverage,
+        wind: base.wind, flash: base.flash,
     }
     let total: f64 = 0.0
     let sun = v3(0.0, 0.0, 0.0)

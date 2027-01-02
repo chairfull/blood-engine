@@ -1,0 +1,866 @@
+// Combat v1: hitscan shooting, NPC health/flinch/death,
+// flee/aggro reaction, player health/respawn, ammo/reload.
+// Pure CPU like pawn.blood: play.blood wires mouse click / R,
+// HUD, particles tris and the audio hook; replay drives the
+// same verbs headless. No damage numbers anywhere in game UI
+// (user binding): feedback is hitmarker, flinch, fall, sound.
+//
+// Two 60 Hz clocks, both stepped once per sim tick: weapon /
+// player timers read CombatState.tick, NPC timers (flinch,
+// flee/aggro expiry, guard shot cooldown) read NpcWorld.ticks
+// so npc.blood movement and instances agree without imports
+// of combat state. They stay in lockstep in play and replay.
+namespace atrium
+
+pub const COMBAT_MAG_SIZE: u64 = 12
+pub const COMBAT_RESERVE_START: u64 = 60
+pub const COMBAT_RANGE: f64 = 120.0
+pub const COMBAT_COOLDOWN_TICKS: u64 = 9
+pub const COMBAT_RELOAD_TICKS: u64 = 90
+pub const COMBAT_NPC_HEALTH: f64 = 100.0
+pub const COMBAT_PLAYER_HEALTH: f64 = 100.0
+pub const COMBAT_DMG_HEAD: f64 = 100.0
+pub const COMBAT_DMG_TORSO: f64 = 34.0
+pub const COMBAT_DMG_LIMB: f64 = 20.0
+pub const COMBAT_GUARD_DMG: f64 = 9.0
+pub const COMBAT_FLINCH_TICKS: u64 = 18
+pub const COMBAT_FLEE_TICKS: u64 = 420
+pub const COMBAT_AGGRO_TICKS: u64 = 900
+
+// Hit zones (also the replay `hit-zone` expect values).
+pub const ZONE_NONE: u64 = 0
+pub const ZONE_HEAD: u64 = 1
+pub const ZONE_TORSO: u64 = 2
+pub const ZONE_LIMB: u64 = 3
+pub const ZONE_WORLD: u64 = 4
+
+// Sound hook kinds. Combat only queues events; the host
+// (play loop) drains the queue into the audio mixer, replay
+// counts them. A clip voice can replace the synth per kind
+// later without touching combat.
+pub const SND_NONE: u64 = 0
+pub const SND_SHOT: u64 = 1
+pub const SND_DRY: u64 = 2
+pub const SND_RELOAD: u64 = 3
+pub const SND_HIT: u64 = 4
+pub const SND_KILL: u64 = 5
+pub const SND_HURT: u64 = 6
+pub const SND_RESPAWN: u64 = 7
+
+pub struct Tracer {
+    a: V3
+    b: V3
+    until: u64 // CombatState.tick expiry
+}
+
+pub struct CombatState {
+    tick: u64
+    player_health: f64
+    ammo_mag: u64
+    ammo_reserve: u64
+    reload_until: u64 // 0 = not reloading
+    next_shot_tick: u64
+    shots: u64
+    hits: u64
+    kills: u64
+    guard_shots: u64
+    player_deaths: u64
+    hitmarker_until: u64
+    hurt_until: u64
+    last_hurt_tick: u64
+    invuln_until: u64
+    last_hit_zone: u64
+    last_hit_npc: u64 // PAWN_NONE = none/world
+    sound_seq: u64    // total queued, for replay expects
+    sound_kinds: Vec<u64>
+    sound_pos: Vec<V3>
+    tracers: Vec<Tracer>
+    particles: ParticlePool
+    rng: u64
+}
+
+pub fn combat_new() -> CombatState {
+    let pool = particles_new(4096u64)
+    pool.gravity = -9.8
+    pool.drag = 0.4
+    CombatState {
+        tick: 0u64,
+        player_health: COMBAT_PLAYER_HEALTH,
+        ammo_mag: COMBAT_MAG_SIZE,
+        ammo_reserve: COMBAT_RESERVE_START,
+        reload_until: 0u64,
+        next_shot_tick: 0u64,
+        shots: 0u64, hits: 0u64, kills: 0u64,
+        guard_shots: 0u64, player_deaths: 0u64,
+        hitmarker_until: 0u64, hurt_until: 0u64,
+        last_hurt_tick: 0u64, invuln_until: 0u64,
+        last_hit_zone: ZONE_NONE, last_hit_npc: PAWN_NONE,
+        sound_seq: 0u64,
+        sound_kinds: Vec.new<u64>(), sound_pos: Vec.new<V3>(),
+        tracers: Vec.new<Tracer>(),
+        particles: pool,
+        rng: 987654321u64,
+    }
+}
+
+fn combat_rand(mut c: CombatState) -> f64 {
+    c.rng = (c.rng * 1103515245u64 + 12345u64) % 2147483648u64
+    c.rng.to_f64() / 2147483648.0
+}
+
+pub fn combat_sound(mut c: CombatState, kind: u64, pos: V3) {
+    c.sound_seq = c.sound_seq + 1u64
+    if c.sound_kinds.len() >= 64u64 {
+        // Host not draining (replay): keep the queue bounded,
+        // sound_seq still counts every event.
+        c.sound_kinds = Vec.new<u64>()
+        c.sound_pos = Vec.new<V3>()
+    }
+    c.sound_kinds.push(kind)
+    c.sound_pos.push(pos)
+}
+
+fn combat_burst(mut c: CombatState, at: V3, dir: V3,
+    colour: Col, count: u64, speed: f64, life: f64) {
+    for _i in 0..count {
+        let spread = v3(combat_rand(mut c) - 0.5,
+            combat_rand(mut c) - 0.5,
+            combat_rand(mut c) - 0.5)
+        let vel = vadd(vscale(dir, speed),
+            vscale(spread, speed * 1.4))
+        let _ok = particles_spawn(mut c.particles, at, vel,
+            colour, 0.035, life)
+    }
+}
+
+fn combat_tracer(mut c: CombatState, a: V3, b: V3) {
+    c.tracers.push(Tracer { a: a, b: b,
+        until: c.tick + 5u64 })
+}
+
+// Ray vs one NPC capsule (vertical segment, r 0.38). Returns
+// (t, point, zone); t < 0 = miss. Feet honour pose_drop so a
+// seated NPC's capsule sits where the body renders.
+pub fn combat_ray_npc(npc: Npc, origin: V3, dir: V3)
+    -> (f64, V3, u64) {
+    let feet_y = npc.pos.y - npc.pose_drop
+    let a = v3(npc.pos.x, feet_y + 0.25, npc.pos.z)
+    let b = v3(npc.pos.x, feet_y + 1.60, npc.pos.z)
+    // Closest points between ray (origin + t*dir) and segment.
+    let u = vsub(b, a)
+    let w0 = vsub(origin, a)
+    let bb = vdot(dir, u)
+    let cc = vdot(u, u)
+    let d = vdot(dir, w0)
+    let e = vdot(u, w0)
+    let denom = cc - bb * bb
+    let t: f64 = 0.0
+    let s: f64 = 0.0
+    if denom > 0.000001 {
+        t = (bb * e - cc * d) / denom
+        s = (e - bb * d) / denom
+    } else {
+        t = -d
+        s = e / cc
+    }
+    s = clampf(s, 0.0, 1.0)
+    // Re-solve t against the clamped segment point.
+    let seg_pt = vadd(a, vscale(u, s))
+    t = vdot(vsub(seg_pt, origin), dir)
+    if t < 0.0 || t > COMBAT_RANGE {
+        return (-1.0, origin, ZONE_NONE)
+    }
+    let pt = vadd(origin, vscale(dir, t))
+    if vlen(vsub(pt, seg_pt)) > 0.38 {
+        return (-1.0, origin, ZONE_NONE)
+    }
+    let rel_y = pt.y - feet_y
+    let zone = if rel_y >= 1.42 { ZONE_HEAD }
+        else if rel_y >= 0.72 { ZONE_TORSO }
+        else { ZONE_LIMB }
+    (t, pt, zone)
+}
+
+// Nearest living, non-possessed NPC on the ray.
+pub fn combat_ray_npcs(world: NpcWorld, origin: V3, dir: V3)
+    -> (u64, f64, V3, u64) {
+    let best: u64 = PAWN_NONE
+    let best_t = COMBAT_RANGE + 1.0
+    let best_pt = origin
+    let best_zone: u64 = ZONE_NONE
+    for i in 0..world.npcs.len() {
+        let npc = world.npcs[i]
+        if npc.dead || npc.possessed { continue }
+        let (t, pt, zone) = combat_ray_npc(npc, origin, dir)
+        if t >= 0.0 && t < best_t {
+            best = i
+            best_t = t
+            best_pt = pt
+            best_zone = zone
+        }
+    }
+    (best, best_t, best_pt, best_zone)
+}
+
+// Ray vs town boxes (slab test) + terrain (1 m march, refined).
+// Returns (t, point); t > COMBAT_RANGE = clear to max range.
+pub fn combat_ray_world(tile: TerrainTile,
+    boxes: Vec<PhysBox>, origin: V3, dir: V3) -> (f64, V3) {
+    let best_t = COMBAT_RANGE + 1.0
+    for bx in boxes {
+        let tmin: f64 = 0.0
+        let tmax = COMBAT_RANGE
+        let ok = true
+        // Unrolled axes: dir components near 0 = parallel.
+        let axes_o = [origin.x, origin.y, origin.z]
+        let axes_d = [dir.x, dir.y, dir.z]
+        let axes_lo = [bx.min.x, bx.min.y, bx.min.z]
+        let axes_hi = [bx.max.x, bx.max.y, bx.max.z]
+        for k in 0..3u64 {
+            if axes_d[k].abs() < 0.000001 {
+                if axes_o[k] < axes_lo[k]
+                    || axes_o[k] > axes_hi[k] {
+                    ok = false
+                }
+            } else {
+                let inv = 1.0 / axes_d[k]
+                let t0 = (axes_lo[k] - axes_o[k]) * inv
+                let t1 = (axes_hi[k] - axes_o[k]) * inv
+                let lo = if t0 < t1 { t0 } else { t1 }
+                let hi = if t0 < t1 { t1 } else { t0 }
+                if lo > tmin { tmin = lo }
+                if hi < tmax { tmax = hi }
+                if tmin > tmax { ok = false }
+            }
+        }
+        if ok && tmin > 0.0 && tmin < best_t {
+            best_t = tmin
+        }
+    }
+    // Terrain march.
+    let step: f64 = 1.0
+    let t: f64 = step
+    while t <= COMBAT_RANGE && t < best_t {
+        let pt = vadd(origin, vscale(dir, t))
+        if pt.y < tile_sample(tile, pt.x, pt.z) {
+            // Refine between t-step and t.
+            let lo_t = t - step
+            let hi_t = t
+            for _i in 0..5u64 {
+                let mid = (lo_t + hi_t) * 0.5
+                let mp = vadd(origin, vscale(dir, mid))
+                if mp.y < tile_sample(tile, mp.x, mp.z) {
+                    hi_t = mid
+                } else {
+                    lo_t = mid
+                }
+            }
+            if hi_t < best_t { best_t = hi_t }
+            break
+        }
+        t = t + step
+    }
+    (best_t, vadd(origin, vscale(dir, best_t)))
+}
+
+pub fn combat_zone_damage(zone: u64) -> f64 {
+    match zone {
+        1u64 => COMBAT_DMG_HEAD,
+        2u64 => COMBAT_DMG_TORSO,
+        3u64 => COMBAT_DMG_LIMB,
+        _ => 0.0,
+    }
+}
+
+// Witness reaction: victim + group mates + nearby bystanders
+// flee (civilians) or aggro (guards). Dead/mounted/possessed
+// NPCs do not react; a mounted victim still takes the hit.
+fn combat_alarm(mut world: NpcWorld, victim: u64,
+    player_pos: V3) {
+    let vpos = world.npcs[victim].pos
+    let vgroup = world.npcs[victim].group
+    if !world.npcs[victim].dead {
+        let line = if world.npcs[victim].kind
+            == NPC_KIND_GUARD { "Contact!" } else { "Help!" }
+        world.bark = "${npc_name(world.npcs[victim].name_idx)}: ${line}"
+        world.barks = world.barks + 1u64
+        world.bark_idx = victim
+        world.bark_line = line.clone()
+        world.bark_until = world.ticks + 300u64
+    }
+    for i in 0..world.npcs.len() {
+        let npc = world.npcs[i].clone()
+        if npc.dead || npc.possessed || npc.mounted { continue }
+        let dx = npc.pos.x - vpos.x
+        let dz = npc.pos.z - vpos.z
+        let d = (dx * dx + dz * dz).sqrt()
+        let involved = i == victim || npc.group == vgroup
+            || d < 14.0
+        if !involved { continue }
+        if npc.kind == NPC_KIND_GUARD {
+            npc.state = NPC_AGGRO
+            npc.combat_until = world.ticks + COMBAT_AGGRO_TICKS
+            if npc.shot_next <= world.ticks {
+                npc.shot_next = world.ticks + 45u64
+            }
+            npc.alert = 100.0
+        } else {
+            npc.state = NPC_FLEE
+            npc.combat_until = world.ticks + COMBAT_FLEE_TICKS
+        }
+        npc.rel_player = clampf(npc.rel_player
+            - if i == victim { 25.0 } else { 10.0 },
+            -100.0, 100.0)
+        world.npcs[i] = npc
+        npc_memory_record(mut world, i, MEM_SHOT, 0u64, 1.0)
+    }
+    let _ = player_pos
+}
+
+// Death: fall state for the instance tilt (npc_instances_face
+// reads fall/fall_sign), leader promotion so the group brain
+// survives, dismount so a corpse never rides a seat/cart.
+fn combat_kill(mut c: CombatState, mut world: NpcWorld,
+    mut pawns: PawnWorld, idx: u64, dir: V3, tile: TerrainTile) {
+    let npc = world.npcs[idx].clone()
+    npc.dead = true
+    npc.health = 0.0
+    npc.state = NPC_DEAD
+    npc.death_tick = world.ticks
+    npc.fall = 0.0
+    // Fall away from the shooter: sign vs model facing
+    // (forward = (sin yaw, cos yaw) in XZ).
+    let facing = npc.yaw.sin() * dir.x + npc.yaw.cos() * dir.z
+    npc.fall_sign = if facing >= 0.0 { 1.0 } else { -1.0 }
+    world.npcs[idx] = npc.clone()
+    c.kills = c.kills + 1u64
+    combat_sound(mut c, SND_KILL, npc.pos)
+    if npc.pawn_id != PAWN_NONE
+        && npc.pawn_id < pawns.pawns.len()
+        && pawns.pawns[npc.pawn_id].mount != PAWN_NONE {
+        pawn_dismount(mut pawns, npc.pawn_id)
+        let p = pawns.pawns[npc.pawn_id].clone()
+        p.pos = v3(p.pos.x, tile_sample(tile, p.pos.x, p.pos.z),
+            p.pos.z)
+        pawns.pawns[npc.pawn_id] = p.clone()
+        let n2 = world.npcs[idx].clone()
+        n2.pos = p.pos
+        n2.mounted = false
+        n2.pose_drop = 0.0
+        world.npcs[idx] = n2
+    }
+    // Promote a living group mate if the leader died.
+    if npc.slot == 0u64 {
+        for i in 0..world.npcs.len() {
+            if i == idx { continue }
+            let mate = world.npcs[i].clone()
+            if mate.group == npc.group && !mate.dead {
+                mate.slot = 0u64
+                world.npcs[i] = mate
+                break
+            }
+        }
+    }
+}
+
+// Start a reload (R key / dry click). False when already
+// reloading, mag full, or no reserve.
+pub fn combat_reload_start(mut c: CombatState, at: V3) -> bool {
+    if c.reload_until != 0u64 { return false }
+    if c.ammo_mag >= COMBAT_MAG_SIZE { return false }
+    if c.ammo_reserve == 0u64 { return false }
+    c.reload_until = c.tick + COMBAT_RELOAD_TICKS
+    combat_sound(mut c, SND_RELOAD, at)
+    true
+}
+
+// One hitscan shot from origin along dir (unit). Returns a
+// log line for replay/play console (never shown in game UI).
+pub fn combat_fire(mut c: CombatState, mut world: NpcWorld,
+    mut pawns: PawnWorld, origin: V3, dir: V3,
+    tile: TerrainTile, boxes: Vec<PhysBox>) -> str {
+    if c.tick < c.next_shot_tick { return "" }
+    if c.reload_until != 0u64 { return "" }
+    if c.ammo_mag == 0u64 {
+        c.next_shot_tick = c.tick + COMBAT_COOLDOWN_TICKS
+        combat_sound(mut c, SND_DRY, origin)
+        let _started = combat_reload_start(mut c, origin)
+        return "dry-click reload=${c.reload_until != 0u64}"
+    }
+    c.next_shot_tick = c.tick + COMBAT_COOLDOWN_TICKS
+    c.ammo_mag = c.ammo_mag - 1u64
+    c.shots = c.shots + 1u64
+    let right_raw = vcross(dir, v3(0.0, 1.0, 0.0))
+    let right = if vlen(right_raw) < 0.01 { v3(1.0, 0.0, 0.0) }
+        else { vnorm(right_raw) }
+    let muzzle = vadd(origin, vadd(vscale(dir, 0.7),
+        vadd(vscale(right, 0.22), v3(0.0, -0.14, 0.0))))
+    combat_sound(mut c, SND_SHOT, muzzle)
+    combat_burst(mut c, muzzle, dir, col(1.0, 0.62, 0.20),
+        6u64, 2.2, 0.14)
+    let (npc_idx, npc_t, npc_pt, zone) =
+        combat_ray_npcs(world, origin, dir)
+    let (world_t, world_pt) =
+        combat_ray_world(tile, boxes, origin, dir)
+    if npc_idx != PAWN_NONE && npc_t < world_t {
+        // NPC hit.
+        c.hits = c.hits + 1u64
+        c.last_hit_zone = zone
+        c.last_hit_npc = npc_idx
+        c.hitmarker_until = c.tick + 14u64
+        combat_tracer(mut c, muzzle, npc_pt)
+        combat_burst(mut c, npc_pt, vscale(dir, -0.4),
+            col(0.45, 0.05, 0.05), 14u64, 1.6, 0.45)
+        combat_sound(mut c, SND_HIT, npc_pt)
+        let npc = world.npcs[npc_idx].clone()
+        npc.health = npc.health - combat_zone_damage(zone)
+        npc.flinch_until = world.ticks + COMBAT_FLINCH_TICKS
+        npc.flinch_x = dir.x
+        npc.flinch_z = dir.z
+        world.npcs[npc_idx] = npc.clone()
+        let died = npc.health <= 0.0
+        if died {
+            combat_kill(mut c, mut world, mut pawns, npc_idx,
+                dir, tile)
+        }
+        combat_alarm(mut world, npc_idx, origin)
+        return "shot hit npc=${npc_idx} zone=${zone} dead=${died} ammo=${c.ammo_mag}"
+    }
+    // World / sky impact.
+    c.last_hit_zone = ZONE_WORLD
+    c.last_hit_npc = PAWN_NONE
+    let end_t = if world_t <= COMBAT_RANGE { world_t }
+        else { COMBAT_RANGE }
+    let end_pt = vadd(origin, vscale(dir, end_t))
+    combat_tracer(mut c, muzzle, end_pt)
+    if world_t <= COMBAT_RANGE {
+        combat_burst(mut c, world_pt, vscale(dir, -0.3),
+            col(0.62, 0.58, 0.50), 10u64, 1.4, 0.5)
+    }
+    "shot miss ammo=${c.ammo_mag}"
+}
+
+// Aim origin/dir for the controlled pawn (crosshair centre).
+pub fn combat_aim(player: Player, pawns: PawnWorld,
+    tile: TerrainTile) -> (V3, V3) {
+    let view = pawn_view_player(player, pawns)
+    let origin = play_head(view, tile)
+    let cp = view.pitch.cos()
+    let dir = v3(view.yaw.sin() * cp, view.pitch.sin(),
+        -view.yaw.cos() * cp)
+    (origin, vnorm(dir))
+}
+
+pub fn combat_fire_player(mut c: CombatState,
+    mut world: NpcWorld, mut pawns: PawnWorld,
+    player: Player, tile: TerrainTile,
+    boxes: Vec<PhysBox>) -> str {
+    let (origin, dir) = combat_aim(player, pawns, tile)
+    combat_fire(mut c, mut world, mut pawns, origin, dir,
+        tile, boxes)
+}
+
+// Player damage + death/respawn at the spawn anchor. Returns
+// true when this hit killed (and respawned) the player.
+pub fn combat_damage_player(mut c: CombatState,
+    mut player: Player, mut pawns: PawnWorld,
+    mut world: NpcWorld, tile: TerrainTile,
+    amount: f64, from: V3) -> bool {
+    if c.tick < c.invuln_until { return false }
+    if amount <= 0.0 { return false }
+    c.player_health = c.player_health - amount
+    c.hurt_until = c.tick + 30u64
+    c.last_hurt_tick = c.tick
+    combat_sound(mut c, SND_HURT,
+        v3(player.x, player.y + PLAY_EYE, player.z))
+    let _ = from
+    if c.player_health > 0.0 { return false }
+    // Death -> respawn: home body at the spawn anchor, full
+    // health, fresh mag, brief invulnerability, alarm cleared
+    // so the spawn is not camped by aggro guards.
+    c.player_deaths = c.player_deaths + 1u64
+    c.player_health = COMBAT_PLAYER_HEALTH
+    c.ammo_mag = COMBAT_MAG_SIZE
+    c.reload_until = 0u64
+    c.invuln_until = c.tick + 180u64
+    if pawns.controlled != pawns.home {
+        pawn_unpossess(mut pawns)
+    }
+    if pawns.pawns[pawns.home].mount != PAWN_NONE {
+        pawn_dismount(mut pawns, pawns.home)
+    }
+    player.x = pawns.anchor.x
+    player.z = pawns.anchor.z
+    player.y = tile_sample(tile, player.x, player.z)
+    player.vy = 0.0
+    player.grounded = true
+    player.yaw = 0.0
+    player.face_yaw = 0.0
+    player.pitch = -0.04
+    let hp = pawns.pawns[pawns.home].clone()
+    hp.pos = v3(player.x, player.y, player.z)
+    hp.yaw = 0.0
+    pawns.pawns[pawns.home] = hp
+    for i in 0..world.npcs.len() {
+        let npc = world.npcs[i].clone()
+        if npc.state == NPC_AGGRO || npc.state == NPC_FLEE {
+            npc.state = NPC_IDLE
+            npc.state_until = world.ticks + 60u64
+            npc.combat_until = 0u64
+            world.npcs[i] = npc
+        }
+    }
+    combat_sound(mut c, SND_RESPAWN,
+        v3(player.x, player.y + PLAY_EYE, player.z))
+    true
+}
+
+// One 60 Hz combat tick: reload completion, flinch knockback,
+// corpse fall progress, flee/aggro expiry, guard return fire,
+// player regen, tracer/particle ageing.
+pub fn combat_step(mut c: CombatState, mut world: NpcWorld,
+    mut player: Player, mut pawns: PawnWorld,
+    tile: TerrainTile, boxes: Vec<PhysBox>) {
+    c.tick = c.tick + 1u64
+    let dt = sim_step_dt()
+    if c.reload_until != 0u64 && c.tick >= c.reload_until {
+        let need = COMBAT_MAG_SIZE - c.ammo_mag
+        let take = if need < c.ammo_reserve { need }
+            else { c.ammo_reserve }
+        c.ammo_mag = c.ammo_mag + take
+        c.ammo_reserve = c.ammo_reserve - take
+        c.reload_until = 0u64
+        combat_sound(mut c, SND_RELOAD,
+            v3(player.x, player.y + PLAY_EYE, player.z))
+    }
+    // Regen after 8 s without damage (forgiving, stealth-first).
+    if c.player_health > 0.0
+        && c.player_health < COMBAT_PLAYER_HEALTH
+        && c.tick - c.last_hurt_tick > 480u64 {
+        c.player_health = clampf(
+            c.player_health + 6.0 * dt, 0.0,
+            COMBAT_PLAYER_HEALTH)
+    }
+    let view = pawn_view_player(player, pawns)
+    let player_pos = v3(view.x, view.y, view.z)
+    for i in 0..world.npcs.len() {
+        let npc = world.npcs[i].clone()
+        if npc.dead {
+            if npc.fall < 1.0 {
+                npc.fall = clampf(npc.fall + dt / 0.75,
+                    0.0, 1.0)
+                world.npcs[i] = npc
+            }
+            continue
+        }
+        // Flinch knockback (decays over the flinch window).
+        if world.ticks < npc.flinch_until && !npc.mounted
+            && !npc.possessed {
+            let remain = (npc.flinch_until - world.ticks)
+                .to_f64() / COMBAT_FLINCH_TICKS.to_f64()
+            let push = 1.7 * remain * dt
+            npc.pos = v3(npc.pos.x + npc.flinch_x * push,
+                npc.pos.y, npc.pos.z + npc.flinch_z * push)
+            npc.pos = v3(npc.pos.x,
+                tile_sample(tile, npc.pos.x, npc.pos.z),
+                npc.pos.z)
+            world.npcs[i] = npc.clone()
+        }
+        // Flee/aggro expiry -> idle, brain decides next.
+        if (npc.state == NPC_FLEE || npc.state == NPC_AGGRO)
+            && npc.combat_until != 0u64
+            && world.ticks >= npc.combat_until {
+            npc.state = NPC_IDLE
+            npc.state_until = world.ticks + 30u64
+            npc.combat_until = 0u64
+            world.npcs[i] = npc.clone()
+            continue
+        }
+        // Guard return fire: deterministic rng, range/LOS
+        // gated, tracer + shot sound either way.
+        if npc.state == NPC_AGGRO && !npc.mounted
+            && !npc.possessed
+            && world.ticks >= npc.shot_next {
+            let dx = player_pos.x - npc.pos.x
+            let dz = player_pos.z - npc.pos.z
+            let dist = (dx * dx + dz * dz).sqrt()
+            npc.shot_next = world.ticks + 75u64
+                + (combat_rand(mut c) * 30.0).to_u64()
+            world.npcs[i] = npc.clone()
+            if dist >= 2.5 && dist <= 40.0 {
+                let from = v3(npc.pos.x, npc.pos.y + 1.45,
+                    npc.pos.z)
+                let target = v3(player_pos.x,
+                    player_pos.y + 1.35, player_pos.z)
+                let dir = vnorm(vsub(target, from))
+                let (block_t, _bp) = combat_ray_world(tile,
+                    boxes, from, dir)
+                if block_t > dist - 1.0 {
+                    c.guard_shots = c.guard_shots + 1u64
+                    combat_sound(mut c, SND_SHOT, from)
+                    let hit_chance = clampf(
+                        0.65 - dist * 0.008, 0.20, 0.65)
+                    let hit = combat_rand(mut c) < hit_chance
+                    let end_pt = if hit { target } else {
+                        vadd(target, v3(
+                            combat_rand(mut c) * 2.4 - 1.2,
+                            combat_rand(mut c) * 1.2 - 0.3,
+                            combat_rand(mut c) * 2.4 - 1.2))
+                    }
+                    combat_tracer(mut c, from, end_pt)
+                    combat_burst(mut c, from, dir,
+                        col(1.0, 0.62, 0.20), 5u64, 2.0, 0.12)
+                    if hit {
+                        let _died = combat_damage_player(
+                            mut c, mut player, mut pawns,
+                            mut world, tile, COMBAT_GUARD_DMG,
+                            from)
+                    }
+                }
+            }
+        }
+    }
+    // Tracer ageing (swap-remove expired).
+    let ti: u64 = 0
+    while ti < c.tracers.len() {
+        if c.tick >= c.tracers[ti].until {
+            let last = c.tracers.len() - 1u64
+            c.tracers[ti] = c.tracers[last].clone()
+            let _popped = try c.tracers.pop()
+            continue
+        }
+        ti = ti + 1u64
+    }
+    particles_step(mut c.particles, dt)
+}
+
+// Tracer quads (billboarded toward eye) + impact particles,
+// appended to the dynamic Tri stream by the host.
+pub fn combat_tris(c: CombatState, eye: V3) -> Vec<Tri> {
+    let tris = Vec.new<Tri>()
+    let hot = col(1.0, 0.78, 0.35)
+    for tr in c.tracers {
+        let dir = vnorm(vsub(tr.b, tr.a))
+        let side_raw = vcross(dir, vnorm(vsub(eye, tr.a)))
+        let side = if vlen(side_raw) < 0.01 {
+            v3(0.0, 0.015, 0.0)
+        } else { vscale(vnorm(side_raw), 0.015) }
+        let a = vadd(tr.a, side)
+        let b = vsub(tr.a, side)
+        let cc = vsub(tr.b, side)
+        let d = vadd(tr.b, side)
+        tris.push(Tri { a: a, b: b, c: cc,
+            ca: hot, cb: hot, cc: hot })
+        tris.push(Tri { a: a, b: cc, c: d,
+            ca: hot, cb: hot, cc: hot })
+    }
+    let _n = particles_emit_tris(c.particles, eye, mut tris)
+    tris
+}
+
+pub fn combat_count_state(world: NpcWorld, state: u64) -> u64 {
+    let n: u64 = 0
+    for npc in world.npcs {
+        if npc.state == state && !npc.dead { n = n + 1u64 }
+    }
+    n
+}
+
+pub fn combat_dead_count(world: NpcWorld) -> u64 {
+    let n: u64 = 0
+    for npc in world.npcs {
+        if npc.dead { n = n + 1u64 }
+    }
+    n
+}
+
+pub fn combat_flinching(world: NpcWorld) -> u64 {
+    let n: u64 = 0
+    for npc in world.npcs {
+        if !npc.dead && world.ticks < npc.flinch_until {
+            n = n + 1u64
+        }
+    }
+    n
+}
+
+// ---- Tests ---------------------------------------------------
+
+fn combat_test_world() -> (NpcWorld, TerrainTile, PawnWorld,
+    Player) {
+    let doc = stamp_doc_parse(move std.bytes.of_str(
+        "seed 1\nsize 400\nwater -10\npad 5 20 0 0 4 -40 -40 40 -40 40 40 -40 40\n"))
+    let tile = terrain_bake(doc, 65u64)
+    let player = play_spawn(doc)
+    let world = npc_world_from_tile(tile, 6u64, 12345u64,
+        v3(player.x, 0.0, player.z))
+    let pawns = pawn_demo_world(player, tile)
+    (world, tile, pawns, player)
+}
+
+test "combat ray zones head torso limb and miss" {
+    let (world, _tile, _pawns, _player) = combat_test_world()
+    assert world.npcs.len() == 6u64
+    let npc = world.npcs[0u64].clone()
+    npc.pos = v3(0.0, 10.0, 0.0)
+    npc.pose_drop = 0.0
+    // Head height ray from 10 m south.
+    let (t, _pt, zone) = combat_ray_npc(npc,
+        v3(0.0, 11.55, 10.0), v3(0.0, 0.0, -1.0))
+    assert t > 9.0 && t < 11.0
+    assert zone == ZONE_HEAD
+    let (_t2, _p2, zone2) = combat_ray_npc(npc,
+        v3(0.0, 11.0, 10.0), v3(0.0, 0.0, -1.0))
+    assert zone2 == ZONE_TORSO
+    let (_t3, _p3, zone3) = combat_ray_npc(npc,
+        v3(0.0, 10.4, 10.0), v3(0.0, 0.0, -1.0))
+    assert zone3 == ZONE_LIMB
+    // Wide miss and behind-the-ray miss.
+    let (t4, _p4, _z4) = combat_ray_npc(npc,
+        v3(2.0, 11.0, 10.0), v3(0.0, 0.0, -1.0))
+    assert t4 < 0.0
+    let (t5, _p5, _z5) = combat_ray_npc(npc,
+        v3(0.0, 11.0, -10.0), v3(0.0, 0.0, -1.0))
+    assert t5 < 0.0
+    assert combat_zone_damage(ZONE_HEAD)
+        > combat_zone_damage(ZONE_TORSO)
+    assert combat_zone_damage(ZONE_TORSO)
+        > combat_zone_damage(ZONE_LIMB)
+}
+
+test "combat fire hits flinches alarms reloads" {
+    let (world, tile, pawns, player) = combat_test_world()
+    pawn_sync_npcs(mut pawns, mut world)
+    // Stage npc0 (social) 8 m in front of the player, group
+    // mate beside it; everyone else far away.
+    let gy = tile_sample(tile, player.x, player.z - 8.0)
+    for i in 0..world.npcs.len() {
+        let npc = world.npcs[i].clone()
+        npc.pos = v3(player.x + 60.0 + i.to_f64() * 3.0,
+            tile_sample(tile, player.x + 60.0, player.z),
+            player.z + 40.0)
+        world.npcs[i] = npc
+    }
+    let n0 = world.npcs[0u64].clone()
+    n0.pos = v3(player.x, gy, player.z - 8.0)
+    world.npcs[0u64] = n0
+    let n1 = world.npcs[1u64].clone()
+    n1.pos = v3(player.x + 1.2, gy, player.z - 8.0)
+    world.npcs[1u64] = n1
+    let c = combat_new()
+    let origin = v3(player.x, gy + 1.7, player.z)
+    let dir = vnorm(v3(0.0, -0.35, -8.0))
+    let log = combat_fire(mut c, mut world, mut pawns,
+        origin, dir, tile, Vec.new<PhysBox>())
+    assert c.shots == 1u64 && c.hits == 1u64
+    assert c.ammo_mag == COMBAT_MAG_SIZE - 1u64
+    assert world.npcs[0u64].health < COMBAT_NPC_HEALTH
+    assert !world.npcs[0u64].dead
+    assert combat_flinching(world) >= 1u64
+    // Social victim + mate flee, nobody aggros.
+    assert combat_count_state(world, NPC_FLEE) >= 2u64
+    assert combat_count_state(world, NPC_AGGRO) == 0u64
+    assert c.tracers.len() == 1u64
+    assert c.particles.spawned > 0u64
+    assert c.sound_seq >= 2u64 // shot + hit
+    let _ = log
+    // Cooldown blocks an instant second shot.
+    let _l2 = combat_fire(mut c, mut world, mut pawns,
+        origin, dir, tile, Vec.new<PhysBox>())
+    assert c.shots == 1u64
+    // Reload: R path, completes after RELOAD_TICKS steps.
+    assert combat_reload_start(mut c, origin)
+    assert !combat_reload_start(mut c, origin)
+    for _i in 0..COMBAT_RELOAD_TICKS + 2u64 {
+        combat_step(mut c, mut world, mut player, mut pawns,
+            tile, Vec.new<PhysBox>())
+    }
+    assert c.reload_until == 0u64
+    assert c.ammo_mag == COMBAT_MAG_SIZE
+    assert c.ammo_reserve == COMBAT_RESERVE_START - 1u64
+}
+
+test "combat kill falls, guard aggros and hurts player" {
+    let (world, tile, pawns, player) = combat_test_world()
+    pawn_sync_npcs(mut pawns, mut world)
+    let gy = tile_sample(tile, player.x, player.z - 8.0)
+    for i in 0..world.npcs.len() {
+        let npc = world.npcs[i].clone()
+        npc.pos = v3(player.x + 60.0 + i.to_f64() * 3.0,
+            tile_sample(tile, player.x + 60.0, player.z),
+            player.z + 40.0)
+        world.npcs[i] = npc
+    }
+    // npc4 is a guard by kind mix; stage it in front.
+    assert world.npcs[4u64].kind == NPC_KIND_GUARD
+    let g = world.npcs[4u64].clone()
+    g.pos = v3(player.x, gy, player.z - 8.0)
+    world.npcs[4u64] = g
+    let c = combat_new()
+    let origin = v3(player.x, gy + 1.7, player.z)
+    // Head shot: one-hit kill, fall progresses over steps.
+    let dir = vnorm(v3(0.0, -0.15, -8.0))
+    let _log = combat_fire(mut c, mut world, mut pawns,
+        origin, dir, tile, Vec.new<PhysBox>())
+    assert world.npcs[4u64].dead
+    assert c.kills == 1u64
+    assert combat_dead_count(world) == 1u64
+    for _i in 0..90u64 {
+        combat_step(mut c, mut world, mut player, mut pawns,
+            tile, Vec.new<PhysBox>())
+    }
+    assert world.npcs[4u64].fall >= 0.99
+    // Dead NPCs are not hit again (ray passes to world).
+    c.tick = c.tick + 20u64
+    let hits_before = c.hits
+    let _l2 = combat_fire(mut c, mut world, mut pawns,
+        origin, dir, tile, Vec.new<PhysBox>())
+    assert c.hits == hits_before
+}
+
+test "combat guard return fire and player respawn" {
+    let (world, tile, pawns, player) = combat_test_world()
+    pawn_sync_npcs(mut pawns, mut world)
+    player.y = tile_sample(tile, player.x, player.z)
+    player.grounded = true
+    let gy = tile_sample(tile, player.x, player.z - 10.0)
+    for i in 0..world.npcs.len() {
+        let npc = world.npcs[i].clone()
+        npc.pos = v3(player.x + 60.0 + i.to_f64() * 3.0,
+            tile_sample(tile, player.x + 60.0, player.z),
+            player.z + 40.0)
+        world.npcs[i] = npc
+    }
+    let g = world.npcs[4u64].clone()
+    g.pos = v3(player.x, gy, player.z - 10.0)
+    g.state = NPC_AGGRO
+    g.combat_until = world.ticks + COMBAT_AGGRO_TICKS
+    g.shot_next = world.ticks
+    world.npcs[4u64] = g
+    let c = combat_new()
+    // 20 s of guard fire at a stationary player: shots happen
+    // and health drops (seeded rng, deterministic).
+    for _i in 0..1200u64 {
+        world.ticks = world.ticks + 1u64
+        combat_step(mut c, mut world, mut player, mut pawns,
+            tile, Vec.new<PhysBox>())
+        if c.player_health < COMBAT_PLAYER_HEALTH { break }
+    }
+    assert c.guard_shots > 0u64
+    assert c.player_health < COMBAT_PLAYER_HEALTH
+    // Lethal damage respawns at the anchor, full health.
+    c.invuln_until = 0u64
+    player.x = pawns.anchor.x + 30.0
+    let died = combat_damage_player(mut c, mut player,
+        mut pawns, mut world, tile, 500.0, v3(0.0, 0.0, 0.0))
+    assert died
+    assert c.player_deaths == 1u64
+    assert c.player_health == COMBAT_PLAYER_HEALTH
+    assert player.x == pawns.anchor.x
+    assert c.ammo_mag == COMBAT_MAG_SIZE
+    // Invulnerability window blocks instant re-kill.
+    let died2 = combat_damage_player(mut c, mut player,
+        mut pawns, mut world, tile, 500.0, v3(0.0, 0.0, 0.0))
+    assert !died2
+    assert c.player_deaths == 1u64
+}

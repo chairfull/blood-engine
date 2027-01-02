@@ -16,9 +16,13 @@
 //          state rel_player rel_group alert stage
 //          home_x home_z post_x post_z          (milli)
 //   memory person kind who tick salience_milli
+//   event ... (chronicle line, src/memory.blood)
 //   quest id stage count active done transitions
 //   flag name value_milli
 //   item name taken
+//   inv owner def_id count charges
+//   hotbar owner selected def_id|- x5
+//   ground def_id count x y z owner   (owner -1 = unowned)
 //   checksum <16 hex>
 //   end
 namespace atrium
@@ -61,6 +65,26 @@ pub struct SaveQuest {
     transitions: u64
 }
 
+pub struct SaveInvStack {
+    owner: u64
+    def_id: str
+    count: u64
+    charges: u64
+}
+
+pub struct SaveHotbar {
+    owner: u64
+    selected: u64
+    slots: Vec<str> // def ids, "-" empty
+}
+
+pub struct SaveGround {
+    def_id: str
+    count: u64
+    pos: V3
+    owner: i64 // -1 unowned
+}
+
 pub struct SaveDoc {
     version: u64
     tick: u64
@@ -73,9 +97,13 @@ pub struct SaveDoc {
     player_third: bool
     persons: Vec<SavePerson>
     memories: Vec<SaveMemory>
+    chronicle: Vec<ChronicleEntry>
     quests: Vec<SaveQuest>
     flags: Vec<Flag>
     items: Vec<QuestItem>
+    inv_stacks: Vec<SaveInvStack>
+    hotbars: Vec<SaveHotbar>
+    ground: Vec<SaveGround>
     checksum_ok: bool
 }
 
@@ -87,9 +115,13 @@ pub fn save_doc_empty() -> SaveDoc {
         player_ticks: 0u64, player_third: true,
         persons: Vec.new<SavePerson>(),
         memories: Vec.new<SaveMemory>(),
+        chronicle: Vec.new<ChronicleEntry>(),
         quests: Vec.new<SaveQuest>(),
         flags: Vec.new<Flag>(),
         items: Vec.new<QuestItem>(),
+        inv_stacks: Vec.new<SaveInvStack>(),
+        hotbars: Vec.new<SaveHotbar>(),
+        ground: Vec.new<SaveGround>(),
         checksum_ok: false,
     }
 }
@@ -168,9 +200,90 @@ pub fn save_capture(player: Player, world: NpcWorld,
             transitions: s.transitions,
         })
     }
+    for e in quests.chronicle { doc.chronicle.push(e.clone()) }
     for f in quests.flags { doc.flags.push(f.clone()) }
     for item in quests.items { doc.items.push(item.clone()) }
     doc
+}
+
+// Inventory capture/apply (src/inventory.blood): defs are
+// saved by id, so registry order may change between builds.
+pub fn save_capture_inv(mut doc: SaveDoc, inv: InvWorld) {
+    for record in inv.inventories {
+        for stack in record.stacks {
+            if stack.def < inv.defs.len()
+                && stack.count > 0u64 {
+                doc.inv_stacks.push(SaveInvStack {
+                    owner: record.owner,
+                    def_id: inv.defs[stack.def].id.clone(),
+                    count: stack.count,
+                    charges: stack.charges })
+            }
+        }
+        let slots = Vec.new<str>()
+        for slot in record.hotbar {
+            slots.push(if slot < inv.defs.len() {
+                inv.defs[slot].id.clone() } else { "-".clone() })
+        }
+        doc.hotbars.push(SaveHotbar { owner: record.owner,
+            selected: record.selected, slots: slots })
+    }
+    for g in inv.ground {
+        if g.def < inv.defs.len() {
+            doc.ground.push(SaveGround {
+                def_id: inv.defs[g.def].id.clone(),
+                count: g.count, pos: g.pos,
+                owner: if g.owner == PAWN_NONE { -1i64 }
+                    else { g.owner.to_i64() } })
+        }
+    }
+}
+
+// Replace live inventory contents with the saved ones
+// (registry defs in `inv` are kept). Returns stacks applied.
+pub fn save_apply_inv(doc: SaveDoc, mut inv: InvWorld) -> u64 {
+    inv.inventories = Vec.new<Inventory>()
+    inv.ground = Vec.new<GroundItem>()
+    let applied: u64 = 0
+    for stack in doc.inv_stacks {
+        let def = inv_def_index(inv, stack.def_id)
+        if def == INV_NONE { continue }
+        if inv_add(mut inv, stack.owner, def,
+            stack.count) == INV_OK {
+            applied = applied + 1u64
+            // Restore tool charges on the first stack.
+            let idx = inv_for(mut inv, stack.owner)
+            for i in 0..inv.inventories[idx].stacks.len() {
+                if inv.inventories[idx].stacks[i].def == def {
+                    inv.inventories[idx].stacks[i].charges
+                        = stack.charges
+                    break
+                }
+            }
+        }
+    }
+    for bar in doc.hotbars {
+        let idx = inv_for(mut inv, bar.owner)
+        inv.inventories[idx].selected
+            = if bar.selected < INV_HOTBAR_SLOTS {
+                bar.selected } else { 0u64 }
+        for slot in 0..INV_HOTBAR_SLOTS {
+            inv.inventories[idx].hotbar[slot]
+                = if slot < bar.slots.len()
+                    && bar.slots[slot] != "-" {
+                    inv_def_index(inv, bar.slots[slot])
+                } else { INV_NONE }
+        }
+    }
+    for g in doc.ground {
+        let def = inv_def_index(inv, g.def_id)
+        if def != INV_NONE {
+            inv_spawn_ground(mut inv, def, g.count, g.pos,
+                if g.owner < 0i64 { PAWN_NONE }
+                else { g.owner.to_u64() })
+        }
+    }
+    applied
 }
 
 pub fn save_serialize(doc: SaveDoc) -> str {
@@ -183,6 +296,9 @@ pub fn save_serialize(doc: SaveDoc) -> str {
     for m in doc.memories {
         body = "${body}memory ${m.person} ${m.kind} ${m.who} ${m.tick} ${milli(m.salience)}\n"
     }
+    for e in doc.chronicle {
+        body = "${body}${chronicle_line(e)}\n"
+    }
     for q in doc.quests {
         body = "${body}quest ${q.id} ${q.stage} ${q.count} ${if q.active { 1u64 } else { 0u64 }} ${if q.done { 1u64 } else { 0u64 }} ${q.transitions}\n"
     }
@@ -191,6 +307,19 @@ pub fn save_serialize(doc: SaveDoc) -> str {
     }
     for item in doc.items {
         body = "${body}item ${item.name} ${if item.taken { 1u64 } else { 0u64 }}\n"
+    }
+    for stack in doc.inv_stacks {
+        body = "${body}inv ${stack.owner} ${stack.def_id} ${stack.count} ${stack.charges}\n"
+    }
+    for bar in doc.hotbars {
+        body = "${body}hotbar ${bar.owner} ${bar.selected}"
+        for slot in 0..INV_HOTBAR_SLOTS {
+            body = "${body} ${if slot < bar.slots.len() { bar.slots[slot] } else { "-" }}"
+        }
+        body = "${body}\n"
+    }
+    for g in doc.ground {
+        body = "${body}ground ${g.def_id} ${g.count} ${milli(g.pos.x)} ${milli(g.pos.y)} ${milli(g.pos.z)} ${g.owner}\n"
     }
     "${body}checksum ${save_hex(save_hash_str(body))}\nend\n"
 }
@@ -281,6 +410,9 @@ pub fn save_parse(text: str) -> SaveDoc {
                 tick: parse_u64(words[4u64]),
                 salience: unmilli(save_parse_i64(words[5u64])),
             })
+        } else if words[0u64] == "event" {
+            let (entry, ok) = chronicle_parse_line(words)
+            if ok { doc.chronicle.push(entry) }
         } else if words[0u64] == "quest"
             && words.len() > 6u64 {
             doc.quests.push(SaveQuest {
@@ -294,6 +426,29 @@ pub fn save_parse(text: str) -> SaveDoc {
         } else if words[0u64] == "flag" && words.len() > 2u64 {
             doc.flags.push(Flag { name: words[1u64].clone(),
                 value: unmilli(save_parse_i64(words[2u64])) })
+        } else if words[0u64] == "inv" && words.len() > 4u64 {
+            doc.inv_stacks.push(SaveInvStack {
+                owner: parse_u64(words[1u64]),
+                def_id: words[2u64].clone(),
+                count: parse_u64(words[3u64]),
+                charges: parse_u64(words[4u64]) })
+        } else if words[0u64] == "hotbar"
+            && words.len() > 7u64 {
+            let slots = Vec.new<str>()
+            for k in 3..8u64 { slots.push(words[k].clone()) }
+            doc.hotbars.push(SaveHotbar {
+                owner: parse_u64(words[1u64]),
+                selected: parse_u64(words[2u64]),
+                slots: slots })
+        } else if words[0u64] == "ground"
+            && words.len() > 6u64 {
+            doc.ground.push(SaveGround {
+                def_id: words[1u64].clone(),
+                count: parse_u64(words[2u64]),
+                pos: v3(unmilli(save_parse_i64(words[3u64])),
+                    unmilli(save_parse_i64(words[4u64])),
+                    unmilli(save_parse_i64(words[5u64]))),
+                owner: save_parse_i64(words[6u64]) })
         } else if words[0u64] == "item" && words.len() > 2u64 {
             doc.items.push(QuestItem {
                 name: words[1u64].clone(),
@@ -378,6 +533,19 @@ pub fn save_apply(doc: SaveDoc, mut player: Player,
             }
         }
     }
+    // Chronicle append-merge: never rewrite existing entries.
+    for e in doc.chronicle.clone() {
+        let present = false
+        for old in quests.chronicle.clone() {
+            if old.id == e.id { present = true; break }
+        }
+        if !present {
+            quests.chronicle.push(e.clone())
+            if e.id >= quests.next_event_id {
+                quests.next_event_id = e.id + 1u64
+            }
+        }
+    }
     for f in doc.flags {
         quest_flag_set(mut quests, f.name, f.value)
     }
@@ -421,6 +589,9 @@ pub fn save_self_test() -> (u64, u64, str) {
     quests.states.push(QuestState { quest: 0u64, stage: 2u64,
         count: 1u64, active: true, done: false,
         transitions: 3u64 })
+    chronicle_append(mut quests,
+        event_new(EV_HELP, 1u64, "cart", "pad",
+            v3(1.0, 0.0, 2.0), 42u64), 7u64, 2u64, 0.7)
     quest_flag_set(mut quests, "gate_open", 1.0)
     quests.items.push(QuestItem { name: "key".clone(),
         pos: v3(1.0, 0.0, 2.0), radius: 2.0, taken: true })
@@ -435,7 +606,9 @@ pub fn save_self_test() -> (u64, u64, str) {
         && parsed.persons.len() == 6u64
         && parsed.memories.len() >= 1u64
         && parsed.quests.len() == 1u64
-        && parsed.quests[0u64].stage == 2u64 {
+        && parsed.quests[0u64].stage == 2u64
+        && parsed.chronicle.len() == 1u64
+        && parsed.chronicle[0u64].id == 7u64 {
         passed = passed + 1u64
     } else { failed = failed + 1u64 }
     log = "${log}bytes=${text1.len()} hash=${save_hex(hash1)} persons=${parsed.persons.len()} "
@@ -472,15 +645,46 @@ pub fn save_self_test() -> (u64, u64, str) {
             MEM_SAW_RUNNING) > 0.0
         && quests2.states[0u64].stage == 2u64
         && quest_flag(quests2, "gate_open") == 1.0
-        && quests2.items[0u64].taken {
+        && quests2.items[0u64].taken
+        && quests2.chronicle.len() == 1u64
+        && quests2.next_event_id == 8u64 {
         passed = passed + 1u64
     } else { failed = failed + 1u64 }
     log = "${log}applied persons=${persons_applied} quests=${quests_applied} "
+    // Inventory roundtrip: stacks/hotbar/ground by def id.
+    let inv = inv_demo_world()
+    let apple = inv_def_index(inv, "apple")
+    let _ = inv_add(mut inv, 0u64, apple, 3u64)
+    let _ = inv_add(mut inv, 7u64,
+        inv_def_index(inv, "torch"), 1u64)
+    inv_hotbar_assign(mut inv, 0u64, 2u64, apple)
+    inv_hotbar_select(mut inv, 0u64, 2u64)
+    inv_spawn_ground(mut inv, apple, 2u64,
+        v3(4.5, 1.0, -2.25), 7u64)
+    let doc3 = save_doc_empty()
+    save_capture_inv(mut doc3, inv)
+    let text3 = save_serialize(doc3)
+    let parsed3 = save_parse(text3)
+    let inv2 = inv_demo_world()
+    let applied3 = save_apply_inv(parsed3, mut inv2)
+    if parsed3.checksum_ok
+        && save_serialize(parsed3) == text3
+        && applied3 == 2u64
+        && inv_count(inv2, 0u64, apple) == 3u64
+        && inv_count(inv2, 7u64,
+            inv_def_index(inv2, "torch")) == 1u64
+        && inv_selected_def(inv2, 0u64) == apple
+        && inv2.ground.len() == 1u64
+        && inv2.ground[0u64].owner == 7u64
+        && inv2.ground[0u64].count == 2u64 {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+    log = "${log}inv-applied=${applied3} "
     (passed, failed, log)
 }
 
 test "save roundtrip hash apply tamper" {
     let (passed, failed, _log) = save_self_test()
     assert failed == 0u64
-    assert passed >= 3u64
+    assert passed >= 4u64
 }

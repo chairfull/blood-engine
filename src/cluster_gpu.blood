@@ -210,6 +210,13 @@ pub fn cluster_gpu_work_bytes(work: Vec<ClusterGpuWork>)
 // fwd+near, misc (work_count, cone_cull, hiz_enable, bias),
 // screen (w, h, hiz_w, hiz_h), hiz (mips, far, 0, 0),
 // mip_offsets u32[9] padded to 12, pad to 256.
+// screen/hiz are vec4<f32> in WGSL: EVERY lane is packed
+// f32 (hiz_w/hiz_h/mips included; shader u32() converts).
+// Packing those lanes u32 put 480's bits in an f32 lane
+// (~7e-43), u32() read 0, cs_hiz built a 1x1 pyramid and
+// hiz_occluded compared against hiz[0] (sky, 1.0): culled
+// hiz=0 on R9 while frustum/cone worked. misc.w is the
+// one bitcast lane: bias f32 bits in vec4<u32>.
 pub fn cluster_gpu_params_bytes(view: ClusterView,
     view_proj: Mat4, work_count: u64, hiz_enable: bool,
     hiz_w: u64, hiz_h: u64, hiz_mips: u64,
@@ -239,9 +246,9 @@ pub fn cluster_gpu_params_bytes(view: ClusterView,
     gpu_push_f32(mut out, 0.0005)
     gpu_push_f32(mut out, view.w)
     gpu_push_f32(mut out, view.h)
-    out.push_u32_le(hiz_w.to_u32())
-    out.push_u32_le(hiz_h.to_u32())
-    out.push_u32_le(hiz_mips.to_u32())
+    gpu_push_f32(mut out, hiz_w.to_f64())
+    gpu_push_f32(mut out, hiz_h.to_f64())
+    gpu_push_f32(mut out, hiz_mips.to_f64())
     gpu_push_f32(mut out, far)
     out.push_u32_le(0u32)
     out.push_u32_le(0u32)
@@ -448,17 +455,22 @@ fn hiz_occluded(center: vec3<f32>, radius: f32) -> bool {
     let y0 = clamp(i32((cy_px - r_px) / texel), 0, i32(bh) - 1);
     let y1 = clamp(i32((cy_px + r_px) / texel), 0, i32(bh) - 1);
     let base = mip_offset(mip);
+    // Whole rect, not just corners: mip choice keeps the
+    // span <= 2 texels/axis except when the mip cap stops
+    // short of 1x1 (huge res), where corner-only sampling
+    // could miss a sky texel and falsely occlude.
     var occ = 0.0;
-    occ = max(occ, hiz[base + u32(y0) * bw + u32(x0)]);
-    occ = max(occ, hiz[base + u32(y0) * bw + u32(x1)]);
-    occ = max(occ, hiz[base + u32(y1) * bw + u32(x0)]);
-    occ = max(occ, hiz[base + u32(y1) * bw + u32(x1)]);
+    for (var y = y0; y <= y1; y = y + 1) {
+        for (var x = x0; x <= x1; x = x + 1) {
+            occ = max(occ, hiz[base + u32(y) * bw + u32(x)]);
+        }
+    }
     // Nearest point depth (standard 0..1, smaller = nearer).
     let near_pt = center - fwd * radius;
     let nclip = params.view_proj * vec4<f32>(near_pt, 1.0);
     if (nclip.w <= 0.0) { return false; }
     let nearest = nclip.z / nclip.w;
-    return nearest > occ + 0.0005;
+    return nearest > occ + bitcast<f32>(params.misc.w);
 }
 
 @compute @workgroup_size(64)
@@ -576,6 +588,11 @@ fn fs_cluster(v: VsOut) -> @location(0) vec4<f32> {
     return vec4<f32>(v.col * shade, 1.0);
 }
 "
+
+fn cluster_gpu_lane_f32(raw: Vec<u8>, at: u64) -> f64 {
+    f32.from_bits(cluster_gpu_read_u32(raw, at).to_u32())
+        .to_f64()
+}
 
 fn cluster_gpu_read_u32(raw: Vec<u8>, at: u64) -> u64 {
     raw[at].to_u64()
@@ -1211,4 +1228,36 @@ test "cluster gpu hiz cpu pyramid max and occlusion rule" {
     assert !(0.1 > pyr[0u64] + 0.0005)
     assert 0.95 > pyr[1u64] + 0.0005
     assert !(0.5 > pyr[1u64] + 0.0005)
+}
+
+test "cluster gpu params f32 lanes decode as wgsl sees" {
+    // Regression (R9 culled hiz=0): screen.z/w + hiz.x were
+    // packed u32 into vec4<f32> lanes; shader u32(lane)
+    // read 0, pyramid built 1x1, occlusion never fired.
+    // Decode every lane the way the WGSL struct does.
+    let cam = camera_look(v3(0.0, 14.0, 14.0),
+        v3(0.0, 0.0, 0.0), 38.0, 1080u64)
+    let view = cluster_view(cam, 1920u64, 1080u64, 1.0, true)
+    let (_total, mip_offsets, mips)
+        = cluster_gpu_hiz_layout(1920u64, 1080u64)
+    let params = cluster_gpu_params_bytes(view,
+        mat_identity(), 7u64, true, 480u64, 270u64,
+        mips, mip_offsets, 2000.0)
+    // misc at 128: work_count/cone/hiz_enable u32, bias bits.
+    assert cluster_gpu_read_u32(params, 128u64) == 7u64
+    assert cluster_gpu_read_u32(params, 136u64) == 1u64
+    assert cluster_gpu_lane_f32(params, 140u64) > 0.0004
+        && cluster_gpu_lane_f32(params, 140u64) < 0.0006
+    // screen at 144: w, h, hiz_w, hiz_h all f32.
+    assert cluster_gpu_lane_f32(params, 144u64) == 1920.0
+    assert cluster_gpu_lane_f32(params, 148u64) == 1080.0
+    assert cluster_gpu_lane_f32(params, 152u64) == 480.0
+    assert cluster_gpu_lane_f32(params, 156u64) == 270.0
+    // hiz at 160: mips f32, far f32.
+    assert cluster_gpu_lane_f32(params, 160u64) == mips.to_f64()
+    assert cluster_gpu_lane_f32(params, 164u64) == 2000.0
+    // mip_offsets at 176 stay u32.
+    assert cluster_gpu_read_u32(params, 176u64) == 0u64
+    assert cluster_gpu_read_u32(params, 180u64)
+        == 480u64 * 270u64
 }

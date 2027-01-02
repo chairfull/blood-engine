@@ -1,0 +1,1427 @@
+// Trees / foliage v1: GPU-instanced procedural pine +
+// birch, same architecture as grass (docs/GRASS.md,
+// docs/TREES.md) without touching it:
+//   * ONE instanced draw, geometry generated in the
+//     vertex shader from vertex_index (no vertex buffer):
+//     3-sided tapered trunk + pine cone tiers / birch
+//     canopy blobs, 3 procedural variants per species
+//     from the instance phase/tint hashes.
+//   * LOD in the same draw: full geometry <70 m, crossed
+//     alpha-test cards 95..170 m, camera-facing impostor
+//     quad >210 m. Bands crossfade by screen-door dither
+//     (discard vs weight), so no pop and no sorting;
+//     unused parts collapse to degenerate verts.
+//   * Instances 32 B in world-anchored 32 m tiles in a
+//     fixed GPU slot pool; walking places/uploads only
+//     new edge tiles, budgeted per frame. Compute cull
+//     (bounding-sphere frustum + radius) compacts into
+//     indirect args, exactly like grass.
+//   * Placement deterministic from stamp tile + WORLD
+//     cell indices: biome (forest dense, grass groves
+//     via clump noise, rock/sand/snow sparse), slope
+//     (pine tolerates more), road + water excluded.
+//   * Wind sway in vertex maths: gust + per-tree phase,
+//     bend ~ height^2, root pinned, birch canopy flutter.
+// R9 budget: med tier <= ~1.0 ms at 1080p target,
+// measured by bench-trees on the R9 (no VM claim here).
+namespace atrium
+
+// ---- quality tiers -------------------------------------------
+// 99 off, 0 low, 1 med (default when --trees), 2 high.
+pub fn tree_tier_parse(name: str) -> u64 {
+    if name == "off" { 99u64 }
+    else if name == "low" { 0u64 }
+    else if name == "high" { 2u64 }
+    else { 1u64 }
+}
+
+pub fn tree_tier_label(tier: u64) -> str {
+    if tier >= 99u64 { "off" }
+    else if tier == 0u64 { "low" }
+    else if tier == 2u64 { "high" }
+    else { "med" }
+}
+
+// Field radius (m): trees read far past grass, impostors
+// carry the rim, dither-faded into the horizon.
+pub fn tree_radius(tier: u64) -> f64 {
+    if tier == 0u64 { 140.0 }
+    else if tier == 2u64 { 320.0 }
+    else { 220.0 }
+}
+
+// Candidate grid spacing (m) before biome/slope/clump
+// acceptance. Jittered +-35% so rows never read.
+pub fn tree_spacing(tier: u64) -> f64 {
+    if tier == 0u64 { 9.0 }
+    else if tier == 2u64 { 5.5 }
+    else { 7.0 }
+}
+
+// Hard instance cap per field (budget guard).
+pub fn tree_cap(tier: u64) -> u64 {
+    if tier == 0u64 { 2500u64 }
+    else if tier == 2u64 { 12000u64 }
+    else { 6000u64 }
+}
+
+pub const TREE_TILE_M: f64 = 32.0
+// 18 trunk + 90 canopy + 12 card + 6 impostor verts;
+// parts not in the current LOD collapse degenerate.
+pub const TREE_VERTS: u64 = 126
+pub const TREE_TRIS_MAX: u64 = 42
+pub const TREE_INSTANCE_BYTES: u64 = 32
+
+// Instances per slot: candidate count per tile + margin
+// (acceptance <= 1, jitter can pull a row in).
+pub fn tree_slot_cap(tier: u64) -> u64 {
+    let s = tree_spacing(tier)
+    (TREE_TILE_M * TREE_TILE_M / (s * s) * 1.35).ceil()
+        .to_u64() + 2u64
+}
+
+// Slots: tiles in the disc (radius + half tile) + margin.
+pub fn tree_pool_slots(tier: u64) -> u64 {
+    if tier == 0u64 { 96u64 }
+    else if tier == 2u64 { 384u64 }
+    else { 192u64 }
+}
+
+// Candidates examined placing one tile: the budget unit.
+pub fn tree_tile_candidates(tier: u64) -> u64 {
+    let s = tree_spacing(tier)
+    (TREE_TILE_M * TREE_TILE_M / (s * s)).ceil().to_u64()
+}
+
+// ---- LOD bands (CPU parity for the WGSL) ----------------------
+// full <70, dither to card 70..95, card to 170, dither
+// to impostor 170..210, impostor to radius (rim fade).
+fn tree_smooth01(x: f64) -> f64 {
+    let t = clampf(x, 0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+pub fn tree_lod_weights(dist: f64) -> (f64, f64, f64) {
+    let full = 1.0 - tree_smooth01((dist - 70.0) / 25.0)
+    let imp = tree_smooth01((dist - 170.0) / 40.0)
+    let card = clampf(1.0 - full - imp, 0.0, 1.0)
+    (full, card, imp)
+}
+
+pub fn tree_lod_name(dist: f64) -> str {
+    let (full, card, _imp) = tree_lod_weights(dist)
+    if full >= 0.5 { "full" }
+    else if card >= 0.5 { "card" }
+    else { "impostor" }
+}
+
+// Species: 0 pine, 1 birch. Variant 0..2 from phase:
+// pine tiers 3/4/5 + lean, birch blobs 2/3/3-asym.
+pub fn tree_variant(phase: f64) -> u64 {
+    let v = (phase * 7.31 - (phase * 7.31).floor()) * 3.0
+    std.num.min(v.to_u64(), 2u64)
+}
+
+pub fn tree_pine_tiers(variant: u64) -> u64 {
+    3u64 + std.num.min(variant, 2u64)
+}
+
+pub fn tree_birch_blobs(variant: u64) -> u64 {
+    if variant == 0u64 { 2u64 } else { 3u64 }
+}
+
+// ---- placement ------------------------------------------------
+
+@derive(Copy)
+pub struct TreeInstance {
+    pos: V3        // root, world metres (sunk 0.15 m)
+    height: f64    // pine 11..19, birch 8..13.5
+    yaw: f64
+    canopy: f64    // canopy radius, metres
+    phase: f64     // wind/variant hash 0..1
+    tint: f64      // colour variation 0..1
+    kind: u64      // 0 pine, 1 birch
+}
+
+fn tree_hash(ix: u64, iz: u64, seed: u64) -> f64 {
+    let h = (ix * 374761393u64 + iz * 668265263u64
+        + (seed % 100000u64) * 2246822519u64) % 2147483647u64
+    let m = (h * 1103515245u64 + 12345u64) % 2147483648u64
+    m.to_f64() / 2147483648.0
+}
+
+// Value noise over a world lattice (grove clumping):
+// same world point = same value from any centre.
+fn tree_noise(x: f64, z: f64, scale: f64, seed: u64) -> f64 {
+    let fx = x / scale
+    let fz = z / scale
+    let ix = fx.floor().to_i64()
+    let iz = fz.floor().to_i64()
+    let tx = tree_smooth01(fx - ix.to_f64())
+    let tz = tree_smooth01(fz - iz.to_f64())
+    let h00 = tree_hash((ix + 1048576i64).to_u64(),
+        (iz + 1048576i64).to_u64(), seed)
+    let h10 = tree_hash((ix + 1i64 + 1048576i64).to_u64(),
+        (iz + 1048576i64).to_u64(), seed)
+    let h01 = tree_hash((ix + 1048576i64).to_u64(),
+        (iz + 1i64 + 1048576i64).to_u64(), seed)
+    let h11 = tree_hash((ix + 1i64 + 1048576i64).to_u64(),
+        (iz + 1i64 + 1048576i64).to_u64(), seed)
+    lerpf(lerpf(h00, h10, tx), lerpf(h01, h11, tx), tz)
+}
+
+pub fn tree_clump(x: f64, z: f64, seed: u64) -> f64 {
+    tree_noise(x, z, 55.0, seed + 9001u64) * 0.7
+        + tree_noise(x, z, 18.0, seed + 9002u64) * 0.3
+}
+
+// Biome base density: 0 grass, 1 rock, 2 sand, 3 snow,
+// 4 forest. Forest is the tree biome; grass gets groves
+// only where clump noise runs high (see tree_accept).
+pub fn tree_biome_density(biome: u64) -> f64 {
+    if biome == 4u64 { 0.92 }
+    else if biome == 0u64 { 0.38 }
+    else if biome == 1u64 { 0.05 }
+    else if biome == 2u64 { 0.02 }
+    else { 0.01 }
+}
+
+fn tree_tile_field(tile: TerrainTile, field: u64,
+    x: f64, z: f64) -> f64 {
+    let fx = clampf((x - tile.ox) / tile.size, 0.0, 1.0)
+        * (tile.n - 1u64).to_f64()
+    let fz = clampf((z - tile.oz) / tile.size, 0.0, 1.0)
+        * (tile.n - 1u64).to_f64()
+    let ix = fx.round().to_u64()
+    let iz = fz.round().to_u64()
+    let i = iz * tile.n + ix
+    if field == 0u64 { tile.biome[i].to_f64() }
+    else { tile.road_mask[i] }
+}
+
+// Slope from heightfield finite difference, rise/run.
+pub fn tree_slope(tile: TerrainTile, x: f64, z: f64) -> f64 {
+    let e = 2.0
+    let dx = (tile_sample(tile, x + e, z)
+        - tile_sample(tile, x - e, z)) / (2.0 * e)
+    let dz = (tile_sample(tile, x, z + e)
+        - tile_sample(tile, x, z - e)) / (2.0 * e)
+    (dx * dx + dz * dz).sqrt()
+}
+
+// Acceptance probability at a point: biome x clump x
+// slope x road x water. Pure function of tile + world
+// position, so tiles are bit-identical whenever placed.
+pub fn tree_accept(tile: TerrainTile, x: f64, z: f64,
+    seed: u64) -> f64 {
+    let y = tile_sample(tile, x, z)
+    if y < tile.water + 0.3 { return 0.0 }
+    let biome = tree_tile_field(tile, 0u64, x, z).to_u64()
+    let base = tree_biome_density(biome)
+    let clump = tree_clump(x, z, seed)
+    // Grass: groves only (clump gate). Forest: clearings
+    // where clump runs low. Others: clump barely matters.
+    let clump_f = if biome == 0u64 {
+        tree_smooth01((clump - 0.30) / 0.36)
+    } else if biome == 4u64 {
+        0.45 + 0.55 * clump
+    } else { 0.6 + 0.4 * clump }
+    let road = clampf(tree_tile_field(tile, 1u64, x, z),
+        0.0, 1.0)
+    let slope = tree_slope(tile, x, z)
+    let slope_f = clampf(1.0 - (slope - 0.45) / 0.40,
+        0.0, 1.0)
+    base * clump_f * (1.0 - clampf(road * 1.6, 0.0, 1.0))
+        * slope_f
+}
+
+// Species pick: birch share by biome/slope. Steep and
+// rock go pine; grass groves and shore go birch.
+pub fn tree_birch_share(biome: u64, slope: f64) -> f64 {
+    let base = if biome == 4u64 { 0.28 }
+        else if biome == 0u64 { 0.65 }
+        else if biome == 2u64 { 0.55 }
+        else if biome == 1u64 { 0.05 }
+        else { 0.10 }
+    if slope > 0.35 { base * 0.35 } else { base }
+}
+
+// One world tile, full density. Candidate grid is
+// world-anchored: cell indices from world metres.
+pub fn tree_place_tile(tile: TerrainTile, tx: i64, tz: i64,
+    tier: u64, seed: u64) -> Vec<TreeInstance> {
+    let out = Vec.new<TreeInstance>()
+    if tier >= 99u64 { return out }
+    let step = tree_spacing(tier)
+    let x0 = tx.to_f64() * TREE_TILE_M
+    let z0 = tz.to_f64() * TREE_TILE_M
+    let gx0 = (x0 / step).floor().to_i64()
+    let gz0 = (z0 / step).floor().to_i64()
+    let cells = (TREE_TILE_M / step).ceil().to_u64() + 2u64
+    for oz in 0..cells {
+        for ox in 0..cells {
+            let gx = gx0 + ox.to_i64()
+            let gz = gz0 + oz.to_i64()
+            let cx = (gx.to_f64() + 0.5) * step
+            let cz = (gz.to_f64() + 0.5) * step
+            if cx < x0 || cx >= x0 + TREE_TILE_M
+                || cz < z0 || cz >= z0 + TREE_TILE_M {
+                continue
+            }
+            let hx = (gx + 1048576i64).to_u64()
+            let hz = (gz + 1048576i64).to_u64()
+            let h1 = tree_hash(hx, hz, seed)
+            let h2 = tree_hash(hx, hz, seed + 101u64)
+            let h3 = tree_hash(hx, hz, seed + 202u64)
+            let h4 = tree_hash(hx, hz, seed + 303u64)
+            let h5 = tree_hash(hx, hz, seed + 404u64)
+            let x = cx + (h1 - 0.5) * step * 0.7
+            let z = cz + (h2 - 0.5) * step * 0.7
+            if h3 >= tree_accept(tile, x, z, seed) {
+                continue
+            }
+            let biome = tree_tile_field(tile, 0u64, x, z)
+                .to_u64()
+            let slope = tree_slope(tile, x, z)
+            let kind = if h5 < tree_birch_share(biome,
+                slope) { 1u64 } else { 0u64 }
+            let height = if kind == 0u64 {
+                11.0 + h4 * 8.0
+            } else { 8.0 + h4 * 5.5 }
+            let canopy = if kind == 0u64 {
+                1.9 + h2 * 1.1
+            } else { 1.8 + h2 * 1.2 }
+            out.push(TreeInstance {
+                pos: v3(x, tile_sample(tile, x, z) - 0.15, z),
+                height: height,
+                yaw: h1 * 6.283185307179586,
+                canopy: canopy,
+                phase: h4,
+                tint: h5,
+                kind: kind,
+            })
+        }
+    }
+    // Slot cap by hash priority (lowest phase wins).
+    let cap = tree_slot_cap(tier)
+    if out.len() > cap {
+        out.sort_by_key(|t: TreeInstance| -> u64 {
+            (t.phase * 1000000.0).to_u64()
+        })
+        let kept = Vec.new<TreeInstance>()
+        for i in 0..cap { kept.push(out[i]) }
+        return kept
+    }
+    out
+}
+
+// Whole disc around centre (bench/self-test): union of
+// world tiles in range, capped by hash priority. Play
+// uses TreeField below (incremental, budgeted).
+pub fn tree_place(tile: TerrainTile, centre: V3,
+    tier: u64, seed: u64) -> Vec<TreeInstance> {
+    let out = Vec.new<TreeInstance>()
+    if tier >= 99u64 { return out }
+    let radius = tree_radius(tier)
+    let tx0 = ((centre.x - radius) / TREE_TILE_M).floor()
+        .to_i64()
+    let tx1 = ((centre.x + radius) / TREE_TILE_M).floor()
+        .to_i64()
+    let tz0 = ((centre.z - radius) / TREE_TILE_M).floor()
+        .to_i64()
+    let tz1 = ((centre.z + radius) / TREE_TILE_M).floor()
+        .to_i64()
+    let tx = tx0
+    while tx <= tx1 {
+        let tz = tz0
+        while tz <= tz1 {
+            let cx = (tx.to_f64() + 0.5) * TREE_TILE_M
+            let cz = (tz.to_f64() + 0.5) * TREE_TILE_M
+            let dx = cx - centre.x
+            let dz = cz - centre.z
+            if dx * dx + dz * dz
+                < (radius + 16.0) * (radius + 16.0) {
+                for t in tree_place_tile(tile, tx, tz,
+                    tier, seed) {
+                    out.push(t)
+                }
+            }
+            tz = tz + 1i64
+        }
+        tx = tx + 1i64
+    }
+    let cap = tree_cap(tier)
+    if out.len() > cap {
+        out.sort_by_key(|t: TreeInstance| -> u64 {
+            (t.phase * 1000000.0).to_u64()
+        })
+        let kept = Vec.new<TreeInstance>()
+        for i in 0..cap { kept.push(out[i]) }
+        return kept
+    }
+    out
+}
+
+// Kind + LOD census of a placed field around centre:
+// bench prints it so LOD mix is a number, not a claim.
+pub fn tree_census(field: Vec<TreeInstance>, centre: V3)
+    -> (u64, u64, u64, u64, u64) {
+    let pine: u64 = 0
+    let birch: u64 = 0
+    let full: u64 = 0
+    let card: u64 = 0
+    let imp: u64 = 0
+    for t in field {
+        if t.kind == 0u64 { pine = pine + 1u64 }
+        else { birch = birch + 1u64 }
+        let dx = t.pos.x - centre.x
+        let dz = t.pos.z - centre.z
+        let d = (dx * dx + dz * dz).sqrt()
+        let (wf, wc, _wi) = tree_lod_weights(d)
+        if wf >= 0.5 { full = full + 1u64 }
+        else if wc >= 0.5 { card = card + 1u64 }
+        else { imp = imp + 1u64 }
+    }
+    (pine, birch, full, card, imp)
+}
+
+// ---- incremental field (play) ---------------------------------
+pub struct TreeUpload {
+    pub slot: u64
+    pub packed: Vec<u8>
+    pub count: u64
+}
+
+@derive(Copy)
+struct TreeWant {
+    key: u64
+    tx: i64
+    tz: i64
+}
+
+pub struct TreeField {
+    pub tier: u64
+    pub seed: u64
+    slot_tx: Vec<i64>
+    slot_tz: Vec<i64>
+    pub slot_count: Vec<u64>
+    slot_used: Vec<bool>
+    centre_tx: i64
+    centre_tz: i64
+    started: bool
+    pub recentres: u64
+    pub tiles_placed: u64
+    pub upload_bytes: u64
+    pub pending: u64
+}
+
+pub fn tree_field_new(tier: u64, seed: u64) -> TreeField {
+    let pool = if tier >= 99u64 { 0u64 }
+        else { tree_pool_slots(tier) }
+    let f = TreeField {
+        tier: tier, seed: seed,
+        slot_tx: Vec.new<i64>(), slot_tz: Vec.new<i64>(),
+        slot_count: Vec.new<u64>(),
+        slot_used: Vec.new<bool>(),
+        centre_tx: 0i64, centre_tz: 0i64, started: false,
+        recentres: 0u64, tiles_placed: 0u64,
+        upload_bytes: 0u64, pending: 0u64,
+    }
+    for _i in 0..pool {
+        f.slot_tx.push(0i64)
+        f.slot_tz.push(0i64)
+        f.slot_count.push(0u64)
+        f.slot_used.push(false)
+    }
+    f
+}
+
+pub fn tree_field_total(f: TreeField) -> u64 {
+    let total: u64 = 0
+    for c in f.slot_count { total = total + c }
+    total
+}
+
+fn tree_tile_wanted(f: TreeField, px: f64, pz: f64,
+    tx: i64, tz: i64) -> bool {
+    let radius = tree_radius(f.tier) + 16.0
+    let cx = (tx.to_f64() + 0.5) * TREE_TILE_M
+    let cz = (tz.to_f64() + 0.5) * TREE_TILE_M
+    let dx = cx - px
+    let dz = cz - pz
+    dx * dx + dz * dz < radius * radius
+}
+
+// Advance toward covering the disc around (px,pz):
+// evict out-of-disc slots, place missing tiles nearest
+// first until the candidate budget runs out (always at
+// least one tile when budget > 0). Initial fill passes
+// a huge budget (loading screen).
+pub fn tree_field_update(mut f: TreeField,
+    tile: TerrainTile, px: f64, pz: f64,
+    budget_candidates: u64) -> Vec<TreeUpload> {
+    let uploads = Vec.new<TreeUpload>()
+    if f.tier >= 99u64 { return uploads }
+    let ctx = (px / TREE_TILE_M).floor().to_i64()
+    let ctz = (pz / TREE_TILE_M).floor().to_i64()
+    if f.started && (ctx != f.centre_tx
+        || ctz != f.centre_tz) {
+        f.recentres = f.recentres + 1u64
+    }
+    f.centre_tx = ctx
+    f.centre_tz = ctz
+    f.started = true
+    for slot in 0..f.slot_used.len() {
+        if f.slot_used[slot] && !tree_tile_wanted(f, px, pz,
+            f.slot_tx[slot], f.slot_tz[slot]) {
+            f.slot_used[slot] = false
+            f.slot_count[slot] = 0u64
+        }
+    }
+    let radius = tree_radius(f.tier) + 16.0
+    let tx0 = ((px - radius) / TREE_TILE_M).floor().to_i64()
+    let tx1 = ((px + radius) / TREE_TILE_M).floor().to_i64()
+    let tz0 = ((pz - radius) / TREE_TILE_M).floor().to_i64()
+    let tz1 = ((pz + radius) / TREE_TILE_M).floor().to_i64()
+    let wants = Vec.new<TreeWant>()
+    let tx = tx0
+    while tx <= tx1 {
+        let tz = tz0
+        while tz <= tz1 {
+            if tree_tile_wanted(f, px, pz, tx, tz) {
+                let present = false
+                for slot in 0..f.slot_used.len() {
+                    if f.slot_used[slot]
+                        && f.slot_tx[slot] == tx
+                        && f.slot_tz[slot] == tz {
+                        present = true
+                        break
+                    }
+                }
+                if !present {
+                    let cx = (tx.to_f64() + 0.5)
+                        * TREE_TILE_M
+                    let cz = (tz.to_f64() + 0.5)
+                        * TREE_TILE_M
+                    let dx = cx - px
+                    let dz = cz - pz
+                    wants.push(TreeWant {
+                        key: (dx * dx + dz * dz).to_u64(),
+                        tx: tx, tz: tz,
+                    })
+                }
+            }
+            tz = tz + 1i64
+        }
+        tx = tx + 1i64
+    }
+    wants.sort_by_key(|w: TreeWant| -> u64 { w.key })
+    let per_tile = tree_tile_candidates(f.tier)
+    let spent: u64 = 0
+    for want in wants {
+        if spent > 0u64
+            && spent + per_tile > budget_candidates {
+            break
+        }
+        let free: u64 = 18446744073709551615u64
+        for slot in 0..f.slot_used.len() {
+            if !f.slot_used[slot] { free = slot; break }
+        }
+        if free >= f.slot_used.len() { break }
+        let placed = tree_place_tile(tile, want.tx,
+            want.tz, f.tier, f.seed)
+        let packed = tree_pack(placed)
+        f.slot_used[free] = true
+        f.slot_tx[free] = want.tx
+        f.slot_tz[free] = want.tz
+        f.slot_count[free] = placed.len()
+        f.tiles_placed = f.tiles_placed + 1u64
+        f.upload_bytes = f.upload_bytes + packed.len()
+        uploads.push(TreeUpload {
+            slot: free, packed: packed,
+            count: placed.len(),
+        })
+        spent = spent + per_tile
+    }
+    f.pending = if wants.len() > uploads.len() {
+        wants.len() - uploads.len()
+    } else { 0u64 }
+    uploads
+}
+
+// Pack 32 B/instance: pos.xyz+height, yaw/canopy/phase,
+// kind+tint. Variant derives from phase in shader.
+pub fn tree_pack(field: Vec<TreeInstance>) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(
+        field.len() * TREE_INSTANCE_BYTES)
+    for t in field {
+        gpu_push_f32(mut out, t.pos.x)
+        gpu_push_f32(mut out, t.pos.y)
+        gpu_push_f32(mut out, t.pos.z)
+        gpu_push_f32(mut out, t.height)
+        gpu_push_f32(mut out, t.yaw)
+        gpu_push_f32(mut out, t.canopy)
+        gpu_push_f32(mut out, t.phase)
+        gpu_push_f32(mut out, t.kind.to_f64() + t.tint)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// ---- wind sway (CPU parity) -----------------------------------
+// Gust field + per-tree phase; bend ~ height01^2 scaled
+// by tree height, root pinned. Same maths in WGSL.
+pub fn tree_wind_offset(pos: V3, phase: f64, height01: f64,
+    height: f64, time: f64, wind: V3) -> V3 {
+    let gust = 0.6 + 0.4
+        * (time * 0.9 + pos.x * 0.03 + pos.z * 0.02).sin()
+    let sway = (time * 1.3 + phase * 6.283185307179586
+        + pos.x * 0.10 + pos.z * 0.07).sin()
+    let bend = height01 * height01 * (height / 12.0)
+        * (0.05 + 0.13 * gust) * (0.7 + 0.3 * sway)
+    v3(wind.x * bend, -0.25 * bend * bend.abs(),
+        wind.z * bend)
+}
+
+// ---- WGSL ------------------------------------------------------
+// Uniforms: view_proj, cam_pos+time, wind+strength,
+// sun_dir+ambient, misc radius/count/slot_cap.
+// Instance storage read-only; cs_cull compacts visible
+// instances into indirect args. Fragment alpha-tests
+// card/impostor silhouettes + LOD dither; no blending.
+pub const TREE_WGSL_HEAD: str = "
+struct TreeUniforms {
+    view_proj: mat4x4<f32>,
+    cam_pos: vec4<f32>,
+    wind: vec4<f32>,
+    sun: vec4<f32>,
+    misc: vec4<f32>,
+};
+@group(0) @binding(0) var<uniform> tu: TreeUniforms;
+@group(0) @binding(1) var<storage, read> instances: array<vec4<f32>>;
+"
+pub const TREE_WGSL_MAIN: str = "struct TreeOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) shade: vec3<f32>,
+    @location(1) uv: vec2<f32>,
+    @location(2) misc: vec4<f32>,
+};
+
+@vertex
+fn vs_tree(@builtin(vertex_index) vi: u32,
+    @builtin(instance_index) ii: u32) -> TreeOut {
+    let slot = visible[ii];
+    let a = instances[slot * 2u];
+    let b = instances[slot * 2u + 1u];
+    let root = a.xyz;
+    let height = a.w;
+    let yaw = b.x;
+    let canopy = b.y;
+    let phase = b.z;
+    let kind = floor(b.w);
+    let tint = fract(b.w);
+    let variant = min(floor(fract(phase * 7.31) * 3.0), 2.0);
+    let dist0 = distance(root.xz, tu.cam_pos.xz);
+    // LOD weights (CPU parity tree_lod_weights) + rim fade.
+    let w_full = 1.0 - smoothstep(70.0, 95.0, dist0);
+    let w_imp = smoothstep(170.0, 210.0, dist0);
+    let w_card = clamp(1.0 - w_full - w_imp, 0.0, 1.0);
+    let fade = 1.0 - smoothstep(tu.misc.x * 0.93,
+        tu.misc.x, dist0);
+    // Part: 0 trunk, 1 canopy, 2 card, 3 impostor.
+    var part = 1.0;
+    var weight = w_full;
+    if (vi < 18u) { part = 0.0; }
+    else if (vi >= 120u) { part = 3.0; weight = w_imp; }
+    else if (vi >= 108u) { part = 2.0; weight = w_card; }
+    weight = weight * fade;
+    let lean_dir = vec2<f32>(cos(yaw), sin(yaw));
+    let lean = (variant - 1.0) * 0.035 * height;
+    let trunk_h = height * select(0.38, 0.52, kind > 0.5);
+    var world = root;
+    var normal = vec3<f32>(0.0, 1.0, 0.0);
+    var uv = vec2<f32>(0.0, 0.0);
+    var live = weight > 0.001;
+    if (part < 0.5) {
+        // 3-sided tapered trunk prism, 18 verts.
+        let side = f32(vi / 6u);
+        let k = vi % 6u;
+        let offs = array<f32, 6>(0.0, 1.0, 0.0, 1.0, 1.0, 0.0);
+        let ups = array<f32, 6>(0.0, 0.0, 1.0, 0.0, 1.0, 1.0);
+        let ang = yaw + (side + offs[k]) * 2.0943951;
+        let up01 = ups[k];
+        let thick = select(1.0, 0.62, kind > 0.5)
+            * height / 12.0;
+        let r = mix(0.34, 0.14, up01) * thick;
+        let radial = vec2<f32>(cos(ang), sin(ang));
+        world = root + vec3<f32>(radial.x * r
+            + lean_dir.x * lean * up01 * up01,
+            up01 * trunk_h,
+            radial.y * r
+            + lean_dir.y * lean * up01 * up01);
+        normal = normalize(vec3<f32>(radial.x, 0.25,
+            radial.y));
+        uv = vec2<f32>(fract(ang / 6.2831853), up01);
+    } else if (part < 1.5 && kind < 0.5) {
+        // Pine: 3..5 cone tiers, 5 sides, 15 verts/tier.
+        let ci = vi - 18u;
+        let tier = ci / 15u;
+        let tiers = 3.0 + variant;
+        if (f32(tier) >= tiers) { live = false; }
+        let k = ci % 15u;
+        let side = f32(k / 3u);
+        let corner = k % 3u;
+        let t01 = f32(tier) / tiers;
+        let base_y = height * (0.28 + 0.55 * t01);
+        let apex_y = height * (0.44 + 0.56
+            * (t01 + 1.0 / tiers));
+        let tier_r = canopy * (1.08 - 0.74 * t01)
+            * (0.92 + 0.08 * variant);
+        let ang = yaw + (side + f32(corner % 2u))
+            * 1.2566371 + t01 * 0.6;
+        let radial = vec2<f32>(cos(ang), sin(ang));
+        if (corner == 2u) {
+            world = root + vec3<f32>(
+                lean_dir.x * lean * 0.8, apex_y,
+                lean_dir.y * lean * 0.8);
+            normal = vec3<f32>(0.0, 1.0, 0.0);
+            uv = vec2<f32>(0.5, apex_y / height);
+        } else {
+            world = root + vec3<f32>(radial.x * tier_r
+                + lean_dir.x * lean * t01,
+                base_y,
+                radial.y * tier_r
+                + lean_dir.y * lean * t01);
+            normal = normalize(vec3<f32>(radial.x, 0.55,
+                radial.y));
+            uv = vec2<f32>(fract(ang / 6.2831853),
+                base_y / height);
+        }
+    } else if (part < 1.5) {
+        // Birch: 2..3 canopy blobs (5-sided bipyramids),
+        // 30 verts/blob. Offsets lean with variant.
+        let ci = vi - 18u;
+        let blob = ci / 30u;
+        let blobs = select(2.0, 3.0, variant > 0.5);
+        if (f32(blob) >= blobs) { live = false; }
+        let k = ci % 30u;
+        let side = f32(k / 6u);
+        let corner = k % 6u;
+        var centre = vec3<f32>(lean_dir.x * lean * 0.5,
+            height * 0.74, lean_dir.y * lean * 0.5);
+        var blob_r = canopy;
+        if (blob == 1u) {
+            let d = vec2<f32>(cos(yaw + 2.1),
+                sin(yaw + 2.1));
+            centre = vec3<f32>(d.x * canopy * 0.45,
+                height * 0.87, d.y * canopy * 0.45);
+            blob_r = canopy * 0.72;
+        } else if (blob == 2u) {
+            let d = vec2<f32>(cos(yaw - 1.7),
+                sin(yaw - 1.7));
+            centre = vec3<f32>(d.x * canopy * 0.52,
+                height * (0.62 + 0.05 * variant),
+                d.y * canopy * 0.52);
+            blob_r = canopy * 0.66;
+        }
+        // corner: 0 top, 1/2 ring, 3 ring, 4 bottom, 5 ring
+        let ring_off = array<f32, 6>(0.0, 0.0, 1.0,
+            0.0, 0.0, 1.0);
+        let ang = yaw + (side + ring_off[corner])
+            * 1.2566371;
+        let radial = vec2<f32>(cos(ang), sin(ang));
+        if (corner == 0u) {
+            world = root + centre
+                + vec3<f32>(0.0, blob_r * 0.62, 0.0);
+            normal = vec3<f32>(0.0, 1.0, 0.0);
+            uv = vec2<f32>(0.5, (centre.y + blob_r)
+                / height);
+        } else if (corner == 4u) {
+            world = root + centre
+                - vec3<f32>(0.0, blob_r * 0.58, 0.0);
+            normal = vec3<f32>(0.0, -1.0, 0.0);
+            uv = vec2<f32>(0.5, centre.y / height);
+        } else {
+            world = root + centre + vec3<f32>(
+                radial.x * blob_r, 0.0,
+                radial.y * blob_r);
+            normal = normalize(vec3<f32>(radial.x, 0.35,
+                radial.y));
+            uv = vec2<f32>(fract(ang / 6.2831853),
+                centre.y / height);
+        }
+    } else {
+        // Card cross (2 quads) / impostor billboard quad.
+        let k = (vi - select(108u, 120u, part > 2.5)) % 6u;
+        let xs = array<f32, 6>(-1.0, 1.0, -1.0,
+            1.0, 1.0, -1.0);
+        let ys = array<f32, 6>(0.0, 0.0, 1.0,
+            0.0, 1.0, 1.0);
+        var across = vec2<f32>(1.0, 0.0);
+        if (part > 2.5) {
+            let fwd = normalize(root.xz - tu.cam_pos.xz
+                + vec2<f32>(0.001, 0.0));
+            across = vec2<f32>(-fwd.y, fwd.x);
+        } else {
+            let quad = f32((vi - 108u) / 6u);
+            let ang = yaw + quad * 1.5707963;
+            let dir = vec2<f32>(cos(ang), sin(ang));
+            across = vec2<f32>(-dir.y, dir.x);
+        }
+        world = root + vec3<f32>(
+            across.x * xs[k] * canopy * 1.18,
+            ys[k] * height,
+            across.y * xs[k] * canopy * 1.18);
+        normal = vec3<f32>(0.0, 0.6, 0.0);
+        uv = vec2<f32>(xs[k], ys[k]);
+    }
+    if (!live) { world = root; }
+    // Wind sway: gust + phase, root pinned (h01^2).
+    let h01 = clamp((world.y - root.y) / height, 0.0, 1.0);
+    let time = tu.cam_pos.w;
+    let gust = 0.6 + 0.4 * sin(time * 0.9
+        + root.x * 0.03 + root.z * 0.02);
+    let sway = sin(time * 1.3 + phase * 6.2831853
+        + root.x * 0.10 + root.z * 0.07);
+    let bend = h01 * h01 * (height / 12.0)
+        * (0.05 + 0.13 * gust) * (0.7 + 0.3 * sway)
+        * tu.wind.w;
+    world += vec3<f32>(tu.wind.x * bend,
+        -0.25 * bend * abs(bend), tu.wind.z * bend);
+    // Birch canopy flutter: small, fast, canopy only.
+    if (kind > 0.5 && part > 0.5 && part < 1.5) {
+        let fl = sin(time * 3.1 + phase * 40.0
+            + uv.y * 9.0) * 0.035 * h01 * tu.wind.w;
+        world += vec3<f32>(-tu.wind.z * fl, fl * 0.4,
+            tu.wind.x * fl);
+    }
+    var out: TreeOut;
+    out.pos = tu.view_proj * vec4<f32>(world, 1.0);
+    // Colour: species palette x sun wrap x canopy AO.
+    var base = vec3<f32>(0.23, 0.15, 0.09);
+    if (part < 0.5) {
+        base = select(vec3<f32>(0.23, 0.15, 0.09),
+            vec3<f32>(0.82, 0.80, 0.74), kind > 0.5);
+    } else if (kind < 0.5) {
+        base = mix(vec3<f32>(0.045, 0.15, 0.065),
+            vec3<f32>(0.13, 0.32, 0.12), tint);
+    } else {
+        base = mix(vec3<f32>(0.20, 0.42, 0.13),
+            vec3<f32>(0.45, 0.58, 0.18), tint);
+    }
+    let sun_wrap = 0.42 + 0.58
+        * max(dot(normal, normalize(tu.sun.xyz)), 0.0);
+    let ao = select(1.0, 0.45 + 0.55 * h01,
+        part > 0.5 && part < 1.5);
+    // Cards/impostors haze slightly toward sky blue.
+    let haze = select(0.0, 0.16, part > 1.5);
+    out.shade = mix(base * sun_wrap * ao
+        * (0.75 + 0.5 * tu.sun.w),
+        vec3<f32>(0.45, 0.55, 0.65), haze);
+    out.uv = uv;
+    out.misc = vec4<f32>(kind, part, weight, tint);
+    return out;
+}
+
+@fragment
+fn fs_tree(v: TreeOut) -> @location(0) vec4<f32> {
+    // Screen-door LOD crossfade + rim fade.
+    let h = fract(sin(dot(floor(v.pos.xy),
+        vec2<f32>(12.9898, 78.233))) * 43758.5453);
+    if (h > v.misc.z) { discard; }
+    let kind = v.misc.x;
+    let part = v.misc.y;
+    var shade = v.shade;
+    if (part > 1.5) {
+        // Card/impostor silhouette, alpha-test only.
+        let x = abs(v.uv.x);
+        let y = v.uv.y;
+        var inside = false;
+        var trunk = false;
+        if (kind < 0.5) {
+            // Pine: trunk + tiered triangle canopy.
+            trunk = x < 0.045 && y < 0.34;
+            let tier = fract(y * 4.0);
+            let w = max(1.0 - y, 0.0) * 0.98
+                * (0.72 + 0.28 * tier)
+                + sin(y * 90.0) * 0.025;
+            inside = trunk || (y > 0.24 && x < w);
+        } else {
+            // Birch: pale trunk + offset canopy ellipses.
+            trunk = x < 0.035 && y < 0.62;
+            let e1 = (x / 0.74) * (x / 0.74)
+                + ((y - 0.72) / 0.34) * ((y - 0.72) / 0.34);
+            let dx2 = abs(v.uv.x - 0.38);
+            let e2 = (dx2 / 0.55) * (dx2 / 0.55)
+                + ((y - 0.87) / 0.20) * ((y - 0.87) / 0.20);
+            let rag = sin(v.uv.x * 34.0 + y * 47.0) * 0.05;
+            inside = trunk || e1 < 1.0 + rag
+                || e2 < 1.0 + rag;
+        }
+        if (!inside) { discard; }
+        if (trunk) {
+            shade = select(vec3<f32>(0.20, 0.13, 0.08),
+                vec3<f32>(0.78, 0.76, 0.70), kind > 0.5)
+                * (0.75 + 0.5 * tu.sun.w);
+        }
+    } else if (part < 0.5 && kind > 0.5) {
+        // Birch bark: dark bands + lichen speckle.
+        let band = sin(v.uv.y * 46.0
+            + sin(v.uv.x * 25.0) * 2.0);
+        if (band > 0.72) { shade = shade * 0.35; }
+    } else if (part > 0.5) {
+        // Needle/leaf speckle so cones/blobs are not flat.
+        let sp = sin(v.uv.x * 90.0 + v.uv.y * 70.0)
+            * sin(v.uv.x * 37.0 - v.uv.y * 53.0);
+        shade = shade * (0.82 + 0.18 * sp);
+    }
+    return vec4<f32>(shade, 1.0);
+}
+
+"
+pub const TREE_WGSL_CULL: str = "@compute @workgroup_size(64)
+fn cs_tree_cull(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = gid.x;
+    if (i >= u32(tu.misc.y)) { return; }
+    let cap = u32(tu.misc.z);
+    if (cap > 0u) {
+        if (i % cap >= counts[i / cap]) { return; }
+    }
+    let a = instances[i * 2u];
+    let root = a.xyz;
+    let height = a.w;
+    let canopy = instances[i * 2u + 1u].y;
+    let dist_c = distance(root.xz, tu.cam_pos.xz);
+    if (dist_c > tu.misc.x) { return; }
+    // Bounding-sphere frustum test (tall trees must not
+    // cull on root position alone, grass-style).
+    let centre = root + vec3<f32>(0.0, height * 0.5, 0.0);
+    let bound = max(canopy * 1.35, height * 0.55);
+    let clip = tu.view_proj * vec4<f32>(centre, 1.0);
+    if (clip.w < -bound) { return; }
+    if (clip.w > 0.001) {
+        let ndc = clip.xy / clip.w;
+        let rx = bound * abs(tu.view_proj[0][0]) / clip.w;
+        let ry = bound * abs(tu.view_proj[1][1]) / clip.w;
+        if (abs(ndc.x) > 1.0 + rx
+            || abs(ndc.y) > 1.0 + ry) { return; }
+    }
+    let slot = atomicAdd(&args[1], 1u);
+    visible[slot] = i;
+}
+"
+
+// Compute module: visible/args read_write, compute only.
+// Render module: visible READ-ONLY in vertex (writable
+// storage in vertex needs VERTEX_WRITABLE_STORAGE, the
+// R9 validation trap grass already paid for).
+pub fn tree_wgsl_compute() -> str {
+    "${TREE_WGSL_HEAD}@group(0) @binding(2) var<storage, read_write> visible: array<u32>;\n@group(0) @binding(3) var<storage, read_write> args: array<atomic<u32>, 4>;\n@group(0) @binding(4) var<storage, read> counts: array<u32>;\n\n${TREE_WGSL_MAIN}${TREE_WGSL_CULL}"
+}
+pub fn tree_wgsl_render() -> str {
+    "${TREE_WGSL_HEAD}@group(0) @binding(2) var<storage, read> visible: array<u32>;\n\n${TREE_WGSL_MAIN}"
+}
+pub fn tree_wgsl() -> str {
+    "${TREE_WGSL_HEAD}@group(0) @binding(2) var<storage, read_write> visible: array<u32>;\n@group(0) @binding(3) var<storage, read_write> args: array<atomic<u32>, 4>;\n@group(0) @binding(4) var<storage, read> counts: array<u32>;\n\n${TREE_WGSL_MAIN}${TREE_WGSL_CULL}"
+}
+
+fn tree_push_u32(mut out: std.bytes.Bytes, x: u64) {
+    out.push_u32_le(x.to_u32())
+}
+
+// ---- GPU bench -------------------------------------------------
+pub struct TreeBench {
+    pub adapter: str
+    pub instances: u64
+    pub visible: u64
+    pub tris_max: u64
+    pub pine: u64
+    pub birch: u64
+    pub lod_full: u64
+    pub lod_card: u64
+    pub lod_imp: u64
+    pub frame_ms: f64
+    pub encode_ms: f64
+    pub wait_ms: f64
+    pub setup_ms: f64
+    pub place_ms: f64
+    pub gpu_error: str
+    pub png: Vec<u8>
+}
+
+pub fn tree_uniform_bytes(view_proj: Mat4, eye: V3, time: f64,
+    radius: f64, count: u64, slot_cap: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    for i in 0..16u64 { gpu_push_f32(mut out, view_proj.m[i]) }
+    let rows: [[f64]] = [
+        [eye.x, eye.y, eye.z, time],
+        [0.8, 0.0, 0.35, 1.0],          // wind dir + strength
+        [0.45, 0.72, 0.35, 0.6],        // sun + ambient
+        [radius, count.to_f64(), slot_cap.to_f64(), 0.0],
+    ]
+    for row in rows {
+        for v in row { gpu_push_f32(mut out, v) }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// Offscreen instanced trees: compute cull -> indirect
+// draw, MSAA off (bench isolates tree cost; play MSAA
+// is scene-wide). Last frame read back to PNG so the
+// bench is also the screenshot proof.
+pub fn tree_bench_gpu(tile: TerrainTile, centre: V3,
+    tier: u64, frames: u64, w: u64, h: u64) -> TreeBench
+    needs { bgpu.Gpu, std.Log, std.sys.Env }
+    fails { bgpu.Error } {
+    let t_setup = std.perf.now_ns()
+    let t_place = std.perf.now_ns()
+    let field = tree_place(tile, centre, tier, 4242u64)
+    let place_ms = (std.perf.now_ns() - t_place).to_f64()
+        / 1000000.0
+    let count = field.len()
+    let (pine, birch, lod_full, lod_card, lod_imp) =
+        tree_census(field, centre)
+    let instance = bgpu.Instance.from_env()
+    defer instance.close()
+    let adapter = instance.request_adapter()?
+    defer adapter.close()
+    let label = adapter_label(adapter.get_info())
+    let device = adapter.request_device(
+        required_features: gpu_wanted_features(adapter),
+        required_limits: bgpu_types.Limits.downlevel_defaults()
+            .using_resolution(adapter.limits()))?
+    defer device.close()
+    device.keep_errors()
+    let eye = v3(centre.x + 16.0, centre.y + 4.0,
+        centre.z + 30.0)
+    let view_proj = mat_mul(
+        mat_perspective(55.0, w.to_f64() / h.to_f64(),
+            0.1, 900.0),
+        mat_look_at(eye, v3(centre.x, centre.y + 6.0,
+            centre.z - 60.0), v3(0.0, 1.0, 0.0)))
+    let radius = tree_radius(tier)
+    let inst_buffer = device.create_buffer_init(
+        label: "tree instances",
+        contents: tree_pack(field),
+        usage: bgpu_types.BufferUsages.STORAGE)
+    let visible_buffer = device.create_buffer(
+        size: std.num.max(count, 1u64) * 4u64,
+        usage: bgpu_types.BufferUsages.STORAGE)
+    let args_buffer = device.create_buffer(size: 16u64,
+        usage: bgpu_types.BufferUsages.STORAGE
+            | bgpu_types.BufferUsages.INDIRECT
+            | bgpu_types.BufferUsages.COPY_DST
+            | bgpu_types.BufferUsages.COPY_SRC)
+    let uniform_buffer = device.create_buffer(size: 128u64,
+        usage: bgpu_types.BufferUsages.UNIFORM
+            | bgpu_types.BufferUsages.COPY_DST)
+    let counts_bytes = std.bytes.Bytes.with_capacity(4u64)
+    tree_push_u32(mut counts_bytes, count)
+    let counts_buffer = device.create_buffer_init(
+        label: "tree counts",
+        contents: std.bytes.Bytes.into_vec(move counts_bytes),
+        usage: bgpu_types.BufferUsages.STORAGE)
+    let size = bgpu_types.Extent3d { width: w.to_u32(),
+        height: h.to_u32(), depth_or_array_layers: 1 }
+    let target = device.create_texture(label: "tree target",
+        size: size, format: bgpu_types.TextureFormat.Rgba8Unorm,
+        usage: bgpu_types.TextureUsages.RENDER_ATTACHMENT
+            | bgpu_types.TextureUsages.COPY_SRC)
+    let target_view = device.create_view(target)
+    let depth_tex = device.create_texture(
+        label: "tree depth", size: size,
+        format: bgpu_types.TextureFormat.Depth32Float,
+        usage: bgpu_types.TextureUsages.RENDER_ATTACHMENT)
+    let depth_view = device.create_view(depth_tex)
+    let layout = device.create_bind_group_layout(entries: [
+        bgpu_types.BindGroupLayoutEntry { binding: 0u32,
+            visibility: bgpu_types.ShaderStages.COMPUTE,
+            ty: .Buffer { ty: .Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: .Some(128u64) } },
+        bgpu_types.BindGroupLayoutEntry { binding: 1u32,
+            visibility: bgpu_types.ShaderStages.COMPUTE,
+            ty: .Buffer { ty: .Storage { read_only: true },
+                has_dynamic_offset: false,
+                min_binding_size: .Some(32u64) } },
+        bgpu_types.BindGroupLayoutEntry { binding: 2u32,
+            visibility: bgpu_types.ShaderStages.COMPUTE,
+            ty: .Buffer { ty: .Storage { read_only: false },
+                has_dynamic_offset: false,
+                min_binding_size: .Some(4u64) } },
+        bgpu_types.BindGroupLayoutEntry { binding: 3u32,
+            visibility: bgpu_types.ShaderStages.COMPUTE,
+            ty: .Buffer { ty: .Storage { read_only: false },
+                has_dynamic_offset: false,
+                min_binding_size: .Some(16u64) } },
+        bgpu_types.BindGroupLayoutEntry { binding: 4u32,
+            visibility: bgpu_types.ShaderStages.COMPUTE,
+            ty: .Buffer { ty: .Storage { read_only: true },
+                has_dynamic_offset: false,
+                min_binding_size: .Some(4u64) } },
+    ])
+    let group = device.create_bind_group(layout: layout,
+        entries: [
+        bgpu.BindGroupEntry { binding: 0u32,
+            resource: .Buffer(bgpu.BufferBinding {
+                buffer: uniform_buffer,
+                size: .Some(128u64) }) },
+        bgpu.BindGroupEntry { binding: 1u32,
+            resource: .Buffer(bgpu.BufferBinding {
+                buffer: inst_buffer, size: .None }) },
+        bgpu.BindGroupEntry { binding: 2u32,
+            resource: .Buffer(bgpu.BufferBinding {
+                buffer: visible_buffer, size: .None }) },
+        bgpu.BindGroupEntry { binding: 3u32,
+            resource: .Buffer(bgpu.BufferBinding {
+                buffer: args_buffer,
+                size: .Some(16u64) }) },
+        bgpu.BindGroupEntry { binding: 4u32,
+            resource: .Buffer(bgpu.BufferBinding {
+                buffer: counts_buffer, size: .None }) },
+    ])
+    // Render group excludes args binding 3: storage-bound +
+    // indirect draw of same buffer in one render pass is
+    // a usage conflict (grass paid for this lesson).
+    let render_layout = device.create_bind_group_layout(entries: [
+        bgpu_types.BindGroupLayoutEntry { binding: 0u32,
+            visibility: bgpu_types.ShaderStages.VERTEX
+                | bgpu_types.ShaderStages.FRAGMENT,
+            ty: .Buffer { ty: .Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: .Some(128u64) } },
+        bgpu_types.BindGroupLayoutEntry { binding: 1u32,
+            visibility: bgpu_types.ShaderStages.VERTEX,
+            ty: .Buffer { ty: .Storage { read_only: true },
+                has_dynamic_offset: false,
+                min_binding_size: .Some(32u64) } },
+        bgpu_types.BindGroupLayoutEntry { binding: 2u32,
+            visibility: bgpu_types.ShaderStages.VERTEX,
+            ty: .Buffer { ty: .Storage { read_only: true },
+                has_dynamic_offset: false,
+                min_binding_size: .Some(4u64) } },
+    ])
+    let render_group = device.create_bind_group(
+        layout: render_layout,
+        entries: [
+        bgpu.BindGroupEntry { binding: 0u32,
+            resource: .Buffer(bgpu.BufferBinding {
+                buffer: uniform_buffer,
+                size: .Some(128u64) }) },
+        bgpu.BindGroupEntry { binding: 1u32,
+            resource: .Buffer(bgpu.BufferBinding {
+                buffer: inst_buffer, size: .None }) },
+        bgpu.BindGroupEntry { binding: 2u32,
+            resource: .Buffer(bgpu.BufferBinding {
+                buffer: visible_buffer, size: .None }) },
+    ])
+    let pipe_layout = device.create_pipeline_layout(
+        bind_group_layouts: [.Some(layout)])
+    let render_pipe_layout = device.create_pipeline_layout(
+        bind_group_layouts: [.Some(render_layout)])
+    let module = device.create_shader_module(
+        source: .Wgsl(tree_wgsl_compute()))
+    let render_module = device.create_shader_module(
+        source: .Wgsl(tree_wgsl_render()))
+    let compilation = device.get_compilation_info(module)
+    for message in compilation.messages {
+        if message.message_type is .Error {
+            fail bgpu.Error { kind: .Validation,
+                message: "tree shader: ${message.message}" }
+        }
+    }
+    let compilation_r = device.get_compilation_info(
+        render_module)
+    for message in compilation_r.messages {
+        if message.message_type is .Error {
+            fail bgpu.Error { kind: .Validation,
+                message: "tree shader: ${message.message}" }
+        }
+    }
+    let cull_pipeline = device.create_compute_pipeline(
+        label: "tree cull", layout: .Some(pipe_layout),
+        module: module, entry_point: "cs_tree_cull")
+    let render_pipeline = device.create_render_pipeline(
+        label: "tree main", layout: .Some(render_pipe_layout),
+        vertex: bgpu.VertexState { module: render_module,
+            entry_point: "vs_tree", buffers: [] },
+        fragment: .Some(bgpu.FragmentState {
+            module: render_module,
+            entry_point: "fs_tree",
+            targets: [.Some(bgpu_types.ColorTargetState {
+                format: bgpu_types.TextureFormat.Rgba8Unorm })] }),
+        primitive: bgpu_types.PrimitiveState {
+            cull_mode: .None },
+        depth_stencil: .Some(bgpu_types.DepthStencilState {
+            format: bgpu_types.TextureFormat.Depth32Float,
+            depth_write_enabled: .Some(true),
+            depth_compare: .Some(.Less) }))
+    let setup_ms = (std.perf.now_ns() - t_setup).to_f64()
+        / 1000000.0
+    let timed = if frames > 1u64 { frames - 1u64 }
+        else { 1u64 }
+    let frame_total: f64 = 0.0
+    let encode_total: f64 = 0.0
+    let wait_total: f64 = 0.0
+    for frame_i in 0..frames {
+        let t_frame = std.perf.now_ns()
+        device.write_buffer(uniform_buffer, 0u64,
+            tree_uniform_bytes(view_proj, eye,
+                frame_i.to_f64() / 60.0, radius, count,
+                count))
+        let args = std.bytes.Bytes.with_capacity(16u64)
+        tree_push_u32(mut args, TREE_VERTS)
+        tree_push_u32(mut args, 0u64)
+        tree_push_u32(mut args, 0u64)
+        tree_push_u32(mut args, 0u64)
+        device.write_buffer(args_buffer, 0u64,
+            std.bytes.Bytes.into_vec(move args))
+        let encoder = device.create_command_encoder()
+        let cpass = encoder.begin_compute_pass()
+        cpass.set_pipeline(cull_pipeline)
+        cpass.set_bind_group(0u32, group)
+        cpass.dispatch_workgroups(
+            ((count + 63u64) / 64u64).to_u32())
+        cpass.end(mut encoder)
+        let colour = bgpu.RenderPassColorAttachment {
+            view: target_view,
+            ops: bgpu_types.Operations {
+                load: .Clear(bgpu_types.Color {
+                    r: 0.55, g: 0.68, b: 0.82, a: 1.0 }) } }
+        let pass = encoder.begin_render_pass(
+            color_attachments: [.Some(colour)],
+            depth_stencil_attachment: .Some(
+                bgpu.RenderPassDepthStencilAttachment {
+                    view: depth_view,
+                    depth_ops: .Some(
+                        bgpu_types.Operations {
+                            load: .Clear(1.0) }) }))
+        pass.set_pipeline(render_pipeline)
+        pass.set_bind_group(0u32, render_group)
+        pass.draw_indirect(args_buffer, 0u64)
+        pass.end(mut encoder)
+        let _submitted = device.submit([encoder.finish()])
+        let t_wait = std.perf.now_ns()
+        try { let _status = device.poll()? }
+            catch { _e => () }
+        if frame_i > 0u64 {
+            encode_total = encode_total
+                + (t_wait - t_frame).to_f64() / 1000000.0
+            wait_total = wait_total
+                + (std.perf.now_ns() - t_wait).to_f64()
+                / 1000000.0
+            frame_total = frame_total
+                + (std.perf.now_ns() - t_frame).to_f64()
+                / 1000000.0
+        }
+    }
+    // Last frame to PNG (screenshot proof).
+    let row = (w * 4u64 + 255u64) / 256u64 * 256u64
+    let readback = device.create_buffer(size: row * h,
+        usage: bgpu_types.BufferUsages.COPY_DST
+            | bgpu_types.BufferUsages.MAP_READ)
+    let encoder = device.create_command_encoder()
+    encoder.copy_texture_to_buffer(
+        bgpu_types.TexelCopyTextureInfo { texture: target },
+        bgpu_types.TexelCopyBufferInfo { buffer: readback,
+            layout: bgpu_types.TexelCopyBufferLayout {
+                bytes_per_row: .Some(row.to_u32()) } },
+        size)
+    let _submitted = device.submit([encoder.finish()])
+    let padded = device.read_buffer(readback)?
+    let pixels = Vec.with_capacity<u8>(w * h * 4u64)
+    for y in 0..h {
+        for x in 0..(w * 4u64) {
+            pixels.push(padded[y * row + x])
+        }
+    }
+    let gpu_error = ""
+    for e in device.take_errors() {
+        if gpu_error == "" { gpu_error = e.message.clone() }
+    }
+    let raw = device.download_buffer(args_buffer, 0u64,
+        .Some(16u64))?
+    let visible = cluster_gpu_read_u32(raw, 4u64)
+    TreeBench {
+        adapter: label,
+        instances: count,
+        visible: visible,
+        tris_max: visible * TREE_TRIS_MAX,
+        pine: pine, birch: birch,
+        lod_full: lod_full, lod_card: lod_card,
+        lod_imp: lod_imp,
+        frame_ms: frame_total / timed.to_f64(),
+        encode_ms: encode_total / timed.to_f64(),
+        wait_ms: wait_total / timed.to_f64(),
+        setup_ms: setup_ms,
+        place_ms: place_ms,
+        gpu_error: gpu_error,
+        png: png_rgba(w, h, pixels),
+    }
+}
+
+// ---- self test -------------------------------------------------
+pub fn tree_self_test(tile: TerrainTile, centre: V3)
+    -> (u64, u64, str) {
+    let passed: u64 = 0
+    let failed: u64 = 0
+    let log = ""
+    if tree_tier_parse("off") == 99u64
+        && tree_tier_parse("low") == 0u64
+        && tree_tier_parse("high") == 2u64
+        && tree_tier_label(1u64) == "med"
+        && tree_radius(0u64) < tree_radius(1u64)
+        && tree_radius(1u64) < tree_radius(2u64)
+        && tree_cap(1u64) > 0u64 {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+    // LOD weights: full near, card mid, impostor far,
+    // sum ~1 everywhere (dither crossfade contract).
+    let (f0, _c0, _i0) = tree_lod_weights(10.0)
+    let (_f1, c1, _i1) = tree_lod_weights(120.0)
+    let (_f2, _c2, i2) = tree_lod_weights(300.0)
+    let (fm, cm, im) = tree_lod_weights(82.0)
+    if f0 == 1.0 && c1 == 1.0 && i2 == 1.0
+        && fm > 0.0 && fm < 1.0 && cm > 0.0
+        && (fm + cm + im - 1.0).abs() < 0.001
+        && tree_lod_name(10.0) == "full"
+        && tree_lod_name(120.0) == "card"
+        && tree_lod_name(300.0) == "impostor" {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+    // Variants bounded, tiers/blobs per variant.
+    if tree_variant(0.0) <= 2u64
+        && tree_variant(0.99) <= 2u64
+        && tree_pine_tiers(0u64) == 3u64
+        && tree_pine_tiers(2u64) == 5u64
+        && tree_birch_blobs(0u64) == 2u64
+        && tree_birch_blobs(1u64) == 3u64 {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+    // Biome/slope/species rules.
+    if tree_biome_density(4u64) > 0.8
+        && tree_biome_density(0u64) < 0.45
+        && tree_biome_density(2u64) < 0.1
+        && tree_birch_share(0u64, 0.0) > 0.5
+        && tree_birch_share(1u64, 0.0) < 0.1
+        && tree_birch_share(4u64, 0.6)
+            < tree_birch_share(4u64, 0.0) {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+    // Placement deterministic, bounded, packed exact,
+    // both species present on a forest tile.
+    let a = tree_place(tile, centre, 1u64, 4242u64)
+    let b = tree_place(tile, centre, 1u64, 4242u64)
+    let packed = tree_pack(a)
+    let (pine, birch, _lf, _lc, _li) = tree_census(a, centre)
+    if a.len() == b.len() && a.len() > 10u64
+        && a.len() <= tree_cap(1u64)
+        && packed.len() == a.len() * TREE_INSTANCE_BYTES
+        && pine > 0u64 && birch > 0u64
+        && a[0u64].pos.x == b[0u64].pos.x
+        && a[0u64].pos.z == b[0u64].pos.z {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+    log = "${log}placed-med=${a.len()} pine=${pine} birch=${birch} "
+    if tree_place(tile, centre, 99u64, 4242u64).len()
+        == 0u64 {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+    // Wind: root pinned, tip moves, bounded, taller
+    // trees sway more.
+    let root_off = tree_wind_offset(centre, 0.3, 0.0,
+        14.0, 1.0, v3(0.8, 0.0, 0.35))
+    let tip_off = tree_wind_offset(centre, 0.3, 1.0,
+        14.0, 1.0, v3(0.8, 0.0, 0.35))
+    let short_off = tree_wind_offset(centre, 0.3, 1.0,
+        7.0, 1.0, v3(0.8, 0.0, 0.35))
+    if vlen(root_off) == 0.0 && vlen(tip_off) > 0.01
+        && vlen(tip_off) < 1.0
+        && vlen(tip_off) > vlen(short_off) {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+    // WGSL shape: entries, alpha-test discard, atomic
+    // cull, dither, both species branches.
+    let wgsl = tree_wgsl()
+    if wgsl.contains("fn vs_tree")
+        && wgsl.contains("fn fs_tree")
+        && wgsl.contains("fn cs_tree_cull")
+        && wgsl.contains("discard")
+        && wgsl.contains("atomicAdd") {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+    (passed, failed, log)
+}
+
+test "trees tiers lod variants placement wind wgsl" {
+    // Forest-biome tile so placement exercises both
+    // species (stamp kind 3 = biome-only, biome 4).
+    let doc = stamp_doc_parse(move std.bytes.of_str(
+        "seed 7\nsize 1000\nwater -100\nstamp 3 0 400 0.5 4 4 -500 -500 500 -500 500 500 -500 500\n"))
+    let tile = terrain_bake(doc, 64u64)
+    let (passed, failed, _log) = tree_self_test(tile,
+        v3(0.0, tile_sample(tile, 0.0, 0.0), 0.0))
+    assert failed == 0u64
+    assert passed >= 8u64
+}
+
+test "trees tiles incremental recentre no regen" {
+    let doc = stamp_doc_parse(move std.bytes.of_str(
+        "seed 7\nsize 1000\nwater -100\nstamp 3 0 400 0.5 4 4 -500 -500 500 -500 500 500 -500 500\n"))
+    let tile = terrain_bake(doc, 64u64)
+    // World-anchored: same tile, bit-identical.
+    let t1 = tree_place_tile(tile, 2i64, -3i64, 1u64,
+        4242u64)
+    let t2 = tree_place_tile(tile, 2i64, -3i64, 1u64,
+        4242u64)
+    assert t1.len() == t2.len()
+    assert t1.len() <= tree_slot_cap(1u64)
+    if t1.len() > 0u64 {
+        assert t1[0u64].pos.x == t2[0u64].pos.x
+        assert t1[0u64].pos.x >= 64.0 - 3.0
+        assert t1[0u64].pos.x < 96.0 + 3.0
+        // Heights/canopy in species ranges.
+        assert t1[0u64].height >= 8.0
+        assert t1[0u64].height <= 19.0
+        assert t1[0u64].canopy >= 1.6
+        assert t1[0u64].canopy <= 3.0
+    }
+    // Initial fill, idle no-op, one-tile walk budgeted.
+    let f = tree_field_new(1u64, 4242u64)
+    let up0 = tree_field_update(mut f, tile, 0.0, 0.0,
+        100000000u64)
+    assert up0.len() > 20u64
+    assert f.pending == 0u64
+    assert tree_field_total(f) > 100u64
+    let full_bytes = f.upload_bytes
+    let placed0 = f.tiles_placed
+    let up_idle = tree_field_update(mut f, tile, 0.0, 0.0,
+        400u64)
+    assert up_idle.len() == 0u64
+    assert f.recentres == 0u64
+    let up1 = tree_field_update(mut f, tile, 33.0, 0.0,
+        400u64)
+    assert f.recentres == 1u64
+    assert up1.len() <= 24u64
+    let up_bytes: u64 = 0
+    for u in up1 { up_bytes = up_bytes + u.packed.len() }
+    assert up_bytes * 4u64 < full_bytes
+    let guard: u64 = 0
+    while f.pending > 0u64 && guard < 60u64 {
+        let _up = tree_field_update(mut f, tile, 33.0,
+            0.0, 400u64)
+        guard = guard + 1u64
+    }
+    assert f.pending == 0u64
+    assert f.tiles_placed - placed0 < up0.len() / 2u64
+    // Road/water/slope exclusion via accept function:
+    // below water accepts nothing.
+    let wet = StampDoc {
+        seed: 1u64, size: 1000.0, water: 10000.0,
+        detail_amp: 0.0, detail_scale: 90.0,
+        stamps: Vec.new<Stamp>(), roads: Vec.new<Road>(),
+    }
+    let wet_tile = terrain_bake(wet, 16u64)
+    assert tree_accept(wet_tile, 0.0, 0.0, 4242u64) == 0.0
+    assert tree_place(wet_tile, v3(0.0, 0.0, 0.0), 1u64,
+        4242u64).len() == 0u64
+}

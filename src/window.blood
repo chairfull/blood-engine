@@ -138,8 +138,17 @@ pub struct Window {
     code_f5: u32
     code_f9: u32
     code_g: u32
+    code_r: u32
     code_ctrl_l: u32
     code_ctrl_r: u32
+    code_1: u32
+    code_2: u32
+    code_3: u32
+    code_4: u32
+    code_5: u32
+    code_u: u32
+    code_x: u32
+    code_t: u32
     lock_wanted: bool
     gc: u64            // loading-frame GC (0 = none / dummy)
     load_active: bool  // redraw loading frame on Expose
@@ -166,9 +175,14 @@ pub struct WinInput {
     toggle_lock: bool
     interact: bool // E rising edge (UI prompt)
     possess: bool // F rising edge (possess nearest / return)
+    reload: bool // R rising edge (combat reload)
     toggle_profile: bool // P rising edge (profile HUD)
     save_game: bool // F5 rising edge
     load_game: bool // F9 rising edge
+    hotbar: u64 // 0 none, 1-5 rising edge (inventory)
+    use_item: bool // U rising edge (R is combat reload)
+    drop_item: bool // X rising edge
+    give_item: bool // T rising edge
     quit: bool
     resized: bool
     mouse_dx: f64
@@ -186,8 +200,10 @@ pub fn win_input_new() -> WinInput {
         shift: false, space: false, ctrl: false, toggle_fly: false,
         toggle_view: false, cycle_outfit: false,
         toggle_lock: false, interact: false, possess: false,
+        reload: false,
         toggle_profile: false, save_game: false,
-        load_game: false,
+        load_game: false, hotbar: 0u64, use_item: false,
+        drop_item: false, give_item: false,
         quit: false, resized: false,
         mouse_dx: 0.0, mouse_dy: 0.0,
         mouse_x: 0.0, mouse_y: 0.0,
@@ -380,8 +396,17 @@ pub fn window_open_x11(w: u64, h: u64, title: str)
         code_f5: X11Lib.keysym_to_keycode(kc, dpy, 0xffc2u64),
         code_f9: X11Lib.keysym_to_keycode(kc, dpy, 0xffc6u64),
         code_g: X11Lib.keysym_to_keycode(kc, dpy, 0x67u64),
+        code_r: X11Lib.keysym_to_keycode(kc, dpy, 0x72u64),
         code_ctrl_l: X11Lib.keysym_to_keycode(kc, dpy, 0xffe3u64),
         code_ctrl_r: X11Lib.keysym_to_keycode(kc, dpy, 0xffe4u64),
+        code_1: X11Lib.keysym_to_keycode(kc, dpy, 0x31u64),
+        code_2: X11Lib.keysym_to_keycode(kc, dpy, 0x32u64),
+        code_3: X11Lib.keysym_to_keycode(kc, dpy, 0x33u64),
+        code_4: X11Lib.keysym_to_keycode(kc, dpy, 0x34u64),
+        code_5: X11Lib.keysym_to_keycode(kc, dpy, 0x35u64),
+        code_u: X11Lib.keysym_to_keycode(kc, dpy, 0x75u64),
+        code_x: X11Lib.keysym_to_keycode(kc, dpy, 0x78u64),
+        code_t: X11Lib.keysym_to_keycode(kc, dpy, 0x74u64),
         lock_wanted: true,
         gc: X11Lib.create_gc(fp[X_CREATE_GC], dpy, win,
             0u64, 0u64),
@@ -411,7 +436,11 @@ pub fn window_none(w: u64, h: u64) -> Window {
         code_q: 0u32, code_space: 0u32, code_v: 0u32,
         code_o: 0u32, code_e: 0u32, code_f: 0u32, code_p: 0u32,
         code_f5: 0u32, code_f9: 0u32, code_g: 0u32,
-        code_ctrl_l: 0u32, code_ctrl_r: 0u32, lock_wanted: false,
+        code_ctrl_l: 0u32, code_ctrl_r: 0u32,
+        code_1: 0u32, code_2: 0u32, code_3: 0u32,
+        code_4: 0u32, code_5: 0u32, code_r: 0u32,
+        code_u: 0u32, code_x: 0u32, code_t: 0u32,
+        lock_wanted: false,
         gc: 0u64, load_active: false, load_frac: 0.0,
         load_label: "",
         prev_keys: Vec.filled<u8>(32u64, 0u8), action_held: 0u64,
@@ -614,6 +643,8 @@ pub fn win_input_step_input(input: WinInput, first: bool)
         step.mouse_dy = 0.0
         step.toggle_view = false
         step.toggle_fly = false
+        step.reload = false
+        step.click = false
     }
     step
 }
@@ -639,6 +670,13 @@ fn latch_into(mut win: Window, mut input: WinInput,
     else if idx == 7u64 { input.toggle_lock = true }
     else if idx == 8u64 { input.quit = true }
     else if idx == 9u64 { input.toggle_fly = true }
+    else if idx == 10u64 { input.reload = true }
+    else if idx >= 11u64 && idx <= 15u64 {
+        input.hotbar = idx - 10u64
+    }
+    else if idx == 16u64 { input.use_item = true }
+    else if idx == 17u64 { input.drop_item = true }
+    else if idx == 18u64 { input.give_item = true }
 }
 fn action_index(win: Window, keycode: u32) -> u64 {
     if keycode == win.code_v { return 0u64 }
@@ -651,6 +689,15 @@ fn action_index(win: Window, keycode: u32) -> u64 {
     if keycode == win.code_esc { return 7u64 }
     if keycode == win.code_q { return 8u64 }
     if keycode == win.code_g { return 9u64 }
+    if keycode == win.code_r { return 10u64 }
+    if keycode == win.code_1 { return 11u64 }
+    if keycode == win.code_2 { return 12u64 }
+    if keycode == win.code_3 { return 13u64 }
+    if keycode == win.code_4 { return 14u64 }
+    if keycode == win.code_5 { return 15u64 }
+    if keycode == win.code_u { return 16u64 }
+    if keycode == win.code_x { return 17u64 }
+    if keycode == win.code_t { return 18u64 }
     99u64
 }
 
@@ -715,15 +762,21 @@ pub fn window_poll(mut win: Window, mut input: WinInput)
             }
         } else if kind == 4i32 { // ButtonPress
             // Recorded for 2D UI; the play loop re-grabs only
-            // when the click did not land on a widget.
+            // when the click did not land on a widget. Left
+            // button only (detail@84): scroll/other buttons
+            // must never read as click (combat fire).
             input.mouse_x = ev_i32(ev, 64u64).to_f64()
             input.mouse_y = ev_i32(ev, 68u64).to_f64()
-            input.mouse_down = true
-            input.click = true
+            if ev_i32(ev, 84u64) == 1i32 {
+                input.mouse_down = true
+                input.click = true
+            }
         } else if kind == 5i32 { // ButtonRelease
             input.mouse_x = ev_i32(ev, 64u64).to_f64()
             input.mouse_y = ev_i32(ev, 68u64).to_f64()
-            input.mouse_down = false
+            if ev_i32(ev, 84u64) == 1i32 {
+                input.mouse_down = false
+            }
         } else if kind == 9i32 { // FocusIn: re-assert if wanted
             if win.lock_wanted && !win.grabbed {
                 window_grab(mut win)
@@ -791,6 +844,24 @@ pub fn window_poll(mut win: Window, mut input: WinInput)
         keymap_down(keys, win.code_q))
     latch_into(mut win, mut input, 9u64,
         keymap_down(keys, win.code_g))
+    latch_into(mut win, mut input, 10u64,
+        keymap_down(keys, win.code_r))
+    latch_into(mut win, mut input, 11u64,
+        keymap_down(keys, win.code_1))
+    latch_into(mut win, mut input, 12u64,
+        keymap_down(keys, win.code_2))
+    latch_into(mut win, mut input, 13u64,
+        keymap_down(keys, win.code_3))
+    latch_into(mut win, mut input, 14u64,
+        keymap_down(keys, win.code_4))
+    latch_into(mut win, mut input, 15u64,
+        keymap_down(keys, win.code_5))
+    latch_into(mut win, mut input, 16u64,
+        keymap_down(keys, win.code_u))
+    latch_into(mut win, mut input, 17u64,
+        keymap_down(keys, win.code_x))
+    latch_into(mut win, mut input, 18u64,
+        keymap_down(keys, win.code_t))
     win.prev_keys = keys
     let _ = X11Lib.flush(win.fp[X_FLUSH], win.dpy)
 }

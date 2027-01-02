@@ -1,80 +1,173 @@
-// Audio v1: mixer core + ALSA/dlopen output (null sink fallback).
+// Audio v2: spatial mixer depth + ALSA/dlopen output.
 //
-// Voices are fixed slots (64): procedural tone/noise or a loaded
-// WAV clip, gain, 3D position with inverse-distance attenuation,
-// equal-power pan from listener basis, and an occlusion
-// approximation (caller-supplied 0..1 blocked factor -> gain
-// cut + one-pole lowpass coefficient; no raycast in the mixer,
-// the host feeds it from physics/areas). Mixing is pure CPU
-// into an interleaved stereo f64 block, then s16 for output:
-// the same block the tests assert on is what ALSA receives.
-// Output: libasound.so.2 dlopen'd like libX11 (no link-time
-// dep, headless verbs never load it until audio_open). Any
-// failure (no lib, no device, busy) = null sink, reported in
-// the label, never a crash. Music/TTS hooks: a voice is a
-// voice -- stream decoding is a later slice.
+// 64 fixed voices: tone / noise / WAV clip / procedural synth
+// (wind, rain, footstep, bird, thunder -- no samples needed
+// for nature). Spatial: inverse/linear/exponential distance,
+// equal-power pan, behind-listener attenuation, air-absorption
+// lowpass, doppler-lite from source+listener velocity, and
+// occlusion by wall AABBs (segment vs box, absorption stacks,
+// gain cut + muffling lowpass; host manual factor still works
+// and max()es with the wall result). Reverb zones (AABB,
+// wet/decay/damp, listener-in-zone blends smoothly) feed a
+// Schroeder reverb (4 combs + 2 allpass per ear, own code);
+// per-voice send is auto by distance/bus or explicit. Buses
+// sfx/music/voice/ambience with dialogue ducking of music
+// (attack/release smoothed) and a soft-knee limiter. Voice
+// stealing is priority-first (ideas cf. Fletch's priority
+// stealing + sub-bus ducking; implementation is ours): a new
+// voice steals the lowest-priority, then quietest, then
+// oldest voice, and is rejected outright if every active
+// voice outranks it -- dialogue is never stolen by ambience.
+// Mixing is pure CPU into interleaved stereo f64, then s16:
+// the block tests assert on is what ALSA receives. Output:
+// libasound.so.2 dlopen'd (no link-time dep); any failure =
+// null sink, labelled, never a crash.
 namespace atrium
 
 pub const AUDIO_RATE: u64 = 48000
 pub const AUDIO_MAX_VOICES: u64 = 64
 pub const AUDIO_BLOCK: u64 = 1024 // frames per mix block
+pub const AUDIO_SPEED_OF_SOUND: f64 = 343.0
 
 pub const VOICE_TONE: u64 = 0
 pub const VOICE_NOISE: u64 = 1
 pub const VOICE_CLIP: u64 = 2
+pub const VOICE_SYNTH: u64 = 3
+
+pub const SYNTH_WIND: u64 = 0
+pub const SYNTH_RAIN: u64 = 1
+pub const SYNTH_FOOTSTEP: u64 = 2
+pub const SYNTH_BIRD: u64 = 3
+pub const SYNTH_THUNDER: u64 = 4
+
+pub const BUS_SFX: u64 = 0
+pub const BUS_MUSIC: u64 = 1
+pub const BUS_VOICE: u64 = 2
+pub const BUS_AMBIENCE: u64 = 3
+
+pub const PRIO_AMBIENCE: u64 = 10
+pub const PRIO_NORMAL: u64 = 50
+pub const PRIO_IMPORTANT: u64 = 80
+pub const PRIO_DIALOGUE: u64 = 95
+
+pub const DIST_INVERSE: u64 = 0
+pub const DIST_LINEAR: u64 = 1
+pub const DIST_EXPONENTIAL: u64 = 2
 
 pub struct AudioClip {
     rate: u64
-    channels: u64
+    channels: u64 // always 1 or 2 after load (downmixed)
     samples: Vec<f64> // interleaved, -1..1
+}
+
+// Wall box for occlusion: absorption 0 (glass/open) .. 1
+// (sealed concrete). One crossed wall occludes by its
+// absorption; stacked walls combine as 1-prod(1-a).
+pub struct AudioOccluder {
+    lo: V3
+    hi: V3
+    absorption: f64
+}
+
+// Reverb zone box: wet 0..1 mix, decay 0..0.95 comb
+// feedback, damp 0..1 high-frequency loss in the tail.
+pub struct ReverbZone {
+    lo: V3
+    hi: V3
+    wet: f64
+    decay: f64
+    damp: f64
 }
 
 pub struct Voice {
     active: bool
     kind: u64
-    freq: f64        // tone Hz
+    freq: f64        // tone Hz / synth base
     phase: f64       // cycles
     gain: f64
     pos: V3
+    vel: V3          // m/s, doppler
     spatial: bool    // false = flat (UI/music)
     ref_dist: f64    // attenuation reference metres
     max_dist: f64
-    occlusion: f64   // 0 clear .. 1 fully blocked (host-fed)
-    lp_state: f64    // one-pole lowpass state (occlusion)
+    dist_model: u64
+    occlusion: f64   // host-fed 0..1, max()ed with walls
+    lp_state: f64    // occlusion/air lowpass state
     lp_state_r: f64
     clip: u64        // index into mixer clips, clip voices
     clip_pos: f64    // sample frame cursor (resampled)
     loop_clip: bool
     age_frames: u64
     life_frames: u64 // 0 = until stopped / clip end
-    rng: u64         // noise voice state
-    bus: u64         // 0 sfx, 1 music, 2 voice/dialogue
+    rng: u64         // noise/synth state, left
+    rng_r: u64       // synth state, right (decorrelated)
+    bus: u64
+    priority: u64    // higher survives stealing
+    pitch: f64       // playback rate multiplier
+    reverb_send: f64 // -1 = auto by distance/bus
+    synth: u64       // SYNTH_* when kind == VOICE_SYNTH
+    synth_param: f64 // intensity / surface 0 soft..1 hard
+    synth_lp: f64
+    synth_lp_r: f64
+    synth_hp: f64
+    synth_hp_r: f64
+    synth_lfo: f64   // gust / chirp cycle, cycles
+    prev_gain_l: f64 // zipper smoothing, -1 = unseeded
+    prev_gain_r: f64
 }
 
 pub struct Mixer {
     voices: Vec<Voice>
     clips: Vec<AudioClip>
+    occluders: Vec<AudioOccluder>
+    zones: Vec<ReverbZone>
     listener_pos: V3
     listener_right: V3
+    listener_fwd: V3
+    listener_vel: V3
     master: f64
-    bus_gain: Vec<f64> // [sfx, music, voice]
+    bus_gain: Vec<f64> // [sfx, music, voice, ambience]
+    bus_eff: Vec<f64>  // last block, after ducking
+    duck_amount: f64   // music cut while dialogue sounds
+    duck_current: f64  // 1 = no duck, smoothed
+    doppler_amount: f64 // 0 off .. 1 physical (can exaggerate)
     block: Vec<f64>    // last mixed block, stereo interleaved
-    peak: f64          // last block peak (pre-clamp)
-    clipped: u64       // samples clamped in last block
+    aux: Vec<f64>      // reverb send block
+    peak: f64          // last block peak (pre-limiter)
+    clipped: u64       // samples over 1.0 pre-limiter
     frames_mixed: u64
     started: u64
     stolen: u64
+    rejected: u64      // refused: all voices outranked it
+    // Schroeder reverb state: 4 combs + 2 allpass per ear,
+    // flat buffers (comb stride 1600, allpass stride 700).
+    comb_buf: Vec<f64>
+    comb_idx: Vec<u64>
+    comb_lp: Vec<f64>
+    ap_buf: Vec<f64>
+    ap_idx: Vec<u64>
+    rev_wet: f64       // smoothed current zone params
+    rev_decay: f64
+    rev_damp: f64
+    rev_tail: f64      // last block wet energy (tests/HUD)
 }
 
 fn voice_new() -> Voice {
     Voice {
         active: false, kind: VOICE_TONE, freq: 440.0,
         phase: 0.0, gain: 1.0, pos: v3(0.0, 0.0, 0.0),
+        vel: v3(0.0, 0.0, 0.0),
         spatial: false, ref_dist: 1.0, max_dist: 60.0,
+        dist_model: DIST_INVERSE,
         occlusion: 0.0, lp_state: 0.0, lp_state_r: 0.0,
         clip: 0u64, clip_pos: 0.0, loop_clip: false,
         age_frames: 0u64, life_frames: 0u64, rng: 22222u64,
-        bus: 0u64,
+        rng_r: 77777u64, bus: BUS_SFX,
+        priority: PRIO_NORMAL, pitch: 1.0, reverb_send: -1.0,
+        synth: SYNTH_WIND, synth_param: 0.5,
+        synth_lp: 0.0, synth_lp_r: 0.0, synth_hp: 0.0,
+        synth_hp_r: 0.0, synth_lfo: 0.0,
+        prev_gain_l: -1.0, prev_gain_r: -1.0,
     }
 }
 
@@ -84,13 +177,28 @@ pub fn mixer_new() -> Mixer {
     Mixer {
         voices: voices,
         clips: Vec.new<AudioClip>(),
+        occluders: Vec.new<AudioOccluder>(),
+        zones: Vec.new<ReverbZone>(),
         listener_pos: v3(0.0, 0.0, 0.0),
         listener_right: v3(1.0, 0.0, 0.0),
+        listener_fwd: v3(0.0, 0.0, -1.0),
+        listener_vel: v3(0.0, 0.0, 0.0),
         master: 0.9,
-        bus_gain: Vec.filled<f64>(3u64, 1.0),
+        bus_gain: Vec.filled<f64>(4u64, 1.0),
+        bus_eff: Vec.filled<f64>(4u64, 1.0),
+        duck_amount: 0.65, duck_current: 1.0,
+        doppler_amount: 1.0,
         block: Vec.filled<f64>(AUDIO_BLOCK * 2u64, 0.0),
+        aux: Vec.filled<f64>(AUDIO_BLOCK * 2u64, 0.0),
         peak: 0.0, clipped: 0u64, frames_mixed: 0u64,
-        started: 0u64, stolen: 0u64,
+        started: 0u64, stolen: 0u64, rejected: 0u64,
+        comb_buf: Vec.filled<f64>(8u64 * 1600u64, 0.0),
+        comb_idx: Vec.filled<u64>(8u64, 0u64),
+        comb_lp: Vec.filled<f64>(8u64, 0.0),
+        ap_buf: Vec.filled<f64>(4u64 * 700u64, 0.0),
+        ap_idx: Vec.filled<u64>(4u64, 0u64),
+        rev_wet: 0.06, rev_decay: 0.35, rev_damp: 0.5,
+        rev_tail: 0.0,
     }
 }
 
@@ -99,21 +207,193 @@ pub fn mixer_set_listener(mut m: Mixer, pos: V3, right: V3) {
     m.listener_right = vnorm(right)
 }
 
+// Full listener: forward drives behind-attenuation, velocity
+// drives doppler. mixer_set_listener keeps the old shape and
+// leaves forward/velocity as previously set.
+pub fn mixer_set_listener_full(mut m: Mixer, pos: V3,
+    right: V3, fwd: V3, vel: V3) {
+    m.listener_pos = pos
+    m.listener_right = vnorm(right)
+    m.listener_fwd = vnorm(fwd)
+    m.listener_vel = vel
+}
+
+pub fn audio_add_occluder(mut m: Mixer, lo: V3, hi: V3,
+    absorption: f64) {
+    m.occluders.push(AudioOccluder {
+        lo: v3(std.num.min(lo.x, hi.x),
+            std.num.min(lo.y, hi.y), std.num.min(lo.z, hi.z)),
+        hi: v3(std.num.max(lo.x, hi.x),
+            std.num.max(lo.y, hi.y), std.num.max(lo.z, hi.z)),
+        absorption: clampf(absorption, 0.0, 1.0),
+    })
+}
+
+pub fn audio_clear_occluders(mut m: Mixer) {
+    m.occluders = Vec.new<AudioOccluder>()
+}
+
+pub fn audio_add_reverb_zone(mut m: Mixer, lo: V3, hi: V3,
+    wet: f64, decay: f64, damp: f64) {
+    m.zones.push(ReverbZone {
+        lo: v3(std.num.min(lo.x, hi.x),
+            std.num.min(lo.y, hi.y), std.num.min(lo.z, hi.z)),
+        hi: v3(std.num.max(lo.x, hi.x),
+            std.num.max(lo.y, hi.y), std.num.max(lo.z, hi.z)),
+        wet: clampf(wet, 0.0, 1.0),
+        decay: clampf(decay, 0.0, 0.95),
+        damp: clampf(damp, 0.0, 1.0),
+    })
+}
+
+pub fn audio_clear_reverb_zones(mut m: Mixer) {
+    m.zones = Vec.new<ReverbZone>()
+}
+
+// Zone presets: (wet, decay, damp).
+pub fn reverb_preset_room() -> (f64, f64, f64) {
+    (0.25, 0.55, 0.45)
+}
+pub fn reverb_preset_hall() -> (f64, f64, f64) {
+    (0.45, 0.8, 0.35)
+}
+pub fn reverb_preset_cave() -> (f64, f64, f64) {
+    (0.6, 0.9, 0.25)
+}
+pub fn reverb_preset_outdoor() -> (f64, f64, f64) {
+    (0.06, 0.35, 0.5)
+}
+
+fn in_box(p: V3, lo: V3, hi: V3) -> bool {
+    p.x >= lo.x && p.x <= hi.x && p.y >= lo.y
+        && p.y <= hi.y && p.z >= lo.z && p.z <= hi.z
+}
+
+// Segment listener->pos vs one wall box (slab test). Both
+// endpoints inside the same box = same room, no occlusion;
+// crossing a wall face between them counts.
+fn segment_hits_box(a: V3, b: V3, lo: V3, hi: V3) -> bool {
+    if in_box(a, lo, hi) && in_box(b, lo, hi) { return false }
+    let d = vsub(b, a)
+    let t_lo: f64 = 0.0
+    let t_hi: f64 = 1.0
+    // X slab
+    if d.x.abs() < 0.000001 {
+        if a.x < lo.x || a.x > hi.x { return false }
+    } else {
+        let t1 = (lo.x - a.x) / d.x
+        let t2 = (hi.x - a.x) / d.x
+        t_lo = std.num.max(t_lo, std.num.min(t1, t2))
+        t_hi = std.num.min(t_hi, std.num.max(t1, t2))
+    }
+    if d.y.abs() < 0.000001 {
+        if a.y < lo.y || a.y > hi.y { return false }
+    } else {
+        let t1 = (lo.y - a.y) / d.y
+        let t2 = (hi.y - a.y) / d.y
+        t_lo = std.num.max(t_lo, std.num.min(t1, t2))
+        t_hi = std.num.min(t_hi, std.num.max(t1, t2))
+    }
+    if d.z.abs() < 0.000001 {
+        if a.z < lo.z || a.z > hi.z { return false }
+    } else {
+        let t1 = (lo.z - a.z) / d.z
+        let t2 = (hi.z - a.z) / d.z
+        t_lo = std.num.max(t_lo, std.num.min(t1, t2))
+        t_hi = std.num.min(t_hi, std.num.max(t1, t2))
+    }
+    // Interior crossing only: grazing the endpoint faces
+    // (voice hugging its own wall) does not occlude.
+    t_lo < t_hi && t_hi > 0.02 && t_lo < 0.98
+}
+
+// Wall occlusion for a source position: stacked absorption.
+pub fn audio_wall_occlusion(m: Mixer, pos: V3) -> f64 {
+    let clear: f64 = 1.0
+    for o in m.occluders {
+        if segment_hits_box(m.listener_pos, pos, o.lo, o.hi) {
+            clear = clear * (1.0 - o.absorption)
+        }
+    }
+    clampf(1.0 - clear, 0.0, 1.0)
+}
+
+// Effective occlusion: host factor max()ed with walls.
+pub fn audio_occlusion(m: Mixer, v: Voice) -> f64 {
+    if !v.spatial { return clampf(v.occlusion, 0.0, 1.0) }
+    std.num.max(clampf(v.occlusion, 0.0, 1.0),
+        audio_wall_occlusion(m, v.pos))
+}
+
+// Reverb params at a position: (wet, decay, damp, in_zone).
+// Overlapping zones: the wettest wins (cave inside a hall).
+pub fn audio_zone_at(m: Mixer, pos: V3)
+    -> (f64, f64, f64, bool) {
+    let (wet, decay, damp) = reverb_preset_outdoor()
+    let found = false
+    for z in m.zones {
+        if in_box(pos, z.lo, z.hi)
+            && (!found || z.wet > wet) {
+            wet = z.wet
+            decay = z.decay
+            damp = z.damp
+            found = true
+        }
+    }
+    (wet, decay, damp, found)
+}
+
+// Doppler-lite pitch factor: source approaching or listener
+// moving toward it raises pitch. Physical c, amount-scaled,
+// clamped so a teleporting emitter cannot chipmunk a clip.
+pub fn audio_doppler(m: Mixer, v: Voice) -> f64 {
+    if !v.spatial || m.doppler_amount == 0.0 { return 1.0 }
+    let rel = vsub(v.pos, m.listener_pos)
+    let dist = vlen(rel)
+    if dist < 0.001 { return 1.0 }
+    let dir = vscale(rel, 1.0 / dist)
+    let src_radial = vdot(v.vel, dir)   // + = moving away
+    let lis_radial = vdot(m.listener_vel, dir) // + = toward
+    let c = AUDIO_SPEED_OF_SOUND
+    let phys = (c + lis_radial)
+        / std.num.max(c + src_radial, 20.0)
+    clampf(1.0 + (phys - 1.0) * m.doppler_amount, 0.5, 2.0)
+}
+
 // Spatial gain/pan for a voice: (gain, pan -1 left..1 right).
-// Inverse-distance attenuation, equal-power pan, occlusion cut.
 pub fn audio_spatial(m: Mixer, v: Voice) -> (f64, f64) {
     if !v.spatial { return (v.gain, 0.0) }
     let rel = vsub(v.pos, m.listener_pos)
     let dist = vlen(rel)
     if dist > v.max_dist { return (0.0, 0.0) }
-    let att = v.ref_dist
-        / (v.ref_dist + std.num.max(dist - v.ref_dist, 0.0))
-    let pan = if dist > 0.001 {
-        clampf(vdot(vscale(rel, 1.0 / dist),
-            m.listener_right), -1.0, 1.0)
-    } else { 0.0 }
-    let occ = clampf(v.occlusion, 0.0, 1.0)
-    (v.gain * att * (1.0 - 0.85 * occ), pan)
+    let att: f64 = 1.0
+    if v.dist_model == DIST_LINEAR {
+        let span = std.num.max(v.max_dist - v.ref_dist, 0.001)
+        att = clampf(1.0 - std.num.max(dist - v.ref_dist,
+            0.0) / span, 0.0, 1.0)
+    } else if v.dist_model == DIST_EXPONENTIAL {
+        let ratio = std.num.max(dist, 0.001)
+            / std.num.max(v.ref_dist, 0.001)
+        att = clampf(1.0 / (ratio * ratio.sqrt()), 0.0, 1.0)
+    } else {
+        att = v.ref_dist
+            / (v.ref_dist + std.num.max(dist - v.ref_dist, 0.0))
+    }
+    let pan: f64 = 0.0
+    let behind: f64 = 1.0
+    if dist > 0.001 {
+        let dir = vscale(rel, 1.0 / dist)
+        pan = clampf(vdot(dir, m.listener_right), -1.0, 1.0)
+        // Behind the head: quieter and pan compressed toward
+        // centre (no HRTF; this is the cheap depth cue).
+        let front = vdot(dir, m.listener_fwd)
+        if front < 0.0 {
+            behind = 1.0 + front * 0.35
+            pan = pan * (1.0 + front * 0.3)
+        }
+    }
+    let occ = audio_occlusion(m, v)
+    (v.gain * att * behind * (1.0 - 0.85 * occ), pan)
 }
 
 // Equal-power pan gains.
@@ -122,26 +402,66 @@ pub fn audio_pan_gains(pan: f64) -> (f64, f64) {
     (a.cos(), a.sin())
 }
 
-fn mixer_alloc(mut m: Mixer) -> u64 {
+// ---- voice allocation: priority stealing ----
+
+// Audibility estimate for steal ranking (pre-bus).
+fn voice_audible(m: Mixer, v: Voice) -> f64 {
+    let (g, _pan) = audio_spatial(m, v)
+    g.abs()
+}
+
+// Free slot, else steal lowest priority / quietest / oldest.
+// Rejected (AUDIO_MAX_VOICES) when every active voice
+// outranks the newcomer.
+fn mixer_alloc(mut m: Mixer, priority: u64) -> u64 {
     for i in 0..m.voices.len() {
         if !m.voices[i].active { return i }
     }
-    // Steal the oldest voice.
-    let oldest: u64 = 0
-    let oldest_age: u64 = 0
+    let best: u64 = AUDIO_MAX_VOICES
+    let best_prio: u64 = 0
+    let best_gain: f64 = 0.0
+    let best_age: u64 = 0
     for i in 0..m.voices.len() {
-        if m.voices[i].age_frames > oldest_age {
-            oldest_age = m.voices[i].age_frames
-            oldest = i
+        let v = m.voices[i]
+        if v.priority > priority { continue }
+        let g = voice_audible(m, v)
+        let better = best == AUDIO_MAX_VOICES
+            || v.priority < best_prio
+            || (v.priority == best_prio && g < best_gain)
+            || (v.priority == best_prio && g == best_gain
+                && v.age_frames > best_age)
+        if better {
+            best = i
+            best_prio = v.priority
+            best_gain = g
+            best_age = v.age_frames
         }
     }
+    if best == AUDIO_MAX_VOICES {
+        m.rejected = m.rejected + 1u64
+        return AUDIO_MAX_VOICES
+    }
     m.stolen = m.stolen + 1u64
-    oldest
+    best
+}
+
+fn voice_start(mut m: Mixer, id: u64) -> u64 {
+    if id >= AUDIO_MAX_VOICES { return AUDIO_MAX_VOICES }
+    m.started = m.started + 1u64
+    id
 }
 
 pub fn audio_play_tone(mut m: Mixer, freq: f64, gain: f64,
     pos: V3, spatial: bool, life_s: f64) -> u64 {
-    let id = mixer_alloc(mut m)
+    audio_play_tone_prio(mut m, freq, gain, pos, spatial,
+        life_s, PRIO_NORMAL, BUS_SFX)
+}
+
+pub fn audio_play_tone_prio(mut m: Mixer, freq: f64,
+    gain: f64, pos: V3, spatial: bool, life_s: f64,
+    priority: u64, bus: u64) -> u64 {
+    let id = mixer_alloc(mut m, priority)
+    if id >= AUDIO_MAX_VOICES { return voice_start(mut m, id) }
     let v = voice_new()
     v.active = true
     v.kind = VOICE_TONE
@@ -151,25 +471,38 @@ pub fn audio_play_tone(mut m: Mixer, freq: f64, gain: f64,
     v.spatial = spatial
     v.life_frames = (life_s * AUDIO_RATE.to_f64()).to_u64()
     v.rng = 22222u64 + id * 7919u64
+    v.rng_r = 77777u64 + id * 104729u64
+    v.priority = priority
+    v.bus = bus
     m.voices[id] = v
-    m.started = m.started + 1u64
-    id
+    voice_start(mut m, id)
 }
 
 pub fn audio_play_noise(mut m: Mixer, gain: f64, pos: V3,
     spatial: bool, life_s: f64, seed: u64) -> u64 {
     let id = audio_play_tone(mut m, 0.0, gain, pos, spatial,
         life_s)
+    if id >= AUDIO_MAX_VOICES { return id }
     m.voices[id].kind = VOICE_NOISE
     m.voices[id].rng = if seed == 0u64 { 987654321u64 }
         else { seed }
+    m.voices[id].rng_r = (m.voices[id].rng % 2147483648u64)
+        * 31u64 + 17u64
     id
 }
 
 pub fn audio_play_clip(mut m: Mixer, clip: u64, gain: f64,
     pos: V3, spatial: bool, loop_clip: bool) -> u64 {
+    audio_play_clip_prio(mut m, clip, gain, pos, spatial,
+        loop_clip, PRIO_NORMAL, BUS_SFX)
+}
+
+pub fn audio_play_clip_prio(mut m: Mixer, clip: u64,
+    gain: f64, pos: V3, spatial: bool, loop_clip: bool,
+    priority: u64, bus: u64) -> u64 {
     if clip >= m.clips.len() { return AUDIO_MAX_VOICES }
-    let id = mixer_alloc(mut m)
+    let id = mixer_alloc(mut m, priority)
+    if id >= AUDIO_MAX_VOICES { return voice_start(mut m, id) }
     let v = voice_new()
     v.active = true
     v.kind = VOICE_CLIP
@@ -178,9 +511,47 @@ pub fn audio_play_clip(mut m: Mixer, clip: u64, gain: f64,
     v.spatial = spatial
     v.clip = clip
     v.loop_clip = loop_clip
+    v.priority = priority
+    v.bus = bus
     m.voices[id] = v
-    m.started = m.started + 1u64
-    id
+    voice_start(mut m, id)
+}
+
+// Procedural nature/UI synth voice. param: wind/rain
+// intensity, footstep surface (0 grass..1 gravel/wood),
+// bird pitch scale, thunder size. life_s 0 = loop forever
+// (footstep/thunder get a natural default life).
+pub fn audio_play_synth(mut m: Mixer, synth: u64, gain: f64,
+    pos: V3, spatial: bool, life_s: f64, param: f64,
+    seed: u64) -> u64 {
+    let prio = if synth == SYNTH_FOOTSTEP { PRIO_NORMAL }
+        else { PRIO_AMBIENCE }
+    let bus = if synth == SYNTH_FOOTSTEP { BUS_SFX }
+        else { BUS_AMBIENCE }
+    let id = mixer_alloc(mut m, prio)
+    if id >= AUDIO_MAX_VOICES { return voice_start(mut m, id) }
+    let v = voice_new()
+    v.active = true
+    v.kind = VOICE_SYNTH
+    v.synth = synth
+    v.synth_param = clampf(param, 0.0, 2.0)
+    v.gain = gain
+    v.pos = pos
+    v.spatial = spatial
+    let life = life_s
+    if life <= 0.0 && synth == SYNTH_FOOTSTEP { life = 0.3 }
+    if life <= 0.0 && synth == SYNTH_THUNDER { life = 3.5 }
+    v.life_frames = (life * AUDIO_RATE.to_f64()).to_u64()
+    v.rng = if seed == 0u64 { 123456789u64 + id * 7919u64 }
+        else { seed }
+    v.rng_r = ((v.rng % 2147483648u64) * 1103515245u64
+        + 12345u64) % 2147483648u64
+    v.synth_lfo = (id.to_f64() * 0.37) % 1.0
+    v.priority = prio
+    v.bus = bus
+    if synth == SYNTH_BIRD { v.freq = 2600.0 }
+    m.voices[id] = v
+    voice_start(mut m, id)
 }
 
 pub fn audio_stop(mut m: Mixer, id: u64) {
@@ -193,6 +564,27 @@ pub fn audio_active_count(m: Mixer) -> u64 {
     n
 }
 
+// Live voice control (moving emitters, dialogue lines).
+pub fn audio_voice_move(mut m: Mixer, id: u64, pos: V3,
+    vel: V3) {
+    if id < m.voices.len() {
+        m.voices[id].pos = pos
+        m.voices[id].vel = vel
+    }
+}
+
+pub fn audio_voice_set(mut m: Mixer, id: u64,
+    priority: u64, bus: u64, pitch: f64) {
+    if id < m.voices.len() {
+        m.voices[id].priority = priority
+        m.voices[id].bus = std.num.min(bus, 3u64)
+        m.voices[id].pitch = clampf(pitch, 0.05, 8.0)
+    }
+}
+
+pub fn audio_voice_gain(mut m: Mixer, id: u64, gain: f64) {
+    if id < m.voices.len() { m.voices[id].gain = gain }
+}
 
 fn wav_rd16(data: Vec<u8>, at: u64) -> u64 {
     data[at].to_u64() | (data[at + 1u64].to_u64() << 8u64)
@@ -215,9 +607,11 @@ fn wav_put16(mut b: Vec<u8>, v: u64) {
     b.push(((v >> 8u64) & 255u64).to_u8())
 }
 
-// WAV load: RIFF PCM16 / float32, mono/stereo. Returns clip
-// index or AUDIO_MAX_VOICES on malformed input. No resample at
-// load: the mixer resamples by cursor step (linear interp).
+// WAV load: RIFF PCM 8/16/24/32 + float32/64, WAVE_FORMAT_
+// EXTENSIBLE subformat, 1..8 channels downmixed to mono/
+// stereo at load. Returns clip index or AUDIO_MAX_VOICES on
+// malformed input. No resample at load: mixer resamples by
+// cursor step (linear interp, pitch/doppler multiply it).
 pub fn audio_wav_parse(mut m: Mixer, data: Vec<u8>) -> u64 {
     if data.len() < 44u64 { return AUDIO_MAX_VOICES }
     if data[0u64] != 82u8 || data[1u64] != 73u8
@@ -236,49 +630,90 @@ pub fn audio_wav_parse(mut m: Mixer, data: Vec<u8>) -> u64 {
         let id1 = data[at + 1u64]
         let size = wav_rd32(data, at + 4u64)
         if id0 == 102u8 && id1 == 109u8 { // "fmt "
+            if at + 8u64 + 16u64 > data.len() {
+                return AUDIO_MAX_VOICES
+            }
             fmt = wav_rd16(data, at + 8u64)
             channels = wav_rd16(data, at + 10u64)
             rate = wav_rd32(data, at + 12u64)
             bits = wav_rd16(data, at + 22u64)
+            // Extensible: real format is the SubFormat GUID's
+            // first u16 at fmt+24.
+            if fmt == 65534u64 && size >= 40u64
+                && at + 8u64 + 26u64 <= data.len() {
+                fmt = wav_rd16(data, at + 32u64)
+            }
         } else if id0 == 100u8 && id1 == 97u8 { // "data"
             data_at = at + 8u64
             data_len = size
         }
+        if size > data.len() { break }
         at = at + 8u64 + size + (size % 2u64)
     }
-    if channels == 0u64 || channels > 2u64 || rate == 0u64
+    if channels == 0u64 || channels > 8u64 || rate == 0u64
         || data_len == 0u64 || data_at >= data.len() {
         return AUDIO_MAX_VOICES
     }
+    if data_at + data_len > data.len() {
+        data_len = data.len() - data_at
+    }
     let bytes_per = bits / 8u64
-    if bytes_per == 0u64 { return AUDIO_MAX_VOICES }
+    if bytes_per == 0u64 || bytes_per > 8u64 {
+        return AUDIO_MAX_VOICES
+    }
+    let out_ch = if channels == 1u64 { 1u64 } else { 2u64 }
     let frames = data_len / (bytes_per * channels)
     let samples = Vec.new<f64>()
     for f in 0..frames {
+        let acc_l: f64 = 0.0
+        let acc_r: f64 = 0.0
         for ch in 0..channels {
             let o = data_at
                 + (f * channels + ch) * bytes_per
-            if o + bytes_per > data.len() {
-                samples.push(0.0)
-                continue
-            }
+            let s: f64 = 0.0
             if fmt == 3u64 && bits == 32u64 {
-                let b = wav_rd32(data, o).to_u32()
-                samples.push(f32.from_bits(b).to_f64())
+                s = f32.from_bits(wav_rd32(data, o).to_u32())
+                    .to_f64()
+            } else if fmt == 3u64 && bits == 64u64 {
+                let lo = wav_rd32(data, o)
+                let hi = wav_rd32(data, o + 4u64)
+                s = f64.from_bits(lo | (hi << 32u64))
             } else if bits == 16u64 {
                 let raw = wav_rd16(data, o)
-                let s = if raw >= 32768u64 {
+                s = (if raw >= 32768u64 {
                     raw.to_f64() - 65536.0
-                } else { raw.to_f64() }
-                samples.push(s / 32768.0)
+                } else { raw.to_f64() }) / 32768.0
+            } else if bits == 24u64 {
+                let raw = data[o].to_u64()
+                    | (data[o + 1u64].to_u64() << 8u64)
+                    | (data[o + 2u64].to_u64() << 16u64)
+                s = (if raw >= 8388608u64 {
+                    raw.to_f64() - 16777216.0
+                } else { raw.to_f64() }) / 8388608.0
+            } else if bits == 32u64 {
+                let raw = wav_rd32(data, o)
+                s = (if raw >= 2147483648u64 {
+                    raw.to_f64() - 4294967296.0
+                } else { raw.to_f64() }) / 2147483648.0
             } else if bits == 8u64 {
-                samples.push((data[o].to_f64() - 128.0) / 128.0)
+                s = (data[o].to_f64() - 128.0) / 128.0
             } else {
                 return AUDIO_MAX_VOICES
             }
+            if ch == 0u64 { acc_l = acc_l + s }
+            else if ch == 1u64 { acc_r = acc_r + s }
+            else {
+                // Centre/surround fold-down, -6 dB.
+                acc_l = acc_l + s * 0.5
+                acc_r = acc_r + s * 0.5
+            }
+        }
+        samples.push(clampf(acc_l, -1.0, 1.0))
+        if out_ch == 2u64 {
+            samples.push(clampf(acc_r, -1.0, 1.0))
         }
     }
-    m.clips.push(AudioClip { rate: rate, channels: channels,
+    m.clips.push(AudioClip { rate: rate, channels: out_ch,
         samples: samples })
     m.clips.len() - 1u64
 }
@@ -312,60 +747,300 @@ pub fn audio_wav_tone_bytes(freq: f64, seconds: f64,
     out
 }
 
+fn comb_delay(i: u64) -> u64 {
+    // 48 kHz Schroeder/Freeverb-style spread, R offset +23.
+    if i == 0u64 { 1214u64 }
+    else if i == 1u64 { 1293u64 }
+    else if i == 2u64 { 1389u64 }
+    else if i == 3u64 { 1475u64 }
+    else if i == 4u64 { 1237u64 }
+    else if i == 5u64 { 1316u64 }
+    else if i == 6u64 { 1412u64 }
+    else { 1498u64 }
+}
+
+fn ap_delay(i: u64) -> u64 {
+    if i == 0u64 { 605u64 }
+    else if i == 1u64 { 480u64 }
+    else if i == 2u64 { 628u64 }
+    else { 503u64 }
+}
+
+// Schroeder reverb over the aux send block, added into the
+// dry block at the smoothed zone wet level. Runs even when
+// wet is small so tails decay across zone exits.
+fn mixer_reverb(mut m: Mixer, n: u64) {
+    let damp_c = m.rev_damp * 0.7
+    let tail: f64 = 0.0
+    for f in 0..n {
+        for ear in 0..2u64 {
+            let input = m.aux[f * 2u64 + ear]
+            let sum: f64 = 0.0
+            for c in 0..4u64 {
+                let ci = ear * 4u64 + c
+                let base = ci * 1600u64
+                let idx = m.comb_idx[ci]
+                let y = m.comb_buf[base + idx]
+                m.comb_lp[ci] = y * (1.0 - damp_c)
+                    + m.comb_lp[ci] * damp_c
+                m.comb_buf[base + idx] = input
+                    + m.comb_lp[ci] * m.rev_decay
+                m.comb_idx[ci] = if idx + 1u64
+                    >= comb_delay(ci) { 0u64 }
+                    else { idx + 1u64 }
+                sum = sum + y
+            }
+            let wet = sum * 0.25
+            for a in 0..2u64 {
+                let ai = ear * 2u64 + a
+                let base = ai * 700u64
+                let idx = m.ap_idx[ai]
+                let buf_out = m.ap_buf[base + idx]
+                let out_s = -wet + buf_out
+                m.ap_buf[base + idx] = wet + buf_out * 0.5
+                m.ap_idx[ai] = if idx + 1u64
+                    >= ap_delay(ai) { 0u64 }
+                    else { idx + 1u64 }
+                wet = out_s
+            }
+            let add = wet * m.rev_wet
+            m.block[f * 2u64 + ear]
+                = m.block[f * 2u64 + ear] + add
+            tail = tail + add.abs()
+        }
+    }
+    m.rev_tail = tail
+}
+
+// Auto reverb send: farther spatial voices are wetter;
+// a voice inside a zone sends more even if the listener is
+// outside it (hearing into the hall).
+fn voice_send(m: Mixer, v: Voice) -> f64 {
+    if v.reverb_send >= 0.0 {
+        return clampf(v.reverb_send, 0.0, 1.0)
+    }
+    if v.spatial {
+        let dist = vlen(vsub(v.pos, m.listener_pos))
+        let send = clampf(0.12 + dist * 0.008, 0.12, 0.55)
+        let (_w, _d, _da, in_zone) = audio_zone_at(m, v.pos)
+        if in_zone { send = clampf(send * 1.6, 0.0, 0.85) }
+        return send
+    }
+    if v.bus == BUS_MUSIC { return 0.12 }
+    if v.bus == BUS_VOICE { return 0.08 }
+    if v.bus == BUS_AMBIENCE { return 0.2 }
+    0.1
+}
+
 // Mix one block into m.block (stereo interleaved f64),
-// voice-major: each voice renders its whole block into the
-// accumulator (cache-friendly, no per-sample voice clone).
-// Spatial gains are block-rate (host updates positions per
-// frame, not per sample): standard AAA split. Occlusion
-// lowpass coefficient falls with occlusion, so blocked
-// voices go muffled, not just quiet. Returns peak.
+// voice-major. Block-rate spatial/ducking/zone parameters
+// with per-voice gain smoothing (no zipper on occlusion or
+// movement). Returns pre-limiter peak.
 pub fn mixer_mix(mut m: Mixer, frames: u64) -> f64 {
     let n = std.num.min(frames, AUDIO_BLOCK)
-    for i in 0..(n * 2u64) { m.block[i] = 0.0 }
+    for i in 0..(n * 2u64) {
+        m.block[i] = 0.0
+        m.aux[i] = 0.0
+    }
+    // Ducking: dialogue bus activity pulls music down fast,
+    // releases slowly. Ambience ducks at half depth.
+    let dialogue: bool = false
+    for v in m.voices {
+        if v.active && v.bus == BUS_VOICE && v.gain > 0.01 {
+            dialogue = true
+        }
+    }
+    let duck_target = if dialogue {
+        1.0 - clampf(m.duck_amount, 0.0, 0.95)
+    } else { 1.0 }
+    let duck_rate = if duck_target < m.duck_current {
+        0.3
+    } else { 0.035 }
+    m.duck_current = m.duck_current
+        + (duck_target - m.duck_current) * duck_rate
+    for b in 0..4u64 { m.bus_eff[b] = m.bus_gain[b] }
+    m.bus_eff[BUS_MUSIC] = m.bus_gain[BUS_MUSIC]
+        * m.duck_current
+    m.bus_eff[BUS_AMBIENCE] = m.bus_gain[BUS_AMBIENCE]
+        * (0.5 + 0.5 * m.duck_current)
+    // Reverb zone at the listener, smoothed across borders.
+    let (zwet, zdecay, zdamp, _in) = audio_zone_at(m,
+        m.listener_pos)
+    m.rev_wet = m.rev_wet + (zwet - m.rev_wet) * 0.08
+    m.rev_decay = m.rev_decay + (zdecay - m.rev_decay) * 0.08
+    m.rev_damp = m.rev_damp + (zdamp - m.rev_damp) * 0.08
+
     for id in 0..m.voices.len() {
         if !m.voices[id].active { continue }
-        let (g, pan) = audio_spatial(m, m.voices[id])
+        let v0 = m.voices[id]
+        let (g, pan) = audio_spatial(m, v0)
         let (gl, gr) = audio_pan_gains(pan)
-        let bus = m.bus_gain[std.num.min(m.voices[id].bus,
-            2u64)]
-        let gain_l = g * gl * bus * m.master
-        let gain_r = g * gr * bus * m.master
-        let occ = clampf(m.voices[id].occlusion, 0.0, 1.0)
-        let lp_a = 1.0 - occ * 0.92
-        let lp_l = m.voices[id].lp_state
-        let lp_r = m.voices[id].lp_state_r
-        let kind = m.voices[id].kind
-        let freq = m.voices[id].freq
-        let phase = m.voices[id].phase
-        let rng = m.voices[id].rng
-        let clip_pos = m.voices[id].clip_pos
-        let age = m.voices[id].age_frames
-        let life = m.voices[id].life_frames
+        let bus = m.bus_eff[std.num.min(v0.bus, 3u64)]
+        let target_l = g * gl * bus * m.master
+        let target_r = g * gr * bus * m.master
+        let gain_l = if v0.prev_gain_l < 0.0 { target_l }
+            else {
+                v0.prev_gain_l
+                    + (target_l - v0.prev_gain_l) * 0.4
+            }
+        let gain_r = if v0.prev_gain_r < 0.0 { target_r }
+            else {
+                v0.prev_gain_r
+                    + (target_r - v0.prev_gain_r) * 0.4
+            }
+        let send = voice_send(m, v0)
+        let occ = audio_occlusion(m, v0)
+        let dist = if v0.spatial {
+            vlen(vsub(v0.pos, m.listener_pos))
+        } else { 0.0 }
+        // Occlusion muffle + air absorption over distance.
+        let lp_a = (1.0 - occ * 0.92)
+            / (1.0 + dist * 0.015)
+        let lp_l = v0.lp_state
+        let lp_r = v0.lp_state_r
+        let kind = v0.kind
+        let freq = v0.freq
+        let phase = v0.phase
+        let rng = v0.rng
+        let rng_r = v0.rng_r
+        let clip_pos = v0.clip_pos
+        let age = v0.age_frames
+        let life = v0.life_frames
+        let pf = clampf(v0.pitch, 0.05, 8.0)
+            * audio_doppler(m, v0)
+        let synth = v0.synth
+        let param = v0.synth_param
+        let s_lp = v0.synth_lp
+        let s_lp_r = v0.synth_lp_r
+        let s_hp = v0.synth_hp
+        let s_hp_r = v0.synth_hp_r
+        let lfo = v0.synth_lfo
         let audible = gain_l != 0.0 || gain_r != 0.0
         for f in 0..n {
             let s: f64 = 0.0
             let s_r: f64 = 0.0
-            if kind == VOICE_TONE {
-                let env = clampf(age.to_f64() / 240.0,
+            // Generic attack/release (footstep/thunder shape
+            // themselves; tone keeps its own below).
+            let attack = if kind == VOICE_SYNTH
+                && synth == SYNTH_FOOTSTEP { 24.0 }
+                else { 240.0 }
+            let env = clampf(age.to_f64() / attack, 0.0, 1.0)
+            let rel = if life > 0u64 && age < life {
+                clampf((life - age).to_f64() / 480.0,
                     0.0, 1.0)
-                let rel = if life > 0u64 && age < life {
-                    clampf((life - age).to_f64() / 480.0,
-                        0.0, 1.0)
-                } else if life > 0u64 { 0.0 } else { 1.0 }
+            } else if life > 0u64 { 0.0 } else { 1.0 }
+            if kind == VOICE_TONE {
                 s = (phase * 6.283185307179586).sin()
                     * env * rel
                 s_r = s
-                phase = phase + freq / AUDIO_RATE.to_f64()
+                phase = phase + freq * pf
+                    / AUDIO_RATE.to_f64()
                 if phase >= 1.0 {
                     phase = phase - phase.floor()
                 }
             } else if kind == VOICE_NOISE {
-                rng = (rng * 1103515245u64 + 12345u64)
+                rng = ((rng % 2147483648u64) * 1103515245u64 + 12345u64)
                     % 2147483648u64
-                s = rng.to_f64() / 1073741824.0 - 1.0
+                s = (rng.to_f64() / 1073741824.0 - 1.0)
+                    * env * rel
                 s_r = s
+            } else if kind == VOICE_SYNTH {
+                rng = ((rng % 2147483648u64) * 1103515245u64 + 12345u64)
+                    % 2147483648u64
+                rng_r = ((rng_r % 2147483648u64) * 1103515245u64
+                    + 12345u64)
+                    % 2147483648u64
+                let w = rng.to_f64() / 1073741824.0 - 1.0
+                let w_r = rng_r.to_f64() / 1073741824.0 - 1.0
+                if synth == SYNTH_WIND {
+                    lfo = lfo + (0.04 + 0.05 * param)
+                        / AUDIO_RATE.to_f64()
+                    if lfo >= 1.0 { lfo = lfo - lfo.floor() }
+                    let gust = clampf(0.62
+                        + 0.38 * (lfo * 6.283185307179586).sin()
+                        + 0.18 * (lfo * 16.9646 + 1.3).sin(),
+                        0.08, 1.15)
+                    let a = 0.012 + 0.055 * param * gust
+                    s_lp = s_lp + a * (w - s_lp)
+                    s_lp_r = s_lp_r + a * (w_r - s_lp_r)
+                    let amp = 2.6 * gust * (0.35 + param)
+                        * env * rel
+                    s = s_lp * amp
+                    s_r = s_lp_r * amp
+                } else if synth == SYNTH_RAIN {
+                    s_lp = s_lp + 0.16 * (w - s_lp)
+                    s_lp_r = s_lp_r + 0.16 * (w_r - s_lp_r)
+                    // Droplet patter: sparse decaying ticks.
+                    if rng % 613u64 < 2u64 { s_hp = 1.0 }
+                    else { s_hp = s_hp * 0.9 }
+                    if rng_r % 719u64 < 2u64 { s_hp_r = 1.0 }
+                    else { s_hp_r = s_hp_r * 0.9 }
+                    let amp = (0.3 + param) * env * rel
+                    s = ((w - s_lp) * 0.5
+                        + s_hp * w.abs() * 0.22) * amp
+                    s_r = ((w_r - s_lp_r) * 0.5
+                        + s_hp_r * w_r.abs() * 0.22) * amp
+                } else if synth == SYNTH_FOOTSTEP {
+                    let t = age.to_f64()
+                        / AUDIO_RATE.to_f64()
+                    let decay = (-t * (20.0 - 9.0 * param))
+                        .exp()
+                    let thump_f = (100.0 + 35.0 * param
+                        - 50.0 * clampf(t * 6.0, 0.0, 1.0))
+                        * pf
+                    phase = phase + thump_f
+                        / AUDIO_RATE.to_f64()
+                    if phase >= 1.0 {
+                        phase = phase - phase.floor()
+                    }
+                    let a = 0.05 + 0.55 * param
+                    s_lp = s_lp + a * (w - s_lp)
+                    s_lp_r = s_lp_r + a * (w_r - s_lp_r)
+                    let amp = decay * env
+                    s = ((phase * 6.283185307179586).sin()
+                        * 0.75 * (1.0 - 0.45 * param)
+                        + s_lp * 1.5) * amp
+                    s_r = ((phase * 6.283185307179586).sin()
+                        * 0.75 * (1.0 - 0.45 * param)
+                        + s_lp_r * 1.5) * amp
+                } else if synth == SYNTH_BIRD {
+                    lfo = lfo + pf
+                        / (AUDIO_RATE.to_f64() * 1.9)
+                    if lfo >= 1.0 { lfo = lfo - lfo.floor() }
+                    if lfo < 0.09 {
+                        let u = lfo / 0.09
+                        let chirp_f = (2300.0
+                            + 1500.0 * (u * 3.14159265358979)
+                                .sin())
+                            * (0.7 + 0.6 * param) * pf
+                        phase = phase + chirp_f
+                            / AUDIO_RATE.to_f64()
+                        if phase >= 1.0 {
+                            phase = phase - phase.floor()
+                        }
+                        s = (phase * 6.283185307179586).sin()
+                            * (u * 3.14159265358979).sin()
+                            * 0.55 * env * rel
+                        s_r = s
+                    }
+                } else { // thunder
+                    lfo = lfo + 0.25 / AUDIO_RATE.to_f64()
+                    if lfo >= 1.0 { lfo = lfo - lfo.floor() }
+                    let a = 0.006 + 0.012 * param
+                    s_lp = s_lp + a * (w - s_lp)
+                    s_lp_r = s_lp_r + a * (w_r - s_lp_r)
+                    let t = age.to_f64()
+                        / AUDIO_RATE.to_f64()
+                    let shape = clampf(t / 0.35, 0.0, 1.0)
+                        * (-t / (0.9 + param)).exp()
+                    let amp = 4.5 * shape
+                        * (0.75 + 0.25
+                            * (lfo * 6.283185307179586).sin())
+                    s = s_lp * amp
+                    s_r = s_lp_r * amp
+                }
             } else {
-                let clip_id = m.voices[id].clip
+                let clip_id = v0.clip
                 if clip_id >= m.clips.len() {
                     m.voices[id].active = false
                     break
@@ -378,7 +1053,7 @@ pub fn mixer_mix(mut m: Mixer, frames: u64) -> f64 {
                     break
                 }
                 if clip_pos >= clip_frames.to_f64() {
-                    if m.voices[id].loop_clip {
+                    if v0.loop_clip {
                         clip_pos = clip_pos
                             - clip_frames.to_f64()
                     } else {
@@ -392,15 +1067,16 @@ pub fn mixer_mix(mut m: Mixer, frames: u64) -> f64 {
                     clip_frames - 1u64)
                 s = lerpf(clip.samples[i0 * clip.channels],
                     clip.samples[i1 * clip.channels], frac)
+                    * env * rel
                 s_r = if clip.channels > 1u64 {
                     lerpf(
                         clip.samples[i0 * clip.channels + 1u64],
                         clip.samples[i1 * clip.channels + 1u64],
-                        frac)
+                        frac) * env * rel
                 } else { s }
                 clip_pos = clip_pos
                     + clip.rate.to_f64()
-                    / AUDIO_RATE.to_f64()
+                    / AUDIO_RATE.to_f64() * pf
             }
             age = age + 1u64
             if audible {
@@ -411,6 +1087,11 @@ pub fn mixer_mix(mut m: Mixer, frames: u64) -> f64 {
                 m.block[f * 2u64 + 1u64]
                     = m.block[f * 2u64 + 1u64]
                     + lp_r * gain_r
+                m.aux[f * 2u64] = m.aux[f * 2u64]
+                    + lp_l * gain_l * send
+                m.aux[f * 2u64 + 1u64]
+                    = m.aux[f * 2u64 + 1u64]
+                    + lp_r * gain_r * send
             }
             if life > 0u64 && age >= life {
                 m.voices[id].active = false
@@ -419,17 +1100,34 @@ pub fn mixer_mix(mut m: Mixer, frames: u64) -> f64 {
         }
         m.voices[id].phase = phase
         m.voices[id].rng = rng
+        m.voices[id].rng_r = rng_r
         m.voices[id].clip_pos = clip_pos
         m.voices[id].age_frames = age
         m.voices[id].lp_state = lp_l
         m.voices[id].lp_state_r = lp_r
+        m.voices[id].synth_lp = s_lp
+        m.voices[id].synth_lp_r = s_lp_r
+        m.voices[id].synth_hp = s_hp
+        m.voices[id].synth_hp_r = s_hp_r
+        m.voices[id].synth_lfo = lfo
+        m.voices[id].prev_gain_l = gain_l
+        m.voices[id].prev_gain_r = gain_r
     }
+    mixer_reverb(mut m, n)
+    // Soft-knee limiter: transparent below 0.85, asymptotes
+    // to 1.0; peak/clipped report the pre-limiter signal.
     let peak: f64 = 0.0
     let clipped: u64 = 0
     for i in 0..(n * 2u64) {
-        let a = m.block[i].abs()
+        let x = m.block[i]
+        let a = x.abs()
         if a > peak { peak = a }
         if a > 1.0 { clipped = clipped + 1u64 }
+        if a > 0.85 {
+            let d = (a - 0.85) / 0.15
+            let y = 0.85 + 0.15 * (d / (1.0 + d))
+            m.block[i] = if x < 0.0 { -y } else { y }
+        }
     }
     m.peak = peak
     m.clipped = clipped
@@ -451,7 +1149,6 @@ pub fn mixer_block_s16(m: Mixer, frames: u64) -> Vec<u8> {
     }
     out
 }
-
 // ---- ALSA output via dlopen (null sink on any failure) ----
 
 pub extern service AudioLib {
@@ -563,6 +1260,62 @@ pub fn audio_close(mut out_dev: AudioOut) needs { AudioLib } {
     }
 }
 
+
+// Test WAV builder: constant 0.5 samples, any PCM width /
+// channel count, optionally WAVE_FORMAT_EXTENSIBLE.
+fn wav_const_bytes(bits: u64, channels: u64, frames: u64,
+    extensible: bool) -> Vec<u8> {
+    let bytes_per = bits / 8u64
+    let data_len = frames * channels * bytes_per
+    let fmt_len = if extensible { 40u64 } else { 16u64 }
+    let out = Vec.new<u8>()
+    for c in [82u8, 73u8, 70u8, 70u8] { out.push(c) }
+    wav_put32(mut out, 36u64 + (fmt_len - 16u64) + data_len)
+    for c in [87u8, 65u8, 86u8, 69u8] { out.push(c) }
+    for c in [102u8, 109u8, 116u8, 32u8] { out.push(c) }
+    wav_put32(mut out, fmt_len)
+    wav_put16(mut out, if extensible { 65534u64 } else { 1u64 })
+    wav_put16(mut out, channels)
+    wav_put32(mut out, 48000u64)
+    wav_put32(mut out, 48000u64 * channels * bytes_per)
+    wav_put16(mut out, channels * bytes_per)
+    wav_put16(mut out, bits)
+    if extensible {
+        wav_put16(mut out, 22u64) // cbSize
+        wav_put16(mut out, bits)  // valid bits
+        wav_put32(mut out, 3u64)  // channel mask
+        wav_put16(mut out, 1u64)  // subformat PCM
+        for _i in 0..14u64 { out.push(0u8) }
+    }
+    for c in [100u8, 97u8, 116u8, 97u8] { out.push(c) }
+    wav_put32(mut out, data_len)
+    for _f in 0..(frames * channels) {
+        if bits == 24u64 {
+            out.push(0u8)
+            out.push(0u8)
+            out.push(64u8) // 0x400000 = +0.5
+        } else if bits == 32u64 {
+            wav_put32(mut out, 1073741824u64) // +0.5
+        } else {
+            wav_put16(mut out, 16384u64) // +0.5
+        }
+    }
+    out
+}
+
+fn block_energy(m: Mixer) -> (f64, f64) {
+    let e: f64 = 0.0
+    let hf: f64 = 0.0
+    let prev: f64 = 0.0
+    for f in 0..AUDIO_BLOCK {
+        let x = m.block[f * 2u64]
+        e = e + x.abs()
+        if f > 0u64 { hf = hf + (x - prev).abs() }
+        prev = x
+    }
+    (e, hf)
+}
+
 pub fn audio_self_test() -> (u64, u64, str) {
     let passed: u64 = 0
     let failed: u64 = 0
@@ -586,15 +1339,14 @@ pub fn audio_self_test() -> (u64, u64, str) {
         passed = passed + 1u64
     } else { failed = failed + 1u64 }
     log = "${log}pan-near=${pan_near} g-near=${g_near} g-far=${g_far} "
-    // Occlusion cuts gain and (via lowpass) high-freq energy.
+    // Manual occlusion cuts gain.
     m.voices[near_r].occlusion = 1.0
     let (g_occ, _po) = audio_spatial(m, m.voices[near_r])
     if g_occ < g_near * 0.2 {
         passed = passed + 1u64
     } else { failed = failed + 1u64 }
     m.voices[near_r].occlusion = 0.0
-    // Mix: energy present, right > left for the right voice,
-    // peak bounded by summed gains, s16 bytes sized right.
+    // Mix: energy present, right > left, s16 sized right.
     let peak = mixer_mix(mut m, AUDIO_BLOCK)
     let e_l: f64 = 0.0
     let e_r: f64 = 0.0
@@ -608,7 +1360,7 @@ pub fn audio_self_test() -> (u64, u64, str) {
         passed = passed + 1u64
     } else { failed = failed + 1u64 }
     log = "${log}peak=${peak} eL=${e_l} eR=${e_r} clipped=${m.clipped} "
-    // WAV roundtrip: synth 220 Hz, parse, play as clip.
+    // WAV roundtrip + malformed rejection.
     let wav = audio_wav_tone_bytes(220.0, 0.25, 24000u64)
     let clip = audio_wav_parse(mut m, wav)
     let bad = audio_wav_parse(mut m,
@@ -625,7 +1377,7 @@ pub fn audio_self_test() -> (u64, u64, str) {
     if clip_voice < AUDIO_MAX_VOICES && peak2 > 0.01 {
         passed = passed + 1u64
     } else { failed = failed + 1u64 }
-    // Noise voice + voice stealing at capacity.
+    // Noise voice + stealing at capacity (equal priority).
     let _n = audio_play_noise(mut m, 0.3, v3(0.0, 0.0, 0.0),
         false, 0.5, 42u64)
     for _i in 0..80u64 {
@@ -637,10 +1389,306 @@ pub fn audio_self_test() -> (u64, u64, str) {
         passed = passed + 1u64
     } else { failed = failed + 1u64 }
     log = "${log}voices=${audio_active_count(m)} stolen=${m.stolen} started=${m.started} "
-    // 64-voice mix cost (the roadmap acceptance number, CPU).
+
+    // --- v2 depth ---
+    // Doppler: approaching source / listener raises pitch,
+    // receding lowers it; still = 1.
+    let dm = mixer_new()
+    mixer_set_listener_full(mut dm, v3(0.0, 0.0, 0.0),
+        v3(1.0, 0.0, 0.0), v3(0.0, 0.0, -1.0),
+        v3(0.0, 0.0, 0.0))
+    let dv = audio_play_tone(mut dm, 440.0, 0.5,
+        v3(0.0, 0.0, -20.0), true, 1.0)
+    let d_still = audio_doppler(dm, dm.voices[dv])
+    audio_voice_move(mut dm, dv, v3(0.0, 0.0, -20.0),
+        v3(0.0, 0.0, 34.3)) // toward listener at c/10
+    let d_approach = audio_doppler(dm, dm.voices[dv])
+    audio_voice_move(mut dm, dv, v3(0.0, 0.0, -20.0),
+        v3(0.0, 0.0, -34.3))
+    let d_recede = audio_doppler(dm, dm.voices[dv])
+    mixer_set_listener_full(mut dm, v3(0.0, 0.0, 0.0),
+        v3(1.0, 0.0, 0.0), v3(0.0, 0.0, -1.0),
+        v3(0.0, 0.0, -34.3)) // listener toward source
+    audio_voice_move(mut dm, dv, v3(0.0, 0.0, -20.0),
+        v3(0.0, 0.0, 0.0))
+    let d_listener = audio_doppler(dm, dm.voices[dv])
+    if d_still == 1.0 && d_approach > 1.09
+        && d_recede < 0.92 && d_listener > 1.09 {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+    log = "${log}doppler=${d_approach}/${d_recede}/${d_listener} "
+
+    // Wall occlusion: wall between occludes, wall beside
+    // does not, two walls stack, same room does not.
+    let wm = mixer_new()
+    mixer_set_listener(mut wm, v3(0.0, 1.6, 0.0),
+        v3(1.0, 0.0, 0.0))
+    audio_add_occluder(mut wm, v3(-5.0, 0.0, -5.2),
+        v3(5.0, 3.0, -5.0), 0.8)
+    let occ_through = audio_wall_occlusion(wm,
+        v3(0.0, 1.6, -10.0))
+    let occ_beside = audio_wall_occlusion(wm,
+        v3(0.0, 1.6, 10.0))
+    let occ_same_side = audio_wall_occlusion(wm,
+        v3(2.0, 1.6, -2.0))
+    audio_add_occluder(mut wm, v3(-5.0, 0.0, -8.2),
+        v3(5.0, 3.0, -8.0), 0.8)
+    let occ_two = audio_wall_occlusion(wm, v3(0.0, 1.6, -10.0))
+    let wv = audio_play_tone(mut wm, 440.0, 0.8,
+        v3(0.0, 1.6, -10.0), true, 1.0)
+    let (g_wall, _pw) = audio_spatial(wm, wm.voices[wv])
+    let cm = mixer_new()
+    mixer_set_listener(mut cm, v3(0.0, 1.6, 0.0),
+        v3(1.0, 0.0, 0.0))
+    let cv = audio_play_tone(mut cm, 440.0, 0.8,
+        v3(0.0, 1.6, -10.0), true, 1.0)
+    let (g_clear, _pc) = audio_spatial(cm, cm.voices[cv])
+    if occ_through > 0.79 && occ_beside == 0.0
+        && occ_same_side == 0.0 && occ_two > 0.95
+        && g_wall < g_clear * 0.25 {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+    log = "${log}wall-occ=${occ_through}/${occ_two} g-wall=${g_wall} g-clear=${g_clear} "
+
+    // Distance models + behind attenuation.
+    let lm = mixer_new()
+    mixer_set_listener_full(mut lm, v3(0.0, 0.0, 0.0),
+        v3(1.0, 0.0, 0.0), v3(0.0, 0.0, -1.0),
+        v3(0.0, 0.0, 0.0))
+    let lv = audio_play_tone(mut lm, 440.0, 1.0,
+        v3(0.0, 0.0, -30.0), true, 1.0)
+    lm.voices[lv].dist_model = DIST_LINEAR
+    let (g_lin, _pl) = audio_spatial(lm, lm.voices[lv])
+    lm.voices[lv].dist_model = DIST_EXPONENTIAL
+    let (g_exp, _pe) = audio_spatial(lm, lm.voices[lv])
+    lm.voices[lv].dist_model = DIST_INVERSE
+    let (g_front, _pf) = audio_spatial(lm, lm.voices[lv])
+    audio_voice_move(mut lm, lv, v3(0.0, 0.0, 30.0),
+        v3(0.0, 0.0, 0.0))
+    let (g_behind, _pb2) = audio_spatial(lm, lm.voices[lv])
+    if g_lin > 0.45 && g_lin < 0.55 && g_exp < g_lin
+        && g_behind < g_front * 0.75
+        && g_behind > g_front * 0.55 {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+    log = "${log}dist-lin=${g_lin} exp=${g_exp} behind=${g_behind}/${g_front} "
+
+    // Reverb zone: cave tail outlives the dry burst and
+    // beats the outdoor tail; zone lookup reports params.
+    let tail_cave: f64 = 0.0
+    let tail_out: f64 = 0.0
+    for arm in 0..2u64 {
+        let rm = mixer_new()
+        mixer_set_listener(mut rm, v3(0.0, 0.0, 0.0),
+            v3(1.0, 0.0, 0.0))
+        if arm == 0u64 {
+            let (wet, decay, damp) = reverb_preset_cave()
+            audio_add_reverb_zone(mut rm, v3(-10.0, -3.0, -10.0),
+                v3(10.0, 5.0, 10.0), wet, decay, damp)
+        }
+        let burst = audio_play_tone(mut rm, 330.0, 0.7,
+            v3(0.0, 0.0, -3.0), true, 0.05)
+        rm.voices[burst].reverb_send = 0.9
+        for _b in 0..30u64 {
+            let _p = mixer_mix(mut rm, AUDIO_BLOCK)
+        }
+        audio_stop(mut rm, burst)
+        let e: f64 = 0.0
+        for _b in 0..20u64 {
+            let _p = mixer_mix(mut rm, AUDIO_BLOCK)
+            e = e + rm.rev_tail
+        }
+        if arm == 0u64 { tail_cave = e } else { tail_out = e }
+    }
+    let zm = mixer_new()
+    let (zw, zd, _zda) = reverb_preset_hall()
+    audio_add_reverb_zone(mut zm, v3(-5.0, 0.0, -5.0),
+        v3(5.0, 4.0, 5.0), zw, zd, 0.35)
+    let (_w1, _d1, _da1, in_z) = audio_zone_at(zm,
+        v3(0.0, 1.0, 0.0))
+    let (_w2, _d2, _da2, out_z) = audio_zone_at(zm,
+        v3(50.0, 1.0, 0.0))
+    if tail_cave > tail_out * 3.0 && tail_cave > 0.5
+        && in_z && !out_z {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+    log = "${log}rev-tail-cave=${tail_cave} out=${tail_out} "
+
+    // Ducking: dialogue pulls music bus down, release after.
+    let km = mixer_new()
+    let _music = audio_play_tone_prio(mut km, 220.0, 0.4,
+        v3(0.0, 0.0, 0.0), false, 0.0, PRIO_NORMAL, BUS_MUSIC)
+    for _b in 0..10u64 { let _p = mixer_mix(mut km,
+        AUDIO_BLOCK) }
+    let duck_before = km.duck_current
+    let dlg = audio_play_tone_prio(mut km, 520.0, 0.4,
+        v3(0.0, 0.0, -2.0), true, 0.0, PRIO_DIALOGUE,
+        BUS_VOICE)
+    for _b in 0..20u64 { let _p = mixer_mix(mut km,
+        AUDIO_BLOCK) }
+    let duck_during = km.duck_current
+    let music_eff = km.bus_eff[BUS_MUSIC]
+    audio_stop(mut km, dlg)
+    for _b in 0..120u64 { let _p = mixer_mix(mut km,
+        AUDIO_BLOCK) }
+    if duck_before > 0.99 && duck_during < 0.45
+        && music_eff < 0.45 && km.duck_current > 0.9 {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+    log = "${log}duck=${duck_during}->${km.duck_current} "
+
+    // Priority stealing: dialogue steals ambience; ambience
+    // is rejected when all voices outrank it; among equals
+    // the quietest goes first.
+    let pm = mixer_new()
+    for _i in 0..AUDIO_MAX_VOICES {
+        let _v = audio_play_synth(mut pm, SYNTH_WIND, 0.2,
+            v3(0.0, 0.0, 0.0), false, 0.0, 0.5, 0u64)
+    }
+    let dlg2 = audio_play_tone_prio(mut pm, 520.0, 0.4,
+        v3(0.0, 0.0, -2.0), true, 1.0, PRIO_DIALOGUE,
+        BUS_VOICE)
+    let stole_amb = dlg2 < AUDIO_MAX_VOICES
+        && pm.voices[dlg2].priority == PRIO_DIALOGUE
+    let qm = mixer_new()
+    for _i in 0..AUDIO_MAX_VOICES {
+        let _v = audio_play_tone_prio(mut qm, 520.0, 0.4,
+            v3(0.0, 0.0, 0.0), false, 0.0, PRIO_DIALOGUE,
+            BUS_VOICE)
+    }
+    let rej = audio_play_synth(mut qm, SYNTH_WIND, 0.2,
+        v3(0.0, 0.0, 0.0), false, 0.0, 0.5, 0u64)
+    let sm = mixer_new()
+    let quiet_id: u64 = 0
+    for i in 0..AUDIO_MAX_VOICES {
+        let gain = if i == 17u64 { 0.001 } else { 0.5 }
+        let id = audio_play_tone(mut sm, 300.0 + i.to_f64(),
+            gain, v3(0.0, 0.0, 0.0), false, 0.0)
+        if i == 17u64 { quiet_id = id }
+    }
+    let newcomer = audio_play_tone(mut sm, 999.0, 0.5,
+        v3(0.0, 0.0, 0.0), false, 0.0)
+    if stole_amb && rej == AUDIO_MAX_VOICES
+        && qm.rejected == 1u64 && newcomer == quiet_id {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+    log = "${log}prio-stole=${dlg2} rejected=${qm.rejected} quiet-steal=${newcomer}/${quiet_id} "
+
+    // Procedural nature: wind/rain/footstep/bird/thunder
+    // all sound; rain is brighter (HF) than wind; a
+    // footstep ends on its own.
+    let synth_e = Vec.filled<f64>(5u64, 0.0)
+    let synth_hf = Vec.filled<f64>(5u64, 0.0)
+    for kind_i in 0..5u64 {
+        let nm = mixer_new()
+        mixer_set_listener(mut nm, v3(0.0, 0.0, 0.0),
+            v3(1.0, 0.0, 0.0))
+        let life = if kind_i == SYNTH_FOOTSTEP { 0.3 }
+            else if kind_i == SYNTH_THUNDER { 3.5 }
+            else { 2.0 }
+        let _v = audio_play_synth(mut nm, kind_i, 0.6,
+            v3(0.0, 0.0, -2.0), true, life, 0.6, 4242u64)
+        let e: f64 = 0.0
+        let hf: f64 = 0.0
+        for _b in 0..40u64 {
+            let _p = mixer_mix(mut nm, AUDIO_BLOCK)
+            let (be, bhf) = block_energy(nm)
+            e = e + be
+            hf = hf + bhf
+        }
+        synth_e[kind_i] = e
+        synth_hf[kind_i] = hf
+        if kind_i == SYNTH_FOOTSTEP {
+            for _b in 0..40u64 {
+                let _p = mixer_mix(mut nm, AUDIO_BLOCK)
+            }
+            if audio_active_count(nm) != 0u64 {
+                failed = failed + 1u64
+            }
+        }
+    }
+    let nature_ok = synth_e[SYNTH_WIND] > 1.0
+        && synth_e[SYNTH_RAIN] > 1.0
+        && synth_e[SYNTH_FOOTSTEP] > 0.5
+        && synth_e[SYNTH_BIRD] > 0.1
+        && synth_e[SYNTH_THUNDER] > 0.5
+        && synth_hf[SYNTH_RAIN] / synth_e[SYNTH_RAIN]
+            > synth_hf[SYNTH_WIND] / synth_e[SYNTH_WIND] * 3.0
+    if nature_ok { passed = passed + 1u64 }
+    else { failed = failed + 1u64 }
+    log = "${log}synth wind=${synth_e[0u64]} rain=${synth_e[1u64]} step=${synth_e[2u64]} bird=${synth_e[3u64]} thunder=${synth_e[4u64]} "
+
+    // WAV depth: 24-bit, 32-bit, extensible, 4ch downmix.
+    let xm = mixer_new()
+    let c24 = audio_wav_parse(mut xm,
+        wav_const_bytes(24u64, 2u64, 100u64, false))
+    let c32 = audio_wav_parse(mut xm,
+        wav_const_bytes(32u64, 1u64, 100u64, false))
+    let cext = audio_wav_parse(mut xm,
+        wav_const_bytes(16u64, 2u64, 100u64, true))
+    let c4 = audio_wav_parse(mut xm,
+        wav_const_bytes(16u64, 4u64, 100u64, false))
+    let wav_ok = c24 < AUDIO_MAX_VOICES
+        && xm.clips[c24].channels == 2u64
+        && (xm.clips[c24].samples[0u64] - 0.5).abs() < 0.001
+        && c32 < AUDIO_MAX_VOICES
+        && (xm.clips[c32].samples[0u64] - 0.5).abs() < 0.001
+        && cext < AUDIO_MAX_VOICES
+        && xm.clips[cext].samples.len() == 200u64
+        && c4 < AUDIO_MAX_VOICES
+        && xm.clips[c4].channels == 2u64
+        && xm.clips[c4].samples.len() == 200u64
+        && xm.clips[c4].samples[0u64] > 0.5
+    if wav_ok { passed = passed + 1u64 }
+    else { failed = failed + 1u64 }
+    log = "${log}wav24=${c24} wav32=${c32} ext=${cext} 4ch=${c4} "
+
+    // Limiter: hot mix reports pre-limiter peak/clips but
+    // the block itself never exceeds 1.0.
+    let hm = mixer_new()
+    for _i in 0..16u64 {
+        let _v = audio_play_tone(mut hm, 440.0, 0.9,
+            v3(0.0, 0.0, 0.0), false, 1.0)
+    }
+    let hot_peak: f64 = 0.0
+    for _b in 0..10u64 {
+        hot_peak = mixer_mix(mut hm, AUDIO_BLOCK)
+    }
+    let block_max: f64 = 0.0
+    for i in 0..(AUDIO_BLOCK * 2u64) {
+        if hm.block[i].abs() > block_max {
+            block_max = hm.block[i].abs()
+        }
+    }
+    if hot_peak > 1.0 && hm.clipped > 0u64
+        && block_max <= 1.0 {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+    log = "${log}hot-peak=${hot_peak} block-max=${block_max} "
+
+    // 64-voice mix cost with walls+zones+reverb (VM CPU).
+    let fm = mixer_new()
+    mixer_set_listener(mut fm, v3(0.0, 1.6, 0.0),
+        v3(1.0, 0.0, 0.0))
+    audio_add_occluder(mut fm, v3(-5.0, 0.0, -5.2),
+        v3(5.0, 3.0, -5.0), 0.8)
+    let (fw, fd, fda) = reverb_preset_hall()
+    audio_add_reverb_zone(mut fm, v3(-20.0, 0.0, -20.0),
+        v3(20.0, 6.0, 20.0), fw, fd, fda)
+    for i in 0..64u64 {
+        if i % 4u64 == 0u64 {
+            let _v = audio_play_synth(mut fm, SYNTH_WIND,
+                0.1, v3(i.to_f64() - 32.0, 1.0, -10.0),
+                true, 0.0, 0.5, i + 1u64)
+        } else {
+            let _v = audio_play_tone(mut fm,
+                200.0 + i.to_f64() * 7.0, 0.05,
+                v3(i.to_f64() - 32.0, 1.0, -10.0), true, 0.0)
+        }
+    }
     let t0 = std.perf.now_ns()
     let reps: u64 = 200
-    for _r in 0..reps { let _p = mixer_mix(mut m,
+    for _r in 0..reps { let _p = mixer_mix(mut fm,
         AUDIO_BLOCK) }
     let mix_ms = (std.perf.now_ns() - t0).to_f64()
         / reps.to_f64() / 1000000.0
@@ -651,5 +1699,5 @@ pub fn audio_self_test() -> (u64, u64, str) {
 test "audio mixer spatial wav voices" {
     let (passed, failed, _log) = audio_self_test()
     assert failed == 0u64
-    assert passed >= 6u64
+    assert passed >= 15u64
 }

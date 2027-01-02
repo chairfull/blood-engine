@@ -7,8 +7,9 @@
 // (sim/npc/ui/gpu-submit/present-wait shaped, but generic:
 // pass names are data) so HUD/report can show mean/p95 per
 // pass and check passes sum against frame ms. GPU timestamp
-// queries are NOT here: bgpu pass timing is the next slice;
-// `gpu` pass today is CPU submit+wait wall time, labelled so.
+// queries live in gpu.blood (GpuTs buckets, P HUD + exit
+// line); the `gpu-submit` pass here stays CPU submit+wait
+// wall time, labelled so.
 namespace atrium
 
 pub const PROF_MAX_ZONES: u64 = 24

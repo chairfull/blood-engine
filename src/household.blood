@@ -1,0 +1,2043 @@
+// Household + door registry, rota work, courting, sleep
+// reckoning (docs/HOUSEHOLD.md). Pure CPU, generic: who lives
+// where, which door is theirs, whether it is locked, who may
+// knock/enter, who clears the snow today, how a suitor earns a
+// household's approval, and what the world does overnight.
+//
+// Door face grammar: a door's appearance IS the household's
+// public state, readable without labels -- paint = status tier,
+// horizontal bands = household size, studs = wealth, knocker =
+// standing, wreath = courting/mourning/festival, lamp = someone
+// home and awake, bar = locked, cleared threshold = today's
+// rota done. hh_door_face derives it; hh_door_face_tris draws
+// it (dynamic tris, same path as pawn_tris). Nothing here is
+// stored twice: change the household and the door changes.
+//
+// Event interface (memory-lane coordination): every state
+// change worth remembering appends one HhEvent to an
+// append-only log (seq monotonic, never edited or removed).
+// 28 kinds, stable ids. A person's memory is a projection of
+// the log capped at 64 entries (hh_memory_for), newest kept --
+// the log is truth, memory is a view. The memory lane can
+// consume the same shape (seq/day/kind/actor/target/household/
+// value) without this module knowing its storage.
+namespace atrium
+
+pub const HH_NONE: u64 = 18446744073709551615
+pub const HH_MEMORY_CAP: u64 = 64
+
+// Resident roles.
+pub const HH_ROLE_HEAD: u64 = 0
+pub const HH_ROLE_SPOUSE: u64 = 1
+pub const HH_ROLE_CHILD: u64 = 2
+pub const HH_ROLE_ELDER: u64 = 3
+pub const HH_ROLE_LODGER: u64 = 4
+pub const HH_ROLE_GUEST: u64 = 5
+
+// Status tiers (door paint). 0 poor .. 3 grand.
+pub const HH_STATUS_MAX: u64 = 3
+
+// Wreath kinds on the door face.
+pub const HH_WREATH_NONE: u64 = 0
+pub const HH_WREATH_COURTING: u64 = 1
+pub const HH_WREATH_MOURNING: u64 = 2
+pub const HH_WREATH_FESTIVAL: u64 = 3
+
+// Knock/enter result codes.
+pub const HH_ADMIT: u64 = 0     // come in
+pub const HH_WAIT: u64 = 1      // knocked, answer pending
+pub const HH_REFUSED: u64 = 2   // answered: no
+pub const HH_NO_ANSWER: u64 = 3 // empty or all asleep
+pub const HH_TRESPASS: u64 = 4  // entered without right
+
+// Rota job kinds.
+pub const HH_JOB_SNOW: u64 = 0
+pub const HH_JOB_WOOD: u64 = 1
+pub const HH_JOB_WATER: u64 = 2
+pub const HH_JOB_SWEEP: u64 = 3
+
+// Job states.
+pub const HH_JOB_OPEN: u64 = 0
+pub const HH_JOB_WORKING: u64 = 1
+pub const HH_JOB_DONE: u64 = 2
+pub const HH_JOB_MISSED: u64 = 3
+
+// Courting stages. Skipping a stage is refused, always.
+pub const HH_COURT_INTERESTED: u64 = 0
+pub const HH_COURT_INTRODUCED: u64 = 1 // met the family
+pub const HH_COURT_COURTING: u64 = 2
+pub const HH_COURT_APPROVED: u64 = 3   // family approval won
+pub const HH_COURT_BETROTHED: u64 = 4
+pub const HH_COURT_MARRIED_IN: u64 = 5
+pub const HH_COURT_REFUSED: u64 = 6
+
+// Courting actions (hh_court_act). Talk is deliberately the
+// weakest lever and capped per day: approval comes from
+// showing up over days, gifts, and work -- not talk-spam.
+pub const HH_ACT_MEET: u64 = 0
+pub const HH_ACT_TALK: u64 = 1
+pub const HH_ACT_GIFT: u64 = 2
+pub const HH_ACT_TASK: u64 = 3  // help with the rota
+pub const HH_ACT_PROPOSE: u64 = 4
+
+// Event kinds: 28, stable ids, append-only (see header).
+pub const HH_EV_KNOCK: u64 = 0
+pub const HH_EV_ADMITTED: u64 = 1
+pub const HH_EV_REFUSED: u64 = 2
+pub const HH_EV_NO_ANSWER: u64 = 3
+pub const HH_EV_TRESPASS: u64 = 4
+pub const HH_EV_LOCKED: u64 = 5
+pub const HH_EV_UNLOCKED: u64 = 6
+pub const HH_EV_GUEST_ARRIVED: u64 = 7
+pub const HH_EV_GUEST_LEFT: u64 = 8
+pub const HH_EV_MOVED_IN: u64 = 9
+pub const HH_EV_MOVED_OUT: u64 = 10
+pub const HH_EV_ROTA_ASSIGNED: u64 = 11
+pub const HH_EV_ROTA_DONE: u64 = 12
+pub const HH_EV_ROTA_MISSED: u64 = 13
+pub const HH_EV_SNOW_CLEARED: u64 = 14
+pub const HH_EV_GIFT: u64 = 15
+pub const HH_EV_TASK_HELPED: u64 = 16
+pub const HH_EV_MET_FAMILY: u64 = 17
+pub const HH_EV_APPROVAL_UP: u64 = 18
+pub const HH_EV_APPROVAL_DOWN: u64 = 19
+pub const HH_EV_BETROTHED: u64 = 20
+pub const HH_EV_MARRIED_IN: u64 = 21
+pub const HH_EV_COURT_REFUSED: u64 = 22
+pub const HH_EV_SLEPT: u64 = 23
+pub const HH_EV_WOKE: u64 = 24
+pub const HH_EV_ATE: u64 = 25
+pub const HH_EV_QUARREL: u64 = 26
+pub const HH_EV_STATUS_CHANGED: u64 = 27
+pub const HH_EV_KIND_COUNT: u64 = 28
+
+pub struct HhEvent {
+    seq: u64       // append order, monotonic, never reused
+    day: u64
+    kind: u64      // HH_EV_*
+    actor: u64     // person id or HH_NONE
+    target: u64    // person id or HH_NONE
+    household: u64
+    value: f64     // kind-specific (approval delta, patches..)
+}
+
+pub struct HhPerson {
+    id: u64
+    npc: u64       // NpcWorld index link, or HH_NONE
+    household: u64 // HH_NONE = no home
+    role: u64
+    hunger: f64    // 0..100 urgency, mirrors npc needs
+    energy: f64
+    social: f64
+    rel_home: f64  // -100..100 feeling toward own household
+    awake: bool
+    home_now: bool // physically in the house
+    guest_until_day: u64 // guests: leave after this day
+}
+
+pub struct HhHousehold {
+    id: u64
+    door: u64
+    head: u64      // person id
+    status: u64    // 0..3, door paint
+    wealth: f64    // 0..100, door studs
+    standing: f64  // 0..100, knocker + approval bar
+    food: f64      // meals in store
+    warmth: f64    // 0..100, sleep quality
+    wreath: u64
+    wreath_until_day: u64
+    festival: bool
+}
+
+pub struct HhDoor {
+    id: u64
+    household: u64
+    pos: V3
+    yaw: f64
+    locked: bool
+    open_frac: f64 // 0 shut .. 1 open (render state)
+    knocker: u64   // person waiting, or HH_NONE
+    knock_answer_at: f64 // world seconds when answered
+    admitted: u64  // person currently admitted, or HH_NONE
+    admitted_until_day: u64
+}
+
+// One patch of rota work (a snow square, a wood pile spot).
+pub struct HhPatch {
+    pos: V3
+    cleared: f64 // 0 untouched .. 1 done
+}
+
+pub struct HhJob {
+    id: u64
+    household: u64
+    kind: u64
+    assignee: u64 // person id, HH_NONE = unassigned
+    day: u64
+    state: u64
+    patches: Vec<HhPatch>
+    patch_idx: u64    // patch the worker is on
+    worker_pos: V3    // visible-work position (path walking)
+    phase: f64        // shovel swing phase, cycles while working
+    swings: u64
+}
+
+pub struct HhCourtship {
+    suitor: u64
+    target: u64
+    household: u64 // target's household: the approver
+    stage: u64
+    approval: f64  // household approval 0..100
+    gifts: u64
+    tasks: u64
+    days_seen: u64 // distinct days the suitor showed up
+    last_day: u64  // last day any action landed (HH_NONE never)
+    talk_day: u64  // last day talk counted (once/day cap)
+    gift_day: u64
+    task_day: u64  // deed help also once/day: days, not spam
+    started_day: u64
+    vetoed: bool   // family veto: blocks APPROVED/propose
+}
+
+pub struct HhWorld {
+    persons: Vec<HhPerson>
+    households: Vec<HhHousehold>
+    doors: Vec<HhDoor>
+    jobs: Vec<HhJob>
+    courts: Vec<HhCourtship>
+    events: Vec<HhEvent> // append-only
+    day: u64
+    hour: f64
+    clock: f64 // world seconds, knock answer timing
+}
+
+pub struct HhMorning {
+    day: u64
+    jobs_done: u64
+    jobs_missed: u64
+    food_used: f64
+    hungry: u64
+    rested: u64
+    guests_left: u64
+    approval_delta: f64
+    events_from: u64 // seq range the night produced
+    events_to: u64
+    line: str        // one minimal summary line
+}
+
+// Derived door appearance: the grammar, as data.
+pub struct HhDoorFace {
+    paint: Col
+    bands: u64      // household size, capped 6
+    studs: u64      // wealth rows, 0..4
+    knocker: u64    // 0 none, 1 ring, 2 hand (standing)
+    wreath: u64
+    lamp_lit: bool  // someone home + awake
+    bar: bool       // locked
+    threshold_clear: bool // today's rota done
+    mark: u64       // household mark glyph id (id % 8)
+}
+
+pub fn hh_world_new() -> HhWorld {
+    HhWorld { persons: Vec.new<HhPerson>(),
+        households: Vec.new<HhHousehold>(),
+        doors: Vec.new<HhDoor>(), jobs: Vec.new<HhJob>(),
+        courts: Vec.new<HhCourtship>(),
+        events: Vec.new<HhEvent>(),
+        day: 1u64, hour: 9.0, clock: 0.0 }
+}
+
+fn hh_emit(mut w: HhWorld, kind: u64, actor: u64,
+    target: u64, household: u64, value: f64) {
+    let seq = w.events.len()
+    w.events.push(HhEvent { seq: seq, day: w.day, kind: kind,
+        actor: actor, target: target, household: household,
+        value: value })
+}
+
+// A person's memory: projection of the append-only log,
+// capped at HH_MEMORY_CAP, newest kept. The log itself is
+// never trimmed.
+pub fn hh_memory_for(w: HhWorld, person: u64) -> Vec<HhEvent> {
+    let out = Vec.new<HhEvent>()
+    let i = w.events.len()
+    while i > 0u64 && out.len() < HH_MEMORY_CAP {
+        i = i - 1u64
+        let e = w.events[i]
+        if e.actor == person || e.target == person {
+            out.push(e)
+        }
+    }
+    // Reverse to chronological.
+    let chron = Vec.new<HhEvent>()
+    let j = out.len()
+    while j > 0u64 {
+        j = j - 1u64
+        chron.push(out[j].clone())
+    }
+    chron
+}
+
+pub fn hh_add_household(mut w: HhWorld, door_pos: V3,
+    yaw: f64, status: u64, wealth: f64, standing: f64)
+    -> u64 {
+    let hid = w.households.len()
+    let did = w.doors.len()
+    w.doors.push(HhDoor { id: did, household: hid,
+        pos: door_pos, yaw: yaw, locked: false,
+        open_frac: 0.0, knocker: HH_NONE,
+        knock_answer_at: 0.0, admitted: HH_NONE,
+        admitted_until_day: 0u64 })
+    w.households.push(HhHousehold { id: hid, door: did,
+        head: HH_NONE,
+        status: std.num.min(status, HH_STATUS_MAX),
+        wealth: clampf(wealth, 0.0, 100.0),
+        standing: clampf(standing, 0.0, 100.0),
+        food: 20.0, warmth: 60.0, wreath: HH_WREATH_NONE,
+        wreath_until_day: 0u64, festival: false })
+    hid
+}
+
+pub fn hh_add_person(mut w: HhWorld, npc: u64,
+    household: u64, role: u64) -> u64 {
+    let id = w.persons.len()
+    w.persons.push(HhPerson { id: id, npc: npc,
+        household: household, role: role,
+        hunger: 30.0, energy: 30.0, social: 30.0,
+        rel_home: 20.0, awake: true, home_now: true,
+        guest_until_day: 0u64 })
+    if household != HH_NONE && household < w.households.len()
+        && role == HH_ROLE_HEAD {
+        let h = w.households[household].clone()
+        h.head = id
+        w.households[household] = h
+    }
+    if household != HH_NONE {
+        hh_emit(mut w, HH_EV_MOVED_IN, id, HH_NONE,
+            household, 0.0)
+    }
+    id
+}
+
+pub fn hh_members(w: HhWorld, household: u64) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    for p in w.persons {
+        if p.household == household
+            && p.role != HH_ROLE_GUEST {
+            out.push(p.id)
+        }
+    }
+    out
+}
+
+pub fn hh_is_member(w: HhWorld, person: u64,
+    household: u64) -> bool {
+    if person >= w.persons.len() { return false }
+    let p = w.persons[person]
+    p.household == household && p.role != HH_ROLE_GUEST
+}
+
+// Guest stay: not a member (no key, no band on the door),
+// eats and sleeps here, leaves in the reckoning once
+// guest_until_day passes. Arrival is on the record.
+pub fn hh_guest_arrive(mut w: HhWorld, person: u64,
+    household: u64, until_day: u64) -> bool {
+    if person >= w.persons.len()
+        || household >= w.households.len() { return false }
+    let p = w.persons[person].clone()
+    p.household = household
+    p.role = HH_ROLE_GUEST
+    p.home_now = true
+    p.guest_until_day = until_day
+    w.persons[person] = p
+    hh_emit(mut w, HH_EV_GUEST_ARRIVED, person, HH_NONE,
+        household, until_day.to_f64())
+    true
+}
+
+// Move a person between households (HH_NONE = homeless).
+// Headship of the old house clears; the door bands follow.
+pub fn hh_move_person(mut w: HhWorld, person: u64,
+    household: u64, role: u64) -> bool {
+    if person >= w.persons.len() { return false }
+    if household != HH_NONE
+        && household >= w.households.len() { return false }
+    let p = w.persons[person].clone()
+    let old = p.household
+    if old != HH_NONE && old < w.households.len()
+        && w.households[old].head == person {
+        let h = w.households[old].clone()
+        h.head = HH_NONE
+        w.households[old] = h
+    }
+    p.household = household
+    p.role = role
+    p.home_now = household != HH_NONE
+    w.persons[person] = p
+    if household != HH_NONE && role == HH_ROLE_HEAD {
+        let h = w.households[household].clone()
+        h.head = person
+        w.households[household] = h
+    }
+    if old != HH_NONE && old != household {
+        hh_emit(mut w, HH_EV_MOVED_OUT, person, HH_NONE,
+            old, 0.0)
+    }
+    if household != HH_NONE {
+        hh_emit(mut w, HH_EV_MOVED_IN, person, HH_NONE,
+            household, 0.0)
+    }
+    true
+}
+
+// Status change repaints the door; on the record.
+pub fn hh_set_status(mut w: HhWorld, household: u64,
+    status: u64) -> bool {
+    if household >= w.households.len() { return false }
+    let h = w.households[household].clone()
+    let next = std.num.min(status, HH_STATUS_MAX)
+    if h.status == next { return true }
+    h.status = next
+    w.households[household] = h
+    hh_emit(mut w, HH_EV_STATUS_CHANGED, HH_NONE, HH_NONE,
+        household, next.to_f64())
+    true
+}
+
+fn hh_anyone_home_awake(w: HhWorld, household: u64) -> bool {
+    for p in w.persons {
+        if p.household == household && p.home_now
+            && p.awake {
+            return true
+        }
+    }
+    false
+}
+
+fn hh_anyone_home(w: HhWorld, household: u64) -> bool {
+    for p in w.persons {
+        if p.household == household && p.home_now {
+            return true
+        }
+    }
+    false
+}
+
+// Approval a household currently holds toward a person:
+// courtship approval if courting here, else standing-based
+// neutral (members 100). Door rules read this.
+pub fn hh_approval_of(w: HhWorld, person: u64,
+    household: u64) -> f64 {
+    if hh_is_member(w, person, household) { return 100.0 }
+    for c in w.courts {
+        if c.suitor == person && c.household == household {
+            if c.stage == HH_COURT_REFUSED { return 10.0 }
+            return c.approval
+        }
+    }
+    25.0
+}
+
+fn hh_court_idx(w: HhWorld, suitor: u64,
+    household: u64) -> u64 {
+    for i in 0..w.courts.len() {
+        if w.courts[i].suitor == suitor
+            && w.courts[i].household == household {
+            return i
+        }
+    }
+    HH_NONE
+}
+
+// ---- door rules: knock / answer / enter / lock -------------
+
+// Knock. Members never knock (key). A stranger/suitor knocks:
+// night or mourning or approval too low -> refused at the
+// door; nobody home/awake -> no answer; otherwise the knock
+// registers and hh_step answers after a short delay (someone
+// walks to the door), admitting if approval clears the
+// household's bar. Returns an HH_* result code.
+pub fn hh_knock(mut w: HhWorld, person: u64, door_id: u64)
+    -> u64 {
+    if door_id >= w.doors.len() { return HH_NO_ANSWER }
+    let door = w.doors[door_id].clone()
+    let hid = door.household
+    hh_emit(mut w, HH_EV_KNOCK, person, HH_NONE, hid, w.hour)
+    if hh_is_member(w, person, hid) {
+        door.open_frac = 1.0
+        w.doors[door_id] = door
+        hh_emit(mut w, HH_EV_ADMITTED, person, HH_NONE,
+            hid, 1.0)
+        return HH_ADMIT
+    }
+    let night = w.hour >= 22.0 || w.hour < 6.0
+    let mourning = w.households[hid].wreath
+        == HH_WREATH_MOURNING
+    let approval = hh_approval_of(w, person, hid)
+    let bar = 20.0 + w.households[hid].standing * 0.3
+    if night || mourning || approval < bar - 25.0 {
+        hh_emit(mut w, HH_EV_REFUSED, person, HH_NONE, hid,
+            approval)
+        return HH_REFUSED
+    }
+    if !hh_anyone_home_awake(w, hid) {
+        hh_emit(mut w, HH_EV_NO_ANSWER, person, HH_NONE,
+            hid, 0.0)
+        return HH_NO_ANSWER
+    }
+    door.knocker = person
+    door.knock_answer_at = w.clock + 4.0
+    w.doors[door_id] = door
+    HH_WAIT
+}
+
+// Advance door clocks: pending knocks get answered, doors
+// ease open/shut. Answer admits when approval clears the bar
+// (or festival: doors open to all by day).
+pub fn hh_step(mut w: HhWorld, dt: f64) {
+    w.clock = w.clock + dt
+    for di in 0..w.doors.len() {
+        let door = w.doors[di].clone()
+        let hid = door.household
+        if door.knocker != HH_NONE
+            && w.clock >= door.knock_answer_at {
+            let person = door.knocker
+            let approval = hh_approval_of(w, person, hid)
+            let bar = 20.0
+                + w.households[hid].standing * 0.3
+            let festival = w.households[hid].festival
+                && w.hour >= 8.0 && w.hour < 20.0
+            door.knocker = HH_NONE
+            if approval >= bar || festival {
+                door.admitted = person
+                door.admitted_until_day = w.day
+                door.open_frac = 1.0
+                hh_emit(mut w, HH_EV_ADMITTED, person,
+                    HH_NONE, hid, approval)
+            } else {
+                hh_emit(mut w, HH_EV_REFUSED, person,
+                    HH_NONE, hid, approval)
+            }
+        }
+        // Doors drift shut unless someone is admitted today.
+        if door.admitted == HH_NONE
+            || door.admitted_until_day < w.day {
+            door.open_frac = clampf(
+                door.open_frac - dt * 0.5, 0.0, 1.0)
+            if door.admitted_until_day < w.day {
+                door.admitted = HH_NONE
+            }
+        }
+        w.doors[di] = door
+    }
+}
+
+// Enter: member with key always; admitted guest/suitor while
+// admission stands; anyone through an unlocked door is a
+// trespass (logged, approval hit) -- never silent. Locked +
+// no right = refused.
+pub fn hh_enter(mut w: HhWorld, person: u64, door_id: u64)
+    -> u64 {
+    if door_id >= w.doors.len() { return HH_REFUSED }
+    let door = w.doors[door_id].clone()
+    let hid = door.household
+    if hh_is_member(w, person, hid) {
+        door.open_frac = 1.0
+        w.doors[door_id] = door
+        if person < w.persons.len() {
+            let p = w.persons[person].clone()
+            p.home_now = true
+            w.persons[person] = p
+        }
+        return HH_ADMIT
+    }
+    if door.admitted == person
+        && door.admitted_until_day >= w.day {
+        door.open_frac = 1.0
+        w.doors[door_id] = door
+        if person < w.persons.len() {
+            let p = w.persons[person].clone()
+            p.home_now = true
+            w.persons[person] = p
+        }
+        return HH_ADMIT
+    }
+    if door.locked {
+        hh_emit(mut w, HH_EV_REFUSED, person, HH_NONE, hid,
+            0.0)
+        return HH_REFUSED
+    }
+    hh_emit(mut w, HH_EV_TRESPASS, person, HH_NONE, hid, 0.0)
+    hh_court_approval(mut w, person, hid, -15.0)
+    HH_TRESPASS
+}
+
+// Only a member locks/unlocks their own door.
+pub fn hh_set_locked(mut w: HhWorld, person: u64,
+    door_id: u64, locked: bool) -> bool {
+    if door_id >= w.doors.len() { return false }
+    let door = w.doors[door_id].clone()
+    if !hh_is_member(w, person, door.household) {
+        return false
+    }
+    if door.locked == locked { return true }
+    door.locked = locked
+    if locked { door.open_frac = 0.0 }
+    w.doors[door_id] = door.clone()
+    hh_emit(mut w,
+        if locked { HH_EV_LOCKED } else { HH_EV_UNLOCKED },
+        person, HH_NONE, door.household, 0.0)
+    true
+}
+
+// ---- door face grammar --------------------------------------
+
+pub fn hh_status_paint(status: u64) -> Col {
+    match status {
+        1u64 => col(0.35, 0.45, 0.30), // green: comfortable
+        2u64 => col(0.20, 0.30, 0.55), // blue: respected
+        3u64 => col(0.45, 0.12, 0.14), // oxblood: grand
+        _ => col(0.42, 0.32, 0.22),    // bare wood: poor
+    }
+}
+
+pub fn hh_door_face(w: HhWorld, door_id: u64) -> HhDoorFace {
+    if door_id >= w.doors.len() {
+        return HhDoorFace { paint: hh_status_paint(0u64),
+            bands: 0u64, studs: 0u64, knocker: 0u64,
+            wreath: HH_WREATH_NONE, lamp_lit: false,
+            bar: true, threshold_clear: false, mark: 0u64 }
+    }
+    let door = w.doors[door_id]
+    let h = w.households[door.household]
+    let members = hh_members(w, door.household).len()
+    let wreath = if h.wreath != HH_WREATH_NONE
+        && h.wreath_until_day >= w.day {
+        h.wreath
+    } else if h.festival {
+        HH_WREATH_FESTIVAL
+    } else {
+        HH_WREATH_NONE
+    }
+    // Threshold clear = today's snow/sweep job for this house
+    // is done (or none was assigned).
+    let threshold = true
+    for job in w.jobs {
+        if job.household == door.household
+            && job.day == w.day
+            && (job.kind == HH_JOB_SNOW
+                || job.kind == HH_JOB_SWEEP)
+            && job.state != HH_JOB_DONE {
+            threshold = false
+        }
+    }
+    HhDoorFace {
+        paint: hh_status_paint(h.status),
+        bands: std.num.min(members, 6u64),
+        studs: clampf(h.wealth / 25.0, 0.0, 4.0).to_u64(),
+        knocker: if h.standing >= 70.0 { 2u64 }
+            else if h.standing >= 35.0 { 1u64 } else { 0u64 },
+        wreath: wreath,
+        lamp_lit: hh_anyone_home_awake(w, door.household),
+        bar: door.locked,
+        threshold_clear: threshold,
+        mark: door.household % 8u64,
+    }
+}
+
+// Draw the face: slab in status paint, one pale band per
+// member, stud rows, knocker, wreath ring, lamp, lock bar,
+// cleared threshold slab. Dynamic tris (pawn_tris path);
+// bounded count, asserted in tests.
+fn hh_door_at(door: HhDoor, right: V3, fwd: V3, lx: f64,
+    ly: f64, lz: f64) -> V3 {
+    vadd(door.pos, vadd(vscale(right, lx),
+        vadd(v3(0.0, ly, 0.0), vscale(fwd, lz))))
+}
+
+pub fn hh_door_face_tris(w: HhWorld, door_id: u64)
+    -> Vec<Tri> {
+    let tris = Vec.new<Tri>()
+    if door_id >= w.doors.len() { return tris }
+    let door = w.doors[door_id]
+    let face = hh_door_face(w, door_id)
+    let yaw = door.yaw
+    // Local frame: right (cos,sin), forward (sin,-cos) in XZ
+    // (pawn convention). Face sits proud of the wall plane.
+    let right = v3(yaw.cos(), 0.0, yaw.sin())
+    let fwd = v3(yaw.sin(), 0.0, -yaw.cos())
+    let dark = col(0.16, 0.13, 0.11)
+    // Slab + frame.
+    add_box(mut tris, hh_door_at(door, right, fwd, 0.0, 1.05, 0.0),
+        v3(1.0, 2.1, 0.08), face.paint, -yaw)
+    add_box(mut tris, hh_door_at(door, right, fwd, 0.0, 2.16, 0.0),
+        v3(1.16, 0.12, 0.12), dark, -yaw)
+    // Bands: one per member, pale, across the slab.
+    for b in 0..face.bands {
+        let y = 0.35 + b.to_f64() * 0.28
+        add_box(mut tris, hh_door_at(door, right, fwd, 0.0, y, 0.055),
+            v3(0.92, 0.07, 0.03), col(0.85, 0.80, 0.68),
+            -yaw)
+    }
+    // Studs: wealth rows of brass dots down both edges.
+    for s in 0..face.studs {
+        let y = 0.45 + s.to_f64() * 0.42
+        for sx in [-0.42f64, 0.42] {
+            add_box(mut tris, hh_door_at(door, right, fwd, sx, y, 0.06),
+                v3(0.06, 0.06, 0.04), col(0.75, 0.58, 0.25),
+                -yaw)
+        }
+    }
+    // Knocker: ring (small torus of boxes) or hand (block).
+    if face.knocker == 1u64 {
+        for k in 0..8u64 {
+            let a = k.to_f64() / 8.0 * 6.2831853
+            add_box(mut tris,
+                hh_door_at(door, right, fwd, a.cos() * 0.09, 1.25 + a.sin() * 0.09,
+                    0.10),
+                v3(0.045, 0.045, 0.04),
+                col(0.30, 0.30, 0.32), -yaw)
+        }
+    } else if face.knocker == 2u64 {
+        add_box(mut tris, hh_door_at(door, right, fwd, 0.0, 1.28, 0.10),
+            v3(0.10, 0.22, 0.06), col(0.75, 0.58, 0.25),
+            -yaw)
+        add_box(mut tris, hh_door_at(door, right, fwd, 0.0, 1.10, 0.10),
+            v3(0.16, 0.06, 0.06), col(0.75, 0.58, 0.25),
+            -yaw)
+    }
+    // Wreath: ring of boxes, colour by kind.
+    if face.wreath != HH_WREATH_NONE {
+        let wc = match face.wreath {
+            1u64 => col(0.75, 0.35, 0.45), // courting rose
+            2u64 => col(0.12, 0.12, 0.14), // mourning black
+            _ => col(0.85, 0.65, 0.20),    // festival gold
+        }
+        for k in 0..12u64 {
+            let a = k.to_f64() / 12.0 * 6.2831853
+            add_box(mut tris,
+                hh_door_at(door, right, fwd, a.cos() * 0.26, 1.62 + a.sin() * 0.26,
+                    0.09),
+                v3(0.09, 0.09, 0.06), wc, -yaw)
+        }
+    }
+    // Lamp beside the door, lit warm when home+awake.
+    let lamp_c = if face.lamp_lit {
+        col(1.0, 0.75, 0.35)
+    } else {
+        col(0.25, 0.24, 0.22)
+    }
+    add_box(mut tris, hh_door_at(door, right, fwd, 0.72, 1.80, 0.10),
+        v3(0.14, 0.20, 0.14), lamp_c, -yaw)
+    add_box(mut tris, hh_door_at(door, right, fwd, 0.72, 1.94, 0.10),
+        v3(0.20, 0.05, 0.20), dark, -yaw)
+    // Lock bar across the slab.
+    if face.bar {
+        add_box(mut tris, hh_door_at(door, right, fwd, 0.0, 1.02, 0.09),
+            v3(1.10, 0.10, 0.06), col(0.22, 0.20, 0.19),
+            -yaw)
+    }
+    // Threshold: cleared stone vs snow-covered.
+    let th_c = if face.threshold_clear {
+        col(0.38, 0.36, 0.34)
+    } else {
+        col(0.92, 0.94, 0.97)
+    }
+    add_box(mut tris, hh_door_at(door, right, fwd, 0.0, 0.03, 0.55),
+        v3(1.30, 0.06, 1.0), th_c, -yaw)
+    tris
+}
+
+// ---- rota: visible work -------------------------------------
+// One job per household per day, assignee rotates among able
+// members (children never, elders only light work). The worker
+// walks the patch path and shovels each patch: phase cycles,
+// cleared rises per swing, patches render snow-white -> dark
+// stone. Work is seen, not just counted.
+
+fn hh_able_for(w: HhWorld, household: u64, kind: u64)
+    -> Vec<u64> {
+    let out = Vec.new<u64>()
+    for p in w.persons {
+        if p.household != household
+            || p.role == HH_ROLE_GUEST
+            || p.role == HH_ROLE_CHILD {
+            continue
+        }
+        if p.role == HH_ROLE_ELDER
+            && kind != HH_JOB_SWEEP && kind != HH_JOB_WATER {
+            continue
+        }
+        out.push(p.id)
+    }
+    out
+}
+
+pub fn hh_rota_assign(mut w: HhWorld, household: u64,
+    kind: u64, patch_pos: Vec<V3>) -> u64 {
+    // One job of a kind per house per day, whoever asks.
+    for job in w.jobs {
+        if job.household == household && job.day == w.day
+            && job.kind == kind {
+            return job.id
+        }
+    }
+    let able = hh_able_for(w, household, kind)
+    let assignee = if able.is_empty() { HH_NONE } else {
+        able[(w.day + household) % able.len()]
+    }
+    let patches = Vec.new<HhPatch>()
+    for pos in patch_pos {
+        patches.push(HhPatch { pos: pos, cleared: 0.0 })
+    }
+    let start = if patches.is_empty() {
+        v3(0.0, 0.0, 0.0)
+    } else { patches[0u64].pos }
+    let id = w.jobs.len()
+    w.jobs.push(HhJob { id: id, household: household,
+        kind: kind, assignee: assignee, day: w.day,
+        state: HH_JOB_OPEN, patches: patches,
+        patch_idx: 0u64, worker_pos: start, phase: 0.0,
+        swings: 0u64 })
+    hh_emit(mut w, HH_EV_ROTA_ASSIGNED, assignee, HH_NONE,
+        household, kind.to_f64())
+    id
+}
+
+// Default day rota: snow path from each door, 6 patches out.
+pub fn hh_rota_assign_day(mut w: HhWorld) {
+    for hi in 0..w.households.len() {
+        let has = false
+        for job in w.jobs {
+            if job.household == hi && job.day == w.day
+                && job.kind == HH_JOB_SNOW {
+                has = true
+            }
+        }
+        if has { continue }
+        let door = w.doors[w.households[hi].door]
+        let fwd = v3(door.yaw.sin(), 0.0, -door.yaw.cos())
+        let pos = Vec.new<V3>()
+        for k in 0..6u64 {
+            pos.push(vadd(door.pos,
+                vscale(fwd, 0.8 + k.to_f64() * 0.9)))
+        }
+        hh_rota_assign(mut w, hi, HH_JOB_SNOW, pos)
+    }
+}
+
+// Shovel pose from swing phase 0..1: bend (torso pitch rad)
+// and lift (blade height m). Dig-toss cycle, pure.
+pub fn hh_shovel_pose(phase: f64) -> (f64, f64) {
+    let t = phase - phase.floor()
+    let bend = 0.25 + 0.45
+        * clampf((t * 6.2831853).sin(), 0.0, 1.0)
+    let lift = 0.55
+        * clampf(((t - 0.35) * 6.2831853).sin(), 0.0, 1.0)
+    (bend, lift)
+}
+
+// Step all open jobs: worker walks patch to patch, shovels.
+pub fn hh_rota_step(mut w: HhWorld, dt: f64) {
+    for ji in 0..w.jobs.len() {
+        let job = w.jobs[ji].clone()
+        if job.state == HH_JOB_DONE
+            || job.state == HH_JOB_MISSED
+            || job.day != w.day
+            || job.assignee == HH_NONE
+            || job.patch_idx >= job.patches.len() {
+            // Unassigned = nobody able: stays open, missed
+            // at night. No ghost worker.
+            continue
+        }
+        job.state = HH_JOB_WORKING
+        let patch = job.patches[job.patch_idx].clone()
+        let dx = patch.pos.x - job.worker_pos.x
+        let dz = patch.pos.z - job.worker_pos.z
+        let d = (dx * dx + dz * dz).sqrt()
+        if d > 0.35 {
+            let step = 1.4 * dt
+            let f = std.num.min(step / d, 1.0)
+            job.worker_pos = v3(
+                job.worker_pos.x + dx * f, patch.pos.y,
+                job.worker_pos.z + dz * f)
+        } else {
+            let before = job.phase.floor()
+            job.phase = job.phase + dt * 0.9
+            if job.phase.floor() > before {
+                job.swings = job.swings + 1u64
+                patch.cleared = clampf(
+                    patch.cleared + 0.34, 0.0, 1.0)
+                job.patches[job.patch_idx] = patch.clone()
+                if patch.cleared >= 1.0 {
+                    job.patch_idx = job.patch_idx + 1u64
+                }
+            }
+        }
+        if job.patch_idx >= job.patches.len() {
+            job.state = HH_JOB_DONE
+            hh_emit(mut w, HH_EV_ROTA_DONE, job.assignee,
+                HH_NONE, job.household, job.kind.to_f64())
+            if job.kind == HH_JOB_SNOW {
+                hh_emit(mut w, HH_EV_SNOW_CLEARED,
+                    job.assignee, HH_NONE, job.household,
+                    job.patches.len().to_f64())
+            }
+        }
+        w.jobs[ji] = job
+    }
+}
+
+// Patches + shovel as dynamic tris: snow white -> dark as
+// cleared rises; shovel handle/blade follow the swing pose.
+pub fn hh_rota_tris(w: HhWorld) -> Vec<Tri> {
+    let tris = Vec.new<Tri>()
+    for job in w.jobs {
+        if job.day != w.day { continue }
+        for patch in job.patches {
+            let c = patch.cleared
+            let colr = col(0.92 - 0.54 * c, 0.94 - 0.58 * c,
+                0.97 - 0.63 * c)
+            add_box(mut tris,
+                v3(patch.pos.x, patch.pos.y + 0.03,
+                    patch.pos.z),
+                v3(0.85, 0.06, 0.85), colr, 0.0)
+        }
+        if job.state == HH_JOB_WORKING
+            && job.patch_idx < job.patches.len() {
+            let patch = job.patches[job.patch_idx]
+            let (bend, lift) = hh_shovel_pose(job.phase)
+            let grip = v3(job.worker_pos.x,
+                job.worker_pos.y + 1.05 - bend * 0.35,
+                job.worker_pos.z)
+            let blade = v3(
+                job.worker_pos.x
+                    + (patch.pos.x - job.worker_pos.x) * 0.8,
+                job.worker_pos.y + 0.05 + lift,
+                job.worker_pos.z
+                    + (patch.pos.z - job.worker_pos.z) * 0.8)
+            // The worker, bent over the shovel: legs, torso
+            // pitched by the swing, head, arms to the grip.
+            // Coat colour by person id, readable at distance.
+            let coats = [col(0.55, 0.20, 0.16),
+                col(0.18, 0.30, 0.50), col(0.25, 0.42, 0.28),
+                col(0.55, 0.42, 0.16)]
+            let coat = coats[job.assignee % 4u64]
+            let wp = job.worker_pos
+            let fx = patch.pos.x - wp.x
+            let fz = patch.pos.z - wp.z
+            let fl = (fx * fx + fz * fz).sqrt()
+            let ux: f64 = if fl > 0.01 { fx / fl } else { 0.0 }
+            let uz: f64 = if fl > 0.01 { fz / fl } else { -1.0 }
+            let hip = v3(wp.x, wp.y + 0.92, wp.z)
+            let shoulder = v3(wp.x + ux * bend * 0.42,
+                wp.y + 1.42 - bend * 0.30,
+                wp.z + uz * bend * 0.42)
+            for side in [-0.14f64, 0.14] {
+                let foot = v3(wp.x - uz * side,
+                    wp.y + 0.03, wp.z + ux * side)
+                add_segment(mut tris, foot, hip, 0.075, 0.075,
+                    0.09, 0.09, col(0.22, 0.20, 0.24))
+            }
+            add_segment(mut tris, hip, shoulder, 0.17, 0.13,
+                0.15, 0.12, coat)
+            add_ellipsoid(mut tris,
+                v3(shoulder.x + ux * 0.10, shoulder.y + 0.24,
+                    shoulder.z + uz * 0.10),
+                v3(0.13, 0.16, 0.13), col(0.82, 0.64, 0.50),
+                0.0)
+            for side in [-0.20f64, 0.20] {
+                let arm = v3(shoulder.x - uz * side,
+                    shoulder.y, shoulder.z + ux * side)
+                add_segment(mut tris, arm, grip, 0.05, 0.05,
+                    0.04, 0.04, coat)
+            }
+            add_segment(mut tris, grip, blade, 0.025, 0.025,
+                0.025, 0.025, col(0.45, 0.32, 0.18))
+            add_box(mut tris, blade, v3(0.34, 0.05, 0.40),
+                col(0.35, 0.36, 0.38), 0.0)
+        }
+    }
+    tris
+}
+
+// ---- courting: deeds, not talk ------------------------------
+// Gates: meet the family first; approval from gifts (+<=8/day),
+// rota help (+12, a real job finished), presence over distinct
+// days; talk +2 once a day and never more. APPROVED needs
+// approval>=70 AND >=2 tasks AND >=1 gift AND >=3 days seen
+// (three proof categories: work, generosity, presence) and no
+// family veto. Rivals court the same person openly: the family
+// will not approve a proposal while a rival leads by >15, and
+// a betrothal refuses every rival. Every refusal carries a
+// reason code; labels are minimal.
+
+pub const HH_REFUSE_NONE: u64 = 0
+pub const HH_REFUSE_NOT_INTRODUCED: u64 = 1
+pub const HH_REFUSE_TOO_SOON: u64 = 2   // same-day repeat
+pub const HH_REFUSE_LOW_APPROVAL: u64 = 3
+pub const HH_REFUSE_NO_DEEDS: u64 = 4   // proof category short
+pub const HH_REFUSE_FAMILY_VETO: u64 = 5
+pub const HH_REFUSE_RIVAL_AHEAD: u64 = 6
+pub const HH_REFUSE_RIVAL_CHOSEN: u64 = 7
+pub const HH_REFUSE_NIGHT: u64 = 8
+pub const HH_REFUSE_MOURNING: u64 = 9
+pub const HH_REFUSE_NO_TASK: u64 = 10  // no open job to help
+pub const HH_REFUSE_CLOSED: u64 = 11   // refused/married already
+
+pub fn hh_refuse_label(reason: u64) -> str {
+    match reason {
+        1u64 => "meet the family first",
+        2u64 => "not again today",
+        3u64 => "approval too low",
+        4u64 => "deeds, not words",
+        5u64 => "family says no",
+        6u64 => "a rival stands ahead",
+        7u64 => "another was chosen",
+        8u64 => "not at night",
+        9u64 => "house in mourning",
+        10u64 => "no work to help with",
+        11u64 => "closed",
+        _ => "",
+    }
+}
+
+pub struct HhCourtResult {
+    ok: bool
+    stage: u64
+    approval: f64
+    reason: u64 // HH_REFUSE_* when !ok
+}
+
+fn hh_court_approval(mut w: HhWorld, suitor: u64,
+    household: u64, delta: f64) {
+    let ci = hh_court_idx(w, suitor, household)
+    if ci == HH_NONE || delta == 0.0 { return }
+    let c = w.courts[ci].clone()
+    c.approval = clampf(c.approval + delta, 0.0, 100.0)
+    w.courts[ci] = c.clone()
+    hh_emit(mut w,
+        if delta > 0.0 { HH_EV_APPROVAL_UP }
+        else { HH_EV_APPROVAL_DOWN },
+        suitor, c.target, household, delta)
+}
+
+pub fn hh_court_begin(mut w: HhWorld, suitor: u64,
+    target: u64) -> u64 {
+    if target >= w.persons.len()
+        || suitor >= w.persons.len()
+        || suitor == target { return HH_NONE }
+    // Children neither court nor are courted; household
+    // members do not court their own house.
+    if w.persons[target].role == HH_ROLE_CHILD
+        || w.persons[suitor].role == HH_ROLE_CHILD {
+        return HH_NONE
+    }
+    let hid = w.persons[target].household
+    if hid == HH_NONE { return HH_NONE }
+    if hh_is_member(w, suitor, hid) { return HH_NONE }
+    let existing = hh_court_idx(w, suitor, hid)
+    if existing != HH_NONE { return existing }
+    let id = w.courts.len()
+    w.courts.push(HhCourtship { suitor: suitor,
+        target: target, household: hid,
+        stage: HH_COURT_INTERESTED, approval: 20.0,
+        gifts: 0u64, tasks: 0u64, days_seen: 0u64,
+        last_day: HH_NONE, talk_day: HH_NONE,
+        gift_day: HH_NONE, task_day: HH_NONE,
+        started_day: w.day,
+        vetoed: false })
+    // Wreath goes up: the street can see it.
+    let h = w.households[hid].clone()
+    if h.wreath == HH_WREATH_NONE {
+        h.wreath = HH_WREATH_COURTING
+        h.wreath_until_day = w.day + 30u64
+        w.households[hid] = h
+    }
+    id
+}
+
+// Family veto: head or elder only. Blocks APPROVED and any
+// proposal however high approval climbs, until lifted by the
+// same authority. Never bypassed by deeds. Binding.
+pub fn hh_family_vetoed(w: HhWorld, suitor: u64,
+    household: u64) -> bool {
+    let ci = hh_court_idx(w, suitor, household)
+    ci != HH_NONE && w.courts[ci].vetoed
+}
+
+// Only head/elder set or lift it. Logged either way.
+pub fn hh_family_set_veto(mut w: HhWorld, member: u64,
+    suitor: u64, household: u64, veto: bool) -> bool {
+    if member >= w.persons.len()
+        || !hh_is_member(w, member, household) {
+        return false
+    }
+    let role = w.persons[member].role
+    if role != HH_ROLE_HEAD && role != HH_ROLE_ELDER {
+        return false
+    }
+    let ci = hh_court_idx(w, suitor, household)
+    if ci == HH_NONE { return false }
+    let c = w.courts[ci].clone()
+    c.vetoed = veto
+    w.courts[ci] = c
+    hh_emit(mut w, HH_EV_COURT_REFUSED, suitor, member,
+        household, if veto { 5.0 } else { -5.0 })
+    true
+}
+
+// Leading suitor for a target: approval + deed weight.
+// HH_NONE when nobody courts them.
+pub fn hh_court_leading(w: HhWorld, target: u64) -> u64 {
+    let best = HH_NONE
+    let best_score = -1.0
+    for c in w.courts {
+        if c.target != target
+            || c.stage == HH_COURT_REFUSED {
+            continue
+        }
+        let score = c.approval + c.tasks.to_f64() * 6.0
+            + c.gifts.to_f64() * 3.0
+            + c.days_seen.to_f64() * 2.0
+        if score > best_score {
+            best_score = score
+            best = c.suitor
+        }
+    }
+    best
+}
+
+fn hh_court_result(w: HhWorld, ci: u64, ok: bool,
+    reason: u64) -> HhCourtResult {
+    HhCourtResult { ok: ok, stage: w.courts[ci].stage,
+        approval: w.courts[ci].approval, reason: reason }
+}
+
+// Auto-advance stages whose gates are met (never past a veto,
+// never skipping: INTRODUCED -> COURTING -> APPROVED).
+fn hh_court_advance(mut w: HhWorld, ci: u64) {
+    let c = w.courts[ci].clone()
+    if c.stage == HH_COURT_INTRODUCED
+        && c.approval >= 30.0 {
+        c.stage = HH_COURT_COURTING
+    }
+    if c.stage == HH_COURT_COURTING
+        && c.approval >= 70.0 && c.tasks >= 2u64
+        && c.gifts >= 1u64 && c.days_seen >= 3u64
+        && !hh_family_vetoed(w, c.suitor, c.household) {
+        c.stage = HH_COURT_APPROVED
+    }
+    w.courts[ci] = c
+}
+
+pub fn hh_court_act(mut w: HhWorld, suitor: u64,
+    target: u64, action: u64, value: f64) -> HhCourtResult {
+    let ci = hh_court_begin(mut w, suitor, target)
+    if ci == HH_NONE {
+        return HhCourtResult { ok: false,
+            stage: HH_COURT_REFUSED, approval: 0.0,
+            reason: HH_REFUSE_CLOSED }
+    }
+    let c0 = w.courts[ci].clone()
+    if c0.stage == HH_COURT_REFUSED
+        || c0.stage == HH_COURT_MARRIED_IN
+        || c0.stage == HH_COURT_BETROTHED {
+        return hh_court_result(w, ci, false,
+            HH_REFUSE_CLOSED)
+    }
+    let hid = c0.household
+    let night = w.hour >= 22.0 || w.hour < 6.0
+    if w.households[hid].wreath == HH_WREATH_MOURNING {
+        return hh_court_result(w, ci, false,
+            HH_REFUSE_MOURNING)
+    }
+    // Presence: a new day showing up counts once, whatever
+    // the action -- but only in person, by day.
+    let seen_today = c0.last_day == w.day
+    if action == HH_ACT_MEET {
+        if c0.stage != HH_COURT_INTERESTED {
+            return hh_court_result(w, ci, false,
+                HH_REFUSE_TOO_SOON)
+        }
+        if night || w.hour < 8.0 || w.hour >= 20.0 {
+            return hh_court_result(w, ci, false,
+                HH_REFUSE_NIGHT)
+        }
+        if !hh_anyone_home_awake(w, hid) {
+            return hh_court_result(w, ci, false,
+                HH_REFUSE_NIGHT)
+        }
+        let c = w.courts[ci].clone()
+        c.stage = HH_COURT_INTRODUCED
+        c.days_seen = c.days_seen + 1u64
+        c.last_day = w.day
+        w.courts[ci] = c
+        hh_emit(mut w, HH_EV_MET_FAMILY, suitor, target,
+            hid, 0.0)
+        hh_court_approval(mut w, suitor, hid, 5.0)
+        hh_court_advance(mut w, ci)
+        return hh_court_result(w, ci, true, HH_REFUSE_NONE)
+    }
+    if c0.stage == HH_COURT_INTERESTED {
+        return hh_court_result(w, ci, false,
+            HH_REFUSE_NOT_INTRODUCED)
+    }
+    if night && action != HH_ACT_TASK {
+        return hh_court_result(w, ci, false,
+            HH_REFUSE_NIGHT)
+    }
+    if action == HH_ACT_TALK {
+        // Talk-once/day, +2, never more. Binding.
+        if c0.talk_day == w.day {
+            return hh_court_result(w, ci, false,
+                HH_REFUSE_TOO_SOON)
+        }
+        let c = w.courts[ci].clone()
+        c.talk_day = w.day
+        if !seen_today {
+            c.days_seen = c.days_seen + 1u64
+            c.last_day = w.day
+        }
+        w.courts[ci] = c
+        hh_court_approval(mut w, suitor, hid, 2.0)
+    } else if action == HH_ACT_GIFT {
+        if c0.gift_day == w.day {
+            return hh_court_result(w, ci, false,
+                HH_REFUSE_TOO_SOON)
+        }
+        let c = w.courts[ci].clone()
+        c.gift_day = w.day
+        c.gifts = c.gifts + 1u64
+        if !seen_today {
+            c.days_seen = c.days_seen + 1u64
+            c.last_day = w.day
+        }
+        w.courts[ci] = c
+        hh_emit(mut w, HH_EV_GIFT, suitor, target, hid,
+            value)
+        hh_court_approval(mut w, suitor, hid,
+            clampf(value, 0.0, 8.0))
+    } else if action == HH_ACT_TASK {
+        if c0.task_day == w.day {
+            return hh_court_result(w, ci, false,
+                HH_REFUSE_TOO_SOON)
+        }
+        // Deed: finish today's open rota job for the house.
+        let job_idx = HH_NONE
+        for ji in 0..w.jobs.len() {
+            if w.jobs[ji].household == hid
+                && w.jobs[ji].day == w.day
+                && w.jobs[ji].state != HH_JOB_DONE
+                && w.jobs[ji].state != HH_JOB_MISSED {
+                job_idx = ji
+                break
+            }
+        }
+        if job_idx == HH_NONE {
+            return hh_court_result(w, ci, false,
+                HH_REFUSE_NO_TASK)
+        }
+        let job = w.jobs[job_idx].clone()
+        for pi in 0..job.patches.len() {
+            let patch = job.patches[pi].clone()
+            patch.cleared = 1.0
+            job.patches[pi] = patch
+        }
+        job.patch_idx = job.patches.len()
+        job.state = HH_JOB_DONE
+        let job_kind = job.kind
+        w.jobs[job_idx] = job
+        hh_emit(mut w, HH_EV_ROTA_DONE, suitor, HH_NONE,
+            hid, job_kind.to_f64())
+        hh_emit(mut w, HH_EV_TASK_HELPED, suitor, target,
+            hid, 12.0)
+        let c = w.courts[ci].clone()
+        c.task_day = w.day
+        c.tasks = c.tasks + 1u64
+        if !seen_today {
+            c.days_seen = c.days_seen + 1u64
+            c.last_day = w.day
+        }
+        w.courts[ci] = c
+        hh_court_approval(mut w, suitor, hid, 12.0)
+    } else if action == HH_ACT_PROPOSE {
+        hh_court_advance(mut w, ci)
+        let c = w.courts[ci].clone()
+        if hh_family_vetoed(w, suitor, hid) {
+            hh_emit(mut w, HH_EV_COURT_REFUSED, suitor,
+                target, hid, 5.0)
+            return hh_court_result(w, ci, false,
+                HH_REFUSE_FAMILY_VETO)
+        }
+        if c.approval < 70.0 {
+            return hh_court_result(w, ci, false,
+                HH_REFUSE_LOW_APPROVAL)
+        }
+        if c.tasks < 2u64 || c.gifts < 1u64
+            || c.days_seen < 3u64 {
+            return hh_court_result(w, ci, false,
+                HH_REFUSE_NO_DEEDS)
+        }
+        // A betrothed/married rival closes the question.
+        for other in w.courts {
+            if other.target == target
+                && other.suitor != suitor
+                && (other.stage == HH_COURT_BETROTHED
+                    || other.stage == HH_COURT_MARRIED_IN) {
+                return hh_court_result(w, ci, false,
+                    HH_REFUSE_RIVAL_CHOSEN)
+            }
+        }
+        // Rivals: family waits while a rival leads clearly.
+        for other in w.courts {
+            if other.target == target
+                && other.suitor != suitor
+                && other.stage != HH_COURT_REFUSED
+                && other.approval > c.approval + 15.0 {
+                return hh_court_result(w, ci, false,
+                    HH_REFUSE_RIVAL_AHEAD)
+            }
+        }
+        if c.stage != HH_COURT_APPROVED {
+            return hh_court_result(w, ci, false,
+                HH_REFUSE_LOW_APPROVAL)
+        }
+        c.stage = HH_COURT_BETROTHED
+        w.courts[ci] = c.clone()
+        hh_emit(mut w, HH_EV_BETROTHED, suitor, target,
+            hid, c.approval)
+        // Rivals are refused, with the reason on record.
+        for oi in 0..w.courts.len() {
+            let other = w.courts[oi].clone()
+            if other.target == target
+                && other.suitor != suitor
+                && other.stage != HH_COURT_REFUSED
+                && other.stage != HH_COURT_MARRIED_IN {
+                other.stage = HH_COURT_REFUSED
+                let rival_id = other.suitor
+                w.courts[oi] = other
+                hh_emit(mut w, HH_EV_COURT_REFUSED,
+                    rival_id, target, hid, 7.0)
+            }
+        }
+        return hh_court_result(w, ci, true, HH_REFUSE_NONE)
+    } else {
+        return hh_court_result(w, ci, false,
+            HH_REFUSE_CLOSED)
+    }
+    hh_court_advance(mut w, ci)
+    hh_court_result(w, ci, true, HH_REFUSE_NONE)
+}
+
+// Marry in: betrothed only, on a later day than the proposal
+// (started_day reused as betrothal marker via event day).
+pub fn hh_court_marry(mut w: HhWorld, suitor: u64,
+    target: u64) -> HhCourtResult {
+    let ci = hh_court_begin(mut w, suitor, target)
+    if ci == HH_NONE {
+        return HhCourtResult { ok: false,
+            stage: HH_COURT_REFUSED, approval: 0.0,
+            reason: HH_REFUSE_CLOSED }
+    }
+    let c = w.courts[ci].clone()
+    if c.stage != HH_COURT_BETROTHED {
+        return hh_court_result(w, ci, false,
+            HH_REFUSE_LOW_APPROVAL)
+    }
+    let betroth_day = w.day
+    for e in w.events {
+        if e.kind == HH_EV_BETROTHED
+            && e.actor == suitor {
+            betroth_day = e.day
+        }
+    }
+    if w.day <= betroth_day {
+        return hh_court_result(w, ci, false,
+            HH_REFUSE_TOO_SOON)
+    }
+    // A veto laid after betrothal still blocks the marriage:
+    // family veto is never bypassed, at any stage.
+    if hh_family_vetoed(w, suitor, c.household) {
+        return hh_court_result(w, ci, false,
+            HH_REFUSE_FAMILY_VETO)
+    }
+    c.stage = HH_COURT_MARRIED_IN
+    w.courts[ci] = c.clone()
+    if suitor < w.persons.len() {
+        let p = w.persons[suitor].clone()
+        let old = p.household
+        p.household = c.household
+        p.role = HH_ROLE_SPOUSE
+        p.home_now = true
+        w.persons[suitor] = p
+        if old != HH_NONE && old != c.household {
+            hh_emit(mut w, HH_EV_MOVED_OUT, suitor,
+                HH_NONE, old, 0.0)
+        }
+    }
+    hh_emit(mut w, HH_EV_MARRIED_IN, suitor, target,
+        c.household, c.approval)
+    hh_emit(mut w, HH_EV_MOVED_IN, suitor, target,
+        c.household, 0.0)
+    // Wreath turns festival for a week; bands +1 by grammar.
+    let h = w.households[c.household].clone()
+    h.wreath = HH_WREATH_FESTIVAL
+    h.wreath_until_day = w.day + 7u64
+    w.households[c.household] = h
+    hh_court_result(w, ci, true, HH_REFUSE_NONE)
+}
+
+// ---- sleep reckoning: the overnight world tick --------------
+// FIXED ORDER, documented and tested (event seq proves it):
+//   1. Night lock: doors lock, admissions end, knockers clear.
+//   2. Guests depart (expired stays leave before they eat).
+//   3. Rota reckoning: today's unfinished jobs -> missed,
+//      done counted; patches re-snow (cleared *= 0.25).
+//   4. Eat: food consumed per member home; shortfall = hungry.
+//   5. Sleep: energy restored by warmth + fed state; hunger
+//      and social rise; SLEPT per household.
+//   6. Relationships: rel_home drifts to household mean;
+//      hungry+cold houses quarrel (deterministic); courtship
+//      neglect decay (-3 if suitor absent yesterday, floor at
+//      stage gate); wreaths expire.
+//   7. Day++ , hour = 07:00, members wake; WOKE per household.
+//   8. New day rota assigned; morning summary built.
+// Reordering breaks tests on purpose: guests must not eat,
+// done jobs must not turn missed, decay lands before summary.
+
+pub fn hh_sleep_reckon(mut w: HhWorld) -> HhMorning {
+    let events_from = w.events.len()
+    let approval_before: f64 = 0.0
+    for c in w.courts { approval_before = approval_before
+        + c.approval }
+    // 1. Night lock.
+    for di in 0..w.doors.len() {
+        let door = w.doors[di].clone()
+        if !door.locked {
+            door.locked = true
+            hh_emit(mut w, HH_EV_LOCKED, HH_NONE, HH_NONE,
+                door.household, 0.0)
+        }
+        door.open_frac = 0.0
+        door.knocker = HH_NONE
+        door.admitted = HH_NONE
+        w.doors[di] = door
+    }
+    // 2. Guests depart.
+    let guests_left: u64 = 0
+    for pi in 0..w.persons.len() {
+        let p = w.persons[pi].clone()
+        if p.role == HH_ROLE_GUEST
+            && p.guest_until_day <= w.day {
+            let hid = p.household
+            p.household = HH_NONE
+            p.home_now = false
+            w.persons[pi] = p
+            guests_left = guests_left + 1u64
+            hh_emit(mut w, HH_EV_GUEST_LEFT, pi, HH_NONE,
+                hid, 0.0)
+        }
+    }
+    // 3. Rota reckoning + re-snow.
+    let jobs_done: u64 = 0
+    let jobs_missed: u64 = 0
+    for ji in 0..w.jobs.len() {
+        let job = w.jobs[ji].clone()
+        if job.day == w.day {
+            if job.state == HH_JOB_DONE {
+                jobs_done = jobs_done + 1u64
+            } else if job.state != HH_JOB_MISSED {
+                job.state = HH_JOB_MISSED
+                jobs_missed = jobs_missed + 1u64
+                hh_emit(mut w, HH_EV_ROTA_MISSED,
+                    job.assignee, HH_NONE, job.household,
+                    job.kind.to_f64())
+            }
+        }
+        for pi in 0..job.patches.len() {
+            let patch = job.patches[pi].clone()
+            patch.cleared = patch.cleared * 0.25
+            job.patches[pi] = patch
+        }
+        w.jobs[ji] = job
+    }
+    // 4. Eat.
+    let food_used: f64 = 0.0
+    let hungry: u64 = 0
+    for hi in 0..w.households.len() {
+        let h = w.households[hi].clone()
+        // Members + guests still staying (expired guests
+        // already left in step 2, before they could eat).
+        let members = Vec.new<u64>()
+        for p in w.persons {
+            if p.household == hi { members.push(p.id) }
+        }
+        let fed: f64 = 0.0
+        for mid in members {
+            if !w.persons[mid].home_now { continue }
+            if h.food >= 1.0 {
+                h.food = h.food - 1.0
+                food_used = food_used + 1.0
+                fed = fed + 1.0
+                let p = w.persons[mid].clone()
+                p.hunger = clampf(p.hunger - 45.0, 0.0, 100.0)
+                w.persons[mid] = p
+            } else {
+                hungry = hungry + 1u64
+                let p = w.persons[mid].clone()
+                p.hunger = clampf(p.hunger + 25.0, 0.0, 100.0)
+                w.persons[mid] = p
+            }
+        }
+        w.households[hi] = h
+        if fed > 0.0 {
+            hh_emit(mut w, HH_EV_ATE, HH_NONE, HH_NONE, hi,
+                fed)
+        }
+    }
+    // 5. Sleep.
+    let rested: u64 = 0
+    for pi in 0..w.persons.len() {
+        let p = w.persons[pi].clone()
+        if p.household == HH_NONE || !p.home_now { continue }
+        let warmth = w.households[p.household].warmth
+        let restore = 35.0 + warmth * 0.55
+            - if p.hunger > 70.0 { 15.0 } else { 0.0 }
+        p.energy = clampf(p.energy - restore, 0.0, 100.0)
+        p.hunger = clampf(p.hunger + 18.0, 0.0, 100.0)
+        p.social = clampf(p.social + 10.0, 0.0, 100.0)
+        p.awake = false
+        if p.energy < 25.0 { rested = rested + 1u64 }
+        w.persons[pi] = p
+    }
+    for hi in 0..w.households.len() {
+        hh_emit(mut w, HH_EV_SLEPT, HH_NONE, HH_NONE, hi,
+            w.households[hi].warmth)
+    }
+    // 6. Relationships + courtship neglect + wreath expiry.
+    for hi in 0..w.households.len() {
+        let members = hh_members(w, hi)
+        if members.is_empty() { continue }
+        let mean: f64 = 0.0
+        for mid in members {
+            mean = mean + w.persons[mid].rel_home
+        }
+        mean = mean / members.len().to_f64()
+        let h = w.households[hi]
+        let quarrel = h.food <= 0.0 && h.warmth < 35.0
+        for mid in members {
+            let p = w.persons[mid].clone()
+            p.rel_home = clampf(
+                p.rel_home + (mean - p.rel_home) * 0.15
+                - if quarrel { 4.0 } else { 0.0 },
+                -100.0, 100.0)
+            w.persons[mid] = p
+        }
+        if quarrel {
+            hh_emit(mut w, HH_EV_QUARREL, HH_NONE, HH_NONE,
+                hi, 0.0)
+        }
+        if h.wreath != HH_WREATH_NONE
+            && h.wreath_until_day <= w.day {
+            let hh = h.clone()
+            hh.wreath = HH_WREATH_NONE
+            w.households[hi] = hh
+        }
+    }
+    for ci in 0..w.courts.len() {
+        let c = w.courts[ci].clone()
+        if c.stage == HH_COURT_REFUSED
+            || c.stage == HH_COURT_MARRIED_IN
+            || c.stage == HH_COURT_BETROTHED {
+            continue
+        }
+        // Absent yesterday (and not just started): decay,
+        // but never below the current stage's floor.
+        if c.last_day != w.day
+            && c.started_day < w.day {
+            let floor = match c.stage {
+                3u64 => 70.0, 2u64 => 30.0, _ => 10.0,
+            }
+            if c.approval > floor {
+                hh_court_approval(mut w, c.suitor,
+                    c.household, -3.0)
+                let c2 = w.courts[ci].clone()
+                if c2.approval < floor {
+                    c2.approval = floor
+                    w.courts[ci] = c2
+                }
+            }
+        }
+    }
+    // 7. New day, wake.
+    w.day = w.day + 1u64
+    w.hour = 7.0
+    for pi in 0..w.persons.len() {
+        let p = w.persons[pi].clone()
+        if p.household != HH_NONE && p.home_now {
+            p.awake = true
+            w.persons[pi] = p
+        }
+    }
+    for hi in 0..w.households.len() {
+        hh_emit(mut w, HH_EV_WOKE, HH_NONE, HH_NONE, hi,
+            w.day.to_f64())
+    }
+    // 8. New rota + summary.
+    hh_rota_assign_day(mut w)
+    let approval_after: f64 = 0.0
+    for c in w.courts { approval_after = approval_after
+        + c.approval }
+    let delta = approval_after - approval_before
+    let line = "day ${w.day} · rota ${jobs_done} done ${jobs_missed} missed · food -${food_used} · hungry ${hungry} · rested ${rested} · approval ${delta}"
+    HhMorning { day: w.day, jobs_done: jobs_done,
+        jobs_missed: jobs_missed, food_used: food_used,
+        hungry: hungry, rested: rested,
+        guests_left: guests_left, approval_delta: delta,
+        events_from: events_from, events_to: w.events.len(),
+        line: line }
+}
+
+// ---- demo world + self test ---------------------------------
+// Three houses on a lane: poor cottage, comfortable family,
+// grand house in mourning. Persons are npc-index linked 0.. .
+
+pub fn hh_demo_world() -> HhWorld {
+    let w = hh_world_new()
+    let a = hh_add_household(mut w, v3(0.0, 0.0, 0.0), 0.0,
+        0u64, 10.0, 20.0)
+    hh_add_person(mut w, 0u64, a, HH_ROLE_HEAD)
+    hh_add_person(mut w, 1u64, a, HH_ROLE_SPOUSE)
+    let b = hh_add_household(mut w, v3(14.0, 0.0, 0.0), 0.0,
+        2u64, 65.0, 55.0)
+    hh_add_person(mut w, 2u64, b, HH_ROLE_HEAD)
+    hh_add_person(mut w, 3u64, b, HH_ROLE_SPOUSE)
+    hh_add_person(mut w, 4u64, b, HH_ROLE_CHILD)
+    hh_add_person(mut w, 5u64, b, HH_ROLE_ELDER)
+    let c = hh_add_household(mut w, v3(30.0, 0.0, 0.0), 0.0,
+        3u64, 95.0, 85.0)
+    hh_add_person(mut w, 6u64, c, HH_ROLE_HEAD)
+    hh_add_person(mut w, 7u64, c, HH_ROLE_ELDER)
+    let h = w.households[c].clone()
+    h.wreath = HH_WREATH_MOURNING
+    h.wreath_until_day = 3u64
+    w.households[c] = h
+    // A suitor with no home of his own yet.
+    hh_add_person(mut w, 8u64, HH_NONE, HH_ROLE_LODGER)
+    hh_rota_assign_day(mut w)
+    w
+}
+
+fn hh_first_seq(w: HhWorld, from: u64, kind: u64) -> u64 {
+    for e in w.events {
+        if e.seq >= from && e.kind == kind {
+            return e.seq
+        }
+    }
+    HH_NONE
+}
+
+pub fn hh_self_test() -> (u64, u64, str) {
+    let passed: u64 = 0
+    let failed: u64 = 0
+    let log = ""
+    let w = hh_demo_world()
+    // Registry + grammar: paint/bands/studs/knocker/wreath.
+    let fa = hh_door_face(w, 0u64)
+    let fb = hh_door_face(w, 1u64)
+    let fc = hh_door_face(w, 2u64)
+    if fa.bands == 2u64 && fb.bands == 4u64
+        && fa.knocker == 0u64 && fb.knocker == 1u64
+        && fc.knocker == 2u64
+        && fc.wreath == HH_WREATH_MOURNING
+        && fa.paint.r != fb.paint.r
+        && fb.studs == 2u64 && fc.studs == 3u64
+        && fa.lamp_lit && !fa.threshold_clear {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+    log = "${log}face bands=${fa.bands}/${fb.bands} knocker=${fa.knocker}/${fb.knocker}/${fc.knocker} "
+    // Door tris bounded, locked adds the bar.
+    let tris_open = hh_door_face_tris(w, 1u64).len()
+    let head_b = w.households[1u64].head
+    let locked_ok = hh_set_locked(mut w, head_b, 1u64, true)
+    let tris_locked = hh_door_face_tris(w, 1u64).len()
+    if locked_ok && tris_locked > tris_open
+        && tris_locked < 1200u64
+        && hh_door_face(w, 1u64).bar {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+    log = "${log}door-tris ${tris_open}->${tris_locked} "
+    // Knock rules: suitor waits then admitted (approval 20
+    // vs bar 20+55*0.3=36.5 -> refused); mourning refused;
+    // member walks in; locked stranger refused; unlocked
+    // stranger trespasses and is logged.
+    let suitor = w.persons.len() - 1u64
+    hh_court_begin(mut w, suitor, 3u64)
+    let knock1 = hh_knock(mut w, suitor, 1u64)
+    hh_step(mut w, 5.0)
+    let knock_mourn = hh_knock(mut w, suitor, 2u64)
+    let member_in = hh_enter(mut w, head_b, 1u64)
+    let stranger_locked = hh_enter(mut w, suitor, 1u64)
+    hh_set_locked(mut w, head_b, 1u64, false)
+    let trespass = hh_enter(mut w, suitor, 1u64)
+    if knock1 == HH_WAIT && knock_mourn == HH_REFUSED
+        && member_in == HH_ADMIT
+        && stranger_locked == HH_REFUSED
+        && trespass == HH_TRESPASS {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+    log = "${log}knock wait/mourn/member/locked/trespass ok "
+    // Rota: worker walks + shovels patches clear, job done,
+    // threshold flips clear, shovel pose cycles.
+    let w2 = hh_demo_world()
+    for _i in 0..3600u64 { hh_rota_step(mut w2, 1.0 / 60.0) }
+    let done_jobs = 0u64
+    for job in w2.jobs {
+        if job.state == HH_JOB_DONE {
+            done_jobs = done_jobs + 1u64
+        }
+    }
+    let (bend0, _l0) = hh_shovel_pose(0.25)
+    let (bend1, lift1) = hh_shovel_pose(0.6)
+    if done_jobs == 3u64
+        && hh_door_face(w2, 0u64).threshold_clear
+        && bend0 > bend1 && lift1 > 0.1
+        && hh_rota_tris(w2).len() > 0u64 {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+    log = "${log}rota done=${done_jobs}/3 "
+    // Courting: talk-spam capped, deeds gate, veto, rivals.
+    let w3 = hh_demo_world()
+    let s3 = w3.persons.len() - 1u64
+    let early_talk = hh_court_act(mut w3, s3, 3u64,
+        HH_ACT_TALK, 0.0)
+    let meet = hh_court_act(mut w3, s3, 3u64, HH_ACT_MEET,
+        0.0)
+    let talk1 = hh_court_act(mut w3, s3, 3u64, HH_ACT_TALK,
+        0.0)
+    let talk2 = hh_court_act(mut w3, s3, 3u64, HH_ACT_TALK,
+        0.0)
+    let gift = hh_court_act(mut w3, s3, 3u64, HH_ACT_GIFT,
+        99.0)
+    let task = hh_court_act(mut w3, s3, 3u64, HH_ACT_TASK,
+        0.0)
+    let propose_early = hh_court_act(mut w3, s3, 3u64,
+        HH_ACT_PROPOSE, 0.0)
+    if !early_talk.ok
+        && early_talk.reason == HH_REFUSE_NOT_INTRODUCED
+        && meet.ok && talk1.ok && !talk2.ok
+        && talk2.reason == HH_REFUSE_TOO_SOON
+        && gift.ok && task.ok && !propose_early.ok
+        && talk1.approval < gift.approval
+        && gift.approval <= 20.0 + 5.0 + 2.0 + 8.0 {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+    log = "${log}court meet/talk-cap/gift/task ok "
+    // Sleep: fixed order via event seq, summary minimal.
+    let w4 = hh_demo_world()
+    // Finish house A job, leave others; guest expiring today.
+    let guest = hh_add_person(mut w4, 99u64, 0u64,
+        HH_ROLE_GUEST)
+    let gp = w4.persons[guest].clone()
+    gp.guest_until_day = w4.day
+    w4.persons[guest] = gp
+    for _i in 0..3600u64 { hh_rota_step(mut w4, 1.0 / 60.0) }
+    // Re-open house B job to force a miss.
+    let jb = w4.jobs[1u64].clone()
+    jb.state = HH_JOB_WORKING
+    w4.jobs[1u64] = jb
+    let food_before = w4.households[0u64].food
+    let morning = hh_sleep_reckon(mut w4)
+    let order_ok = hh_first_seq(w4, morning.events_from, HH_EV_LOCKED)
+        < hh_first_seq(w4, morning.events_from, HH_EV_GUEST_LEFT)
+        && hh_first_seq(w4, morning.events_from, HH_EV_GUEST_LEFT)
+            < hh_first_seq(w4, morning.events_from, HH_EV_ROTA_MISSED)
+        && hh_first_seq(w4, morning.events_from, HH_EV_ROTA_MISSED) < hh_first_seq(w4, morning.events_from, HH_EV_ATE)
+        && hh_first_seq(w4, morning.events_from, HH_EV_ATE) < hh_first_seq(w4, morning.events_from, HH_EV_SLEPT)
+        && hh_first_seq(w4, morning.events_from, HH_EV_SLEPT) < hh_first_seq(w4, morning.events_from, HH_EV_WOKE)
+        && hh_first_seq(w4, morning.events_from, HH_EV_WOKE)
+            < hh_first_seq(w4, morning.events_from, HH_EV_ROTA_ASSIGNED)
+    if order_ok && morning.day == 2u64
+        && morning.jobs_missed == 1u64
+        && morning.jobs_done == 2u64
+        && morning.guests_left == 1u64
+        && w4.households[0u64].food == food_before - 2.0
+        && w4.doors[0u64].locked
+        && morning.line.contains("day 2") {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+    log = "${log}sleep \"${morning.line}\" "
+    // Memory projection cap 64, log itself append-only.
+    let w5 = hh_demo_world()
+    for _i in 0..200u64 {
+        hh_emit(mut w5, HH_EV_KNOCK, 0u64, HH_NONE, 0u64,
+            0.0)
+    }
+    let mem = hh_memory_for(w5, 0u64)
+    if mem.len() == HH_MEMORY_CAP
+        && w5.events.len() > 200u64
+        && mem[mem.len() - 1u64].seq
+            == w5.events[w5.events.len() - 1u64].seq {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+    log = "${log}memory cap=${mem.len()}/${w5.events.len()} "
+    (passed, failed, log)
+}
+
+test "household door grammar knock rota court sleep" {
+    let (passed, failed, _log) = hh_self_test()
+    assert failed == 0u64
+    assert passed >= 7u64
+}
+
+test "courting deeds veto rivals full path to married-in" {
+    let w = hh_demo_world()
+    let suitor = w.persons.len() - 1u64
+    let rival = hh_add_person(mut w, 50u64, HH_NONE,
+        HH_ROLE_LODGER)
+    // Rival starts too; suitor does the deeds over 4 days.
+    assert hh_court_act(mut w, rival, 3u64, HH_ACT_MEET,
+        0.0).ok
+    assert hh_court_act(mut w, suitor, 3u64, HH_ACT_MEET,
+        0.0).ok
+    for _d in 0..4u64 {
+        hh_rota_assign_day(mut w)
+        let _t = hh_court_act(mut w, suitor, 3u64,
+            HH_ACT_TALK, 0.0)
+        let _g = hh_court_act(mut w, suitor, 3u64,
+            HH_ACT_GIFT, 8.0)
+        let _k = hh_court_act(mut w, suitor, 3u64,
+            HH_ACT_TASK, 0.0)
+        hh_sleep_reckon(mut w)
+        w.hour = 10.0
+    }
+    assert hh_court_leading(w, 3u64) == suitor
+    let ci = hh_court_idx(w, suitor, 1u64)
+    assert w.courts[ci].stage == HH_COURT_APPROVED
+    assert w.courts[ci].tasks >= 2u64
+    assert w.courts[ci].days_seen >= 3u64
+    // Family veto blocks the proposal outright.
+    let head = w.households[1u64].head
+    assert hh_family_set_veto(mut w, head, suitor, 1u64,
+        true)
+    let vetoed = hh_court_act(mut w, suitor, 3u64,
+        HH_ACT_PROPOSE, 0.0)
+    assert !vetoed.ok
+    assert vetoed.reason == HH_REFUSE_FAMILY_VETO
+    // A child cannot lift it; the head can.
+    assert !hh_family_set_veto(mut w, 4u64, suitor, 1u64,
+        false)
+    assert hh_family_set_veto(mut w, head, suitor, 1u64,
+        false)
+    let bands_before = hh_door_face(w, 1u64).bands
+    let propose = hh_court_act(mut w, suitor, 3u64,
+        HH_ACT_PROPOSE, 0.0)
+    assert propose.ok
+    assert propose.stage == HH_COURT_BETROTHED
+    // Rival refused with reason on record.
+    let ri = hh_court_idx(w, rival, 1u64)
+    assert w.courts[ri].stage == HH_COURT_REFUSED
+    // Marry next day: household + door bands grow.
+    let too_soon = hh_court_marry(mut w, suitor, 3u64)
+    assert !too_soon.ok
+    hh_sleep_reckon(mut w)
+    let marry = hh_court_marry(mut w, suitor, 3u64)
+    assert marry.ok
+    assert hh_is_member(w, suitor, 1u64)
+    assert hh_door_face(w, 1u64).bands == bands_before + 1u64
+    assert hh_door_face(w, 1u64).wreath
+        == HH_WREATH_FESTIVAL
+}
+
+test "sleep reckoning order and neglect decay" {
+    let w = hh_demo_world()
+    let suitor = w.persons.len() - 1u64
+    assert hh_court_act(mut w, suitor, 3u64, HH_ACT_MEET,
+        0.0).ok
+    let ci = hh_court_idx(w, suitor, 1u64)
+    let approval0 = w.courts[ci].approval
+    // Two nights absent: decay applies, floor respected.
+    hh_sleep_reckon(mut w)
+    hh_sleep_reckon(mut w)
+    assert w.courts[ci].approval < approval0
+    assert w.courts[ci].approval >= 10.0
+    assert w.day == 3u64 && w.hour == 7.0
+    // Everyone home is awake, doors locked, rota for today.
+    assert w.persons[0u64].awake
+    assert w.doors[0u64].locked
+    let today_jobs = 0u64
+    for job in w.jobs {
+        if job.day == w.day {
+            today_jobs = today_jobs + 1u64
+        }
+    }
+    assert today_jobs == 3u64
+    // Event seq strictly increasing (append-only).
+    for i in 1..w.events.len() {
+        assert w.events[i].seq == w.events[i - 1u64].seq
+            + 1u64
+    }
+}
+
+// Lane for shot-household: snow ground, plain walls, the
+// doors carry all the information (grammar), rota patches
+// and workers in front. No labels anywhere.
+pub fn hh_demo_tris(w: HhWorld) -> Vec<Tri> {
+    let tris = Vec.new<Tri>()
+    add_box(mut tris, v3(15.0, -0.06, -3.0),
+        v3(52.0, 0.12, 22.0), col(0.90, 0.92, 0.96), 0.0)
+    for h in w.households {
+        let door = w.doors[h.door]
+        let face = hh_door_face(w, h.door)
+        let wall = col(0.62, 0.58, 0.52)
+        add_box(mut tris, v3(door.pos.x, 1.6, door.pos.z + 0.35),
+            v3(6.4, 3.2, 0.4), wall, 0.0)
+        add_box(mut tris, v3(door.pos.x, 3.35, door.pos.z + 0.2),
+            v3(7.0, 0.3, 1.6), col(0.30, 0.24, 0.20), 0.0)
+        // Windows: warm when the lamp grammar says home.
+        let win = if face.lamp_lit {
+            col(1.0, 0.72, 0.32)
+        } else { col(0.20, 0.22, 0.28) }
+        for sx in [-2.1f64, 2.1] {
+            add_box(mut tris,
+                v3(door.pos.x + sx, 1.7, door.pos.z + 0.12),
+                v3(0.9, 1.1, 0.08), win, 0.0)
+        }
+        let face_tris = hh_door_face_tris(w, h.door)
+        for t in face_tris { tris.push(t) }
+    }
+    let rota = hh_rota_tris(w)
+    for t in rota { tris.push(t) }
+    tris
+}
+
+test "household registry guest status move and rota guards" {
+    let w = hh_demo_world()
+    // Guest: arrives on record, no band, eats, then leaves.
+    let guest = hh_add_person(mut w, 60u64, HH_NONE,
+        HH_ROLE_LODGER)
+    assert hh_guest_arrive(mut w, guest, 0u64, w.day + 5u64)
+    assert hh_door_face(w, 0u64).bands == 2u64
+    assert !hh_is_member(w, guest, 0u64)
+    let food0 = w.households[0u64].food
+    hh_sleep_reckon(mut w)
+    assert w.households[0u64].food == food0 - 3.0
+    assert w.persons[guest].household == 0u64
+    // Status repaints the door.
+    let paint0 = hh_door_face(w, 0u64).paint
+    assert hh_set_status(mut w, 0u64, 3u64)
+    assert hh_door_face(w, 0u64).paint.r != paint0.r
+    // Move out: bands drop, headship clears.
+    let head = w.households[0u64].head
+    assert hh_move_person(mut w, head, HH_NONE,
+        HH_ROLE_LODGER)
+    assert w.households[0u64].head == HH_NONE
+    assert hh_door_face(w, 0u64).bands == 1u64
+    // Rota: duplicate assign returns the same job; children
+    // and elders never get snow; unassigned stays open.
+    let w2 = hh_demo_world()
+    hh_rota_assign_day(mut w2)
+    let jobs_n = w2.jobs.len()
+    hh_rota_assign_day(mut w2)
+    assert w2.jobs.len() == jobs_n
+    for job in w2.jobs {
+        assert job.assignee != 4u64 // child
+        assert w2.persons[job.assignee].role
+            != HH_ROLE_ELDER
+    }
+    let lone = hh_add_household(mut w2, v3(50.0, 0.0, 0.0),
+        0.0, 0u64, 0.0, 0.0)
+    hh_add_person(mut w2, 61u64, lone, HH_ROLE_CHILD)
+    let pos = Vec.new<V3>()
+    pos.push(v3(50.0, 0.0, -1.0))
+    let orphan = hh_rota_assign(mut w2, lone, HH_JOB_SNOW,
+        pos)
+    assert w2.jobs[orphan].assignee == HH_NONE
+    for _i in 0..600u64 { hh_rota_step(mut w2, 1.0 / 60.0) }
+    assert w2.jobs[orphan].state == HH_JOB_OPEN
+    // Invalid door face is a safe blank, not a crash.
+    assert hh_door_face(w2, 999u64).bands == 0u64
+}
+
+test "courting rival ahead night task cap chosen guards" {
+    let w = hh_demo_world()
+    let suitor = w.persons.len() - 1u64
+    let rival = hh_add_person(mut w, 51u64, HH_NONE,
+        HH_ROLE_LODGER)
+    // Children / own-house courting never starts.
+    assert hh_court_begin(mut w, suitor, 4u64) == HH_NONE
+    assert hh_court_begin(mut w, 2u64, 3u64) == HH_NONE
+    assert hh_court_act(mut w, suitor, 3u64, HH_ACT_MEET,
+        0.0).ok
+    assert hh_court_act(mut w, rival, 3u64, HH_ACT_MEET,
+        0.0).ok
+    // Task help once a day, like talk and gifts.
+    assert hh_court_act(mut w, suitor, 3u64, HH_ACT_TASK,
+        0.0).ok
+    hh_rota_assign(mut w, 1u64, HH_JOB_WOOD,
+        Vec.new<V3>())
+    let task2 = hh_court_act(mut w, suitor, 3u64,
+        HH_ACT_TASK, 0.0)
+    assert !task2.ok
+    assert task2.reason == HH_REFUSE_TOO_SOON
+    // Night: talk/gift/propose refused, work allowed.
+    w.hour = 23.0
+    let night_talk = hh_court_act(mut w, suitor, 3u64,
+        HH_ACT_TALK, 0.0)
+    assert !night_talk.ok
+    assert night_talk.reason == HH_REFUSE_NIGHT
+    w.hour = 10.0
+    // Rival far ahead: proposal waits even at full proof.
+    let ci = hh_court_idx(w, suitor, 1u64)
+    let c = w.courts[ci].clone()
+    c.approval = 75.0
+    c.tasks = 2u64
+    c.gifts = 1u64
+    c.days_seen = 3u64
+    c.stage = HH_COURT_COURTING
+    w.courts[ci] = c
+    let ri = hh_court_idx(w, rival, 1u64)
+    let r = w.courts[ri].clone()
+    r.approval = 95.0
+    w.courts[ri] = r
+    let ahead = hh_court_act(mut w, suitor, 3u64,
+        HH_ACT_PROPOSE, 0.0)
+    assert !ahead.ok
+    assert ahead.reason == HH_REFUSE_RIVAL_AHEAD
+    // Rival betrothed: chosen, closed for the suitor.
+    let r2 = w.courts[ri].clone()
+    r2.stage = HH_COURT_BETROTHED
+    w.courts[ri] = r2
+    let chosen = hh_court_act(mut w, suitor, 3u64,
+        HH_ACT_PROPOSE, 0.0)
+    assert !chosen.ok
+    assert chosen.reason == HH_REFUSE_RIVAL_CHOSEN
+}
+
+test "family veto after betrothal blocks marriage" {
+    let w = hh_demo_world()
+    let suitor = w.persons.len() - 1u64
+    assert hh_court_act(mut w, suitor, 3u64, HH_ACT_MEET,
+        0.0).ok
+    let ci = hh_court_idx(w, suitor, 1u64)
+    let c = w.courts[ci].clone()
+    c.approval = 80.0
+    c.tasks = 2u64
+    c.gifts = 1u64
+    c.days_seen = 3u64
+    c.stage = HH_COURT_COURTING
+    w.courts[ci] = c
+    assert hh_court_act(mut w, suitor, 3u64,
+        HH_ACT_PROPOSE, 0.0).ok
+    hh_sleep_reckon(mut w)
+    let elder = 5u64
+    assert hh_family_set_veto(mut w, elder, suitor, 1u64,
+        true)
+    let blocked = hh_court_marry(mut w, suitor, 3u64)
+    assert !blocked.ok
+    assert blocked.reason == HH_REFUSE_FAMILY_VETO
+    assert hh_family_set_veto(mut w, elder, suitor, 1u64,
+        false)
+    assert hh_court_marry(mut w, suitor, 3u64).ok
+}

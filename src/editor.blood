@@ -1,0 +1,538 @@
+// Agent editor tooling: stamp-document edit verbs, hot-reload
+// watch hash, screenshot-diff QA, scene inspect JSON.
+// The world document (.stamps, docs/TERRAIN.md) is the editor
+// surface: agents edit it with CLI verbs or any text editor,
+// `play --watch` rebakes it live. No GUI editor, ever.
+// Pure functions here; file IO + verb dispatch in atrium.blood,
+// live reload wiring in play.blood. See docs/EDITOR.md.
+namespace atrium
+
+// ---- names ----------------------------------------------------------
+pub fn editor_kind_name(kind: u64) -> str {
+    if kind == 0u64 { "mountain" }
+    else if kind == 1u64 { "valley" }
+    else if kind == 2u64 { "pad" }
+    else if kind == 3u64 { "biome" }
+    else { "unknown" }
+}
+
+pub fn editor_kind_parse(s: str) -> i64 {
+    if s == "mountain" || s == "0" { 0i64 }
+    else if s == "valley" || s == "1" { 1i64 }
+    else if s == "pad" || s == "2" { 2i64 }
+    else if s == "biome" || s == "3" { 3i64 }
+    else { -1i64 }
+}
+
+pub fn editor_biome_name(b: u64) -> str {
+    if b == 0u64 { "grass" }
+    else if b == 1u64 { "rock" }
+    else if b == 2u64 { "sand" }
+    else if b == 3u64 { "snow" }
+    else if b == 4u64 { "forest" }
+    else { "unknown" }
+}
+
+pub fn editor_biome_parse(s: str) -> i64 {
+    if s == "grass" || s == "0" { 0i64 }
+    else if s == "rock" || s == "1" { 1i64 }
+    else if s == "sand" || s == "2" { 2i64 }
+    else if s == "snow" || s == "3" { 3i64 }
+    else if s == "forest" || s == "4" { 4i64 }
+    else { -1i64 }
+}
+
+// ---- number formatting: 4 decimals, trailing zeros trimmed ---------
+// Round-trip safe through stamp_doc_parse (plain decimal only).
+pub fn editor_fmt(v: f64) -> str {
+    if v != v { return "0" } // NaN never reaches a document
+    let scaled = v * 10000.0
+    let r = if scaled >= 0.0 { (scaled + 0.5).floor().to_i64() }
+        else { (scaled - 0.5).ceil().to_i64() }
+    if r == 0i64 { return "0" }
+    let neg = r < 0i64
+    let a = if neg { -r } else { r }
+    let whole = a / 10000i64
+    let frac = a % 10000i64
+    let sign = if neg { "-" } else { "" }
+    if frac == 0i64 { return "${sign}${whole}" }
+    let f = "${frac}"
+    let padded = if frac < 10i64 { "000${f}" }
+        else if frac < 100i64 { "00${f}" }
+        else if frac < 1000i64 { "0${f}" }
+        else { f }
+    let end = padded.len()
+    while end > 0u64 && padded.byte(end - 1u64) == 48u8 {
+        end = end - 1u64
+    }
+    "${sign}${whole}.${padded[0u64..end]}"
+}
+
+fn editor_pts_str(pts: Vec<f64>) -> str {
+    let s = ""
+    for k in 0..pts.len() {
+        s = "${s} ${editor_fmt(pts[k])}"
+    }
+    s
+}
+
+// ---- serialise: canonical .stamps text ------------------------------
+// Comments from the source are not preserved (the document is
+// data; canonical form is what edit verbs write back).
+pub fn stamp_doc_serialize(doc: StampDoc) -> str {
+    let s = "# stamp document (canonical; docs/TERRAIN.md)\n"
+    s = "${s}seed ${doc.seed}\nsize ${editor_fmt(doc.size)}\n"
+    s = "${s}water ${editor_fmt(doc.water)}\n"
+    s = "${s}detail ${editor_fmt(doc.detail_amp)} ${editor_fmt(doc.detail_scale)}\n"
+    for st in doc.stamps {
+        let count = st.pts.len() / 2u64
+        if st.kind == 2u64 {
+            s = "${s}pad ${editor_fmt(st.height)} ${editor_fmt(st.falloff)} ${editor_fmt(st.detail)} ${st.biome} ${count}${editor_pts_str(st.pts)}\n"
+        } else {
+            s = "${s}stamp ${st.kind} ${editor_fmt(st.height)} ${editor_fmt(st.falloff)} ${editor_fmt(st.detail)} ${st.biome} ${count}${editor_pts_str(st.pts)}\n"
+        }
+    }
+    for r in doc.roads {
+        let count = r.pts.len() / 2u64
+        s = "${s}road ${editor_fmt(r.width)} ${editor_fmt(r.grade)} ${count}${editor_pts_str(r.pts)}\n"
+    }
+    s
+}
+
+// ---- validation: "" = ok, else one-line reason ----------------------
+// Edit verbs and hot reload refuse invalid documents and keep
+// the old world; a typo must never blank the scene.
+pub fn editor_validate(doc: StampDoc) -> str {
+    if doc.size <= 0.0 || doc.size != doc.size {
+        return "size must be > 0"
+    }
+    if doc.detail_scale <= 0.0 { return "detail scale must be > 0" }
+    for i in 0..doc.stamps.len() {
+        let st = doc.stamps[i]
+        if st.kind > 3u64 {
+            return "stamp ${i} kind ${st.kind} unknown (0..3)"
+        }
+        if st.biome > 4u64 {
+            return "stamp ${i} biome ${st.biome} unknown (0..4)"
+        }
+        if st.falloff < 0.0 { return "stamp ${i} falloff < 0" }
+        if st.detail < 0.0 || st.detail > 1.0 {
+            return "stamp ${i} detail outside 0..1"
+        }
+        if st.pts.len() < 6u64 || st.pts.len() % 2u64 != 0u64 {
+            return "stamp ${i} needs >= 3 points"
+        }
+        for k in 0..st.pts.len() {
+            if st.pts[k] != st.pts[k] {
+                return "stamp ${i} point ${k} is NaN"
+            }
+        }
+    }
+    for i in 0..doc.roads.len() {
+        let r = doc.roads[i]
+        if r.width <= 0.0 { return "road ${i} width must be > 0" }
+        if r.grade < 0.0 { return "road ${i} grade < 0" }
+        if r.pts.len() < 4u64 || r.pts.len() % 2u64 != 0u64 {
+            return "road ${i} needs >= 2 points"
+        }
+    }
+    ""
+}
+
+// ---- edit ops (pure; index-checked, false = refused) ----------------
+pub fn editor_add_stamp(mut doc: StampDoc, kind: u64,
+    height: f64, falloff: f64, detail: f64, biome: u64,
+    pts: Vec<f64>) -> bool {
+    if kind > 3u64 || biome > 4u64 || pts.len() < 6u64
+        || pts.len() % 2u64 != 0u64 { return false }
+    doc.stamps.push(Stamp { kind: kind, height: height,
+        falloff: falloff, detail: detail, biome: biome,
+        pts: pts.clone() })
+    true
+}
+
+pub fn editor_add_road(mut doc: StampDoc, width: f64,
+    grade: f64, pts: Vec<f64>) -> bool {
+    if width <= 0.0 || pts.len() < 4u64
+        || pts.len() % 2u64 != 0u64 { return false }
+    doc.roads.push(Road { width: width, grade: grade,
+        pts: pts.clone() })
+    true
+}
+
+pub fn editor_move_stamp(mut doc: StampDoc, idx: u64,
+    dx: f64, dz: f64) -> bool {
+    if idx >= doc.stamps.len() { return false }
+    let st = doc.stamps[idx].clone()
+    for k in 0..(st.pts.len() / 2u64) {
+        st.pts[k * 2u64] = st.pts[k * 2u64] + dx
+        st.pts[k * 2u64 + 1u64] = st.pts[k * 2u64 + 1u64] + dz
+    }
+    doc.stamps[idx] = st
+    true
+}
+
+pub fn editor_move_road(mut doc: StampDoc, idx: u64,
+    dx: f64, dz: f64) -> bool {
+    if idx >= doc.roads.len() { return false }
+    let r = doc.roads[idx].clone()
+    for k in 0..(r.pts.len() / 2u64) {
+        r.pts[k * 2u64] = r.pts[k * 2u64] + dx
+        r.pts[k * 2u64 + 1u64] = r.pts[k * 2u64 + 1u64] + dz
+    }
+    doc.roads[idx] = r
+    true
+}
+
+pub fn editor_delete_stamp(mut doc: StampDoc, idx: u64) -> bool {
+    if idx >= doc.stamps.len() { return false }
+    let kept = Vec.new<Stamp>()
+    for i in 0..doc.stamps.len() {
+        if i != idx { kept.push(doc.stamps[i].clone()) }
+    }
+    doc.stamps = kept
+    true
+}
+
+pub fn editor_delete_road(mut doc: StampDoc, idx: u64) -> bool {
+    if idx >= doc.roads.len() { return false }
+    let kept = Vec.new<Road>()
+    for i in 0..doc.roads.len() {
+        if i != idx { kept.push(doc.roads[i].clone()) }
+    }
+    doc.roads = kept
+    true
+}
+
+// Biome paint: a biome-only stamp (kind 3) as a 12-gon disc.
+// Height untouched (kind 3 never raises/carves in the bake).
+pub fn editor_paint_biome(mut doc: StampDoc, biome: u64,
+    x: f64, z: f64, radius: f64, falloff: f64) -> bool {
+    if biome > 4u64 || radius <= 0.0 { return false }
+    let pts = Vec.new<f64>()
+    for i in 0..12u64 {
+        let a = i.to_f64() / 12.0 * 6.283185307179586
+        pts.push(x + a.cos() * radius)
+        pts.push(z + a.sin() * radius)
+    }
+    doc.stamps.push(Stamp { kind: 3u64, height: 0.0,
+        falloff: falloff, detail: 0.35, biome: biome,
+        pts: pts.clone() })
+    true
+}
+
+pub fn editor_set_stamp_biome(mut doc: StampDoc, idx: u64,
+    biome: u64) -> bool {
+    if idx >= doc.stamps.len() || biome > 4u64 { return false }
+    let st = doc.stamps[idx].clone()
+    st.biome = biome
+    doc.stamps[idx] = st
+    true
+}
+
+pub fn editor_set_stamp_height(mut doc: StampDoc, idx: u64,
+    height: f64) -> bool {
+    if idx >= doc.stamps.len() { return false }
+    let st = doc.stamps[idx].clone()
+    st.height = height
+    doc.stamps[idx] = st
+    true
+}
+
+pub fn editor_centroid(pts: Vec<f64>) -> (f64, f64) {
+    let count = pts.len() / 2u64
+    if count == 0u64 { return (0.0, 0.0) }
+    let cx: f64 = 0.0
+    let cz: f64 = 0.0
+    for k in 0..count {
+        cx = cx + pts[k * 2u64]
+        cz = cz + pts[k * 2u64 + 1u64]
+    }
+    (cx / count.to_f64(), cz / count.to_f64())
+}
+
+// ---- watch hash: FNV-1a over raw bytes ------------------------------
+// Hot reload polls this; content hash, not mtime (editors that
+// rewrite identical bytes must not rebake the world).
+@overflow(wrap)
+pub fn editor_hash(data: Vec<u8>) -> u64 {
+    let h: u64 = 14695981039346656037
+    for b in data {
+        h = (h ^ b.to_u64()) * 1099511628211
+    }
+    h
+}
+
+// ---- screenshot diff -------------------------------------------------
+pub struct ShotDiff {
+    w: u64
+    h: u64
+    changed: u64
+    total: u64
+    mean_abs: f64
+    max_delta: u64
+    changed_frac: f64
+}
+
+// a/b: packed pixels, `channels` per pixel (3 or 4; alpha
+// ignored). Caller checks dimensions match first.
+pub fn shot_diff(a: Vec<u8>, b: Vec<u8>, w: u64, h: u64,
+    channels: u64, threshold: u64) -> ShotDiff {
+    let total = w * h
+    let changed: u64 = 0
+    let sum: f64 = 0.0
+    let max_d: u64 = 0
+    let need = total * channels
+    if a.len() < need || b.len() < need || channels < 3u64 {
+        return ShotDiff { w: w, h: h, changed: total,
+            total: total, mean_abs: 255.0, max_delta: 255u64,
+            changed_frac: 1.0 }
+    }
+    for p in 0..total {
+        let base = p * channels
+        let px_changed = false
+        for c in 0..3u64 {
+            let av = a[base + c].to_u64()
+            let bv = b[base + c].to_u64()
+            let d = if av > bv { av - bv } else { bv - av }
+            sum = sum + d.to_f64()
+            if d > max_d { max_d = d }
+            if d > threshold { px_changed = true }
+        }
+        if px_changed { changed = changed + 1u64 }
+    }
+    ShotDiff { w: w, h: h, changed: changed, total: total,
+        mean_abs: if total > 0u64 {
+            sum / (total * 3u64).to_f64() } else { 0.0 },
+        max_delta: max_d,
+        changed_frac: if total > 0u64 {
+            changed.to_f64() / total.to_f64() } else { 0.0 } }
+}
+
+// Diff visualisation RGBA: changed = red, unchanged = dim grey
+// of the first image (structure stays readable).
+pub fn shot_diff_rgba(a: Vec<u8>, b: Vec<u8>, w: u64, h: u64,
+    channels: u64, threshold: u64) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    let total = w * h
+    for p in 0..total {
+        let base = p * channels
+        if base + 2u64 >= a.len() || base + 2u64 >= b.len() {
+            out.push(255u8); out.push(0u8)
+            out.push(255u8); out.push(255u8)
+            continue
+        }
+        let px_changed = false
+        for c in 0..3u64 {
+            let av = a[base + c].to_u64()
+            let bv = b[base + c].to_u64()
+            let d = if av > bv { av - bv } else { bv - av }
+            if d > threshold { px_changed = true }
+        }
+        if px_changed {
+            out.push(255u8); out.push(32u8)
+            out.push(32u8); out.push(255u8)
+        } else {
+            let g = ((a[base].to_u64() + a[base + 1u64].to_u64()
+                + a[base + 2u64].to_u64()) / 6u64).to_u8()
+            out.push(g); out.push(g); out.push(g)
+            out.push(255u8)
+        }
+    }
+    out
+}
+
+// ---- scene inspect JSON ----------------------------------------------
+fn editor_json_escape(s: str) -> str {
+    let out = ""
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 34u8 { out = "${out}\\\"" }
+        else if b == 92u8 { out = "${out}\\\\" }
+        else if b < 32u8 { out = "${out} " }
+        else { out = "${out}${s[i..i + 1u64]}" }
+    }
+    out
+}
+
+fn editor_pts_json(pts: Vec<f64>) -> str {
+    let s = "["
+    for k in 0..(pts.len() / 2u64) {
+        if k > 0u64 { s = "${s}," }
+        s = "${s}[${editor_fmt(pts[k * 2u64])},${editor_fmt(pts[k * 2u64 + 1u64])}]"
+    }
+    "${s}]"
+}
+
+// One JSON object: document + stamps/roads + baked tile stats.
+// `path` is a label only. Agents pipe this to jq; keep it
+// valid JSON with no trailing prose.
+pub fn editor_inspect_json(path: str, doc: StampDoc,
+    tile: TerrainTile) -> str {
+    let hmin: f64 = 1000000.0
+    let hmax: f64 = -1000000.0
+    let hsum: f64 = 0.0
+    let walk: u64 = 0
+    let road_cells: u64 = 0
+    let biome_counts = Vec.filled<u64>(5u64, 0u64)
+    for i in 0..tile.height.len() {
+        let hv = tile.height[i]
+        if hv < hmin { hmin = hv }
+        if hv > hmax { hmax = hv }
+        hsum = hsum + hv
+        walk = walk + tile.walkable[i]
+        if tile.road_mask[i] > 0.3 {
+            road_cells = road_cells + 1u64
+        }
+        if tile.biome[i] < 5u64 {
+            biome_counts[tile.biome[i]]
+                = biome_counts[tile.biome[i]] + 1u64
+        }
+    }
+    let cells = tile.height.len()
+    let s = "{\"doc\":\"${editor_json_escape(path)}\",\"seed\":${doc.seed},\"size\":${editor_fmt(doc.size)},\"water\":${editor_fmt(doc.water)},\"detail_amp\":${editor_fmt(doc.detail_amp)},\"detail_scale\":${editor_fmt(doc.detail_scale)},\"valid\":\"${editor_json_escape(editor_validate(doc))}\",\"stamps\":["
+    for i in 0..doc.stamps.len() {
+        let st = doc.stamps[i]
+        let (cx, cz) = editor_centroid(st.pts)
+        if i > 0u64 { s = "${s}," }
+        s = "${s}{\"index\":${i},\"kind\":${st.kind},\"kind_name\":\"${editor_kind_name(st.kind)}\",\"height\":${editor_fmt(st.height)},\"falloff\":${editor_fmt(st.falloff)},\"detail\":${editor_fmt(st.detail)},\"biome\":${st.biome},\"biome_name\":\"${editor_biome_name(st.biome)}\",\"centroid\":[${editor_fmt(cx)},${editor_fmt(cz)}],\"pts\":${editor_pts_json(st.pts)}}"
+    }
+    s = "${s}],\"roads\":["
+    for i in 0..doc.roads.len() {
+        let r = doc.roads[i]
+        let (cx, cz) = editor_centroid(r.pts)
+        if i > 0u64 { s = "${s}," }
+        s = "${s}{\"index\":${i},\"width\":${editor_fmt(r.width)},\"grade\":${editor_fmt(r.grade)},\"centroid\":[${editor_fmt(cx)},${editor_fmt(cz)}],\"pts\":${editor_pts_json(r.pts)}}"
+    }
+    s = "${s}],\"tile\":{\"n\":${tile.n},\"cells\":${cells},\"height_min\":${editor_fmt(hmin)},\"height_max\":${editor_fmt(hmax)},\"height_mean\":${editor_fmt(if cells > 0u64 { hsum / cells.to_f64() } else { 0.0 })},\"walkable\":${walk},\"road_cells\":${road_cells},\"biome_cells\":{\"grass\":${biome_counts[0u64]},\"rock\":${biome_counts[1u64]},\"sand\":${biome_counts[2u64]},\"snow\":${biome_counts[3u64]},\"forest\":${biome_counts[4u64]}}}}"
+    s
+}
+
+test "editor fmt round-trips through parse" {
+    assert editor_fmt(0.0) == "0"
+    assert editor_fmt(9.0) == "9"
+    assert editor_fmt(-150.25) == "-150.25"
+    assert editor_fmt(0.07) == "0.07"
+    assert editor_fmt(1.5) == "1.5"
+    assert editor_fmt(-0.00004) == "0"
+}
+
+test "editor serialize reparse is stable" {
+    let doc = stamp_doc_parse(move std.bytes.of_str(
+        "seed 42\nsize 400\nwater 1.5\ndetail 11 55\nstamp 0 60 60 1 1 4 -200 -200 0 -200 0 0 -200 0\npad 8 30 0 0 4 40 40 120 40 120 120 40 120\nroad 5 0.08 3 -180 160 0 80 160 40\n"))
+    let text = stamp_doc_serialize(doc)
+    let doc2 = stamp_doc_parse(move std.bytes.of_str(text))
+    assert doc2.seed == 42u64
+    assert doc2.stamps.len() == 2u64
+    assert doc2.stamps[1u64].kind == 2u64
+    assert doc2.roads.len() == 1u64
+    assert doc2.roads[0u64].grade > 0.079
+        && doc2.roads[0u64].grade < 0.081
+    assert stamp_doc_serialize(doc2) == text
+    assert editor_validate(doc2) == ""
+}
+
+test "editor edit ops add move paint delete" {
+    let doc = stamp_doc_parse(move std.bytes.of_str(
+        "seed 1\nsize 400\nwater -10\npad 5 20 0 0 4 -40 -40 40 -40 40 40 -40 40\n"))
+    let pts = Vec.new<f64>()
+    for v in [-100.0f64, -100.0, -20.0, -100.0, -20.0, -20.0,
+        -100.0, -20.0] { pts.push(v) }
+    assert editor_add_stamp(mut doc, 0u64, 50.0, 40.0, 1.0,
+        1u64, pts)
+    assert doc.stamps.len() == 2u64
+    assert !editor_add_stamp(mut doc, 9u64, 1.0, 1.0, 0.5,
+        0u64, Vec.new<f64>())
+    let (cx0, _cz0) = editor_centroid(doc.stamps[1u64].pts)
+    assert editor_move_stamp(mut doc, 1u64, 30.0, -10.0)
+    let (cx1, _cz1) = editor_centroid(doc.stamps[1u64].pts)
+    assert cx1 - cx0 > 29.9 && cx1 - cx0 < 30.1
+    assert !editor_move_stamp(mut doc, 99u64, 1.0, 1.0)
+    assert editor_paint_biome(mut doc, 4u64, 100.0, 100.0,
+        60.0, 25.0)
+    assert doc.stamps[2u64].kind == 3u64
+    assert doc.stamps[2u64].pts.len() == 24u64
+    assert editor_set_stamp_biome(mut doc, 2u64, 3u64)
+    assert doc.stamps[2u64].biome == 3u64
+    assert !editor_paint_biome(mut doc, 9u64, 0.0, 0.0,
+        10.0, 5.0)
+    let rpts = Vec.new<f64>()
+    for v in [-180.0f64, 0.0, 0.0, 20.0, 180.0, 0.0] {
+        rpts.push(v)
+    }
+    assert editor_add_road(mut doc, 9.0, 0.07, rpts)
+    assert editor_move_road(mut doc, 0u64, 0.0, 15.0)
+    assert doc.roads[0u64].pts[1u64] == 15.0
+    assert editor_delete_road(mut doc, 0u64)
+    assert doc.roads.is_empty()
+    assert !editor_delete_road(mut doc, 0u64)
+    assert editor_delete_stamp(mut doc, 1u64)
+    assert doc.stamps.len() == 2u64
+    assert editor_validate(doc) == ""
+    let bad = stamp_doc_parse(move std.bytes.of_str(
+        "seed 1\nsize -5\n"))
+    assert editor_validate(bad) != ""
+}
+
+test "editor paint changes baked biome, mountain raises" {
+    let base = "seed 3\nsize 400\nwater -50\ndetail 0 55\n"
+    let doc = stamp_doc_parse(move std.bytes.of_str(base))
+    let before = terrain_bake(doc, 65u64)
+    let doc2 = stamp_doc_parse(move std.bytes.of_str(base))
+    assert editor_paint_biome(mut doc2, 4u64, 0.0, 0.0,
+        80.0, 20.0)
+    let after = terrain_bake(doc2, 65u64)
+    let c = 32u64 * 65u64 + 32u64
+    assert before.biome[c] != 4u64
+    assert after.biome[c] == 4u64
+    assert (after.height[c] - before.height[c]).abs() < 2.0
+    let doc3 = stamp_doc_parse(move std.bytes.of_str(base))
+    let pts = Vec.new<f64>()
+    for v in [-60.0f64, -60.0, 60.0, -60.0, 60.0, 60.0,
+        -60.0, 60.0] { pts.push(v) }
+    assert editor_add_stamp(mut doc3, 0u64, 70.0, 30.0, 0.0,
+        1u64, pts)
+    let raised = terrain_bake(doc3, 65u64)
+    assert raised.height[c] > before.height[c] + 20.0
+}
+
+test "shot diff identical changed threshold" {
+    let a = Vec.new<u8>()
+    let b = Vec.new<u8>()
+    for _i in 0..(4u64 * 2u64) {
+        a.push(100u8); a.push(50u8); a.push(0u8); a.push(255u8)
+        b.push(100u8); b.push(50u8); b.push(0u8); b.push(255u8)
+    }
+    let same = shot_diff(a.clone(), b.clone(), 4u64, 2u64,
+        4u64, 8u64)
+    assert same.changed == 0u64
+    assert same.mean_abs == 0.0
+    b[0u64] = 200u8
+    b[5u64] = 55u8
+    let d = shot_diff(a.clone(), b.clone(), 4u64, 2u64,
+        4u64, 8u64)
+    assert d.changed == 1u64
+    assert d.max_delta == 100u64
+    assert d.changed_frac > 0.12 && d.changed_frac < 0.13
+    let rgba = shot_diff_rgba(a, b, 4u64, 2u64, 4u64, 8u64)
+    assert rgba.len() == 32u64
+    assert rgba[0u64] == 255u8 && rgba[1u64] == 32u8
+    assert rgba[4u64] < 100u8
+}
+
+test "editor hash and inspect json" {
+    let a = std.bytes.of_str("seed 1\n")
+    let b = std.bytes.of_str("seed 2\n")
+    assert editor_hash(a.clone()) == editor_hash(a)
+    assert editor_hash(a) != editor_hash(b)
+    let doc = stamp_doc_parse(move std.bytes.of_str(
+        "seed 1\nsize 400\nwater -10\npad 5 20 0 0 4 -40 -40 40 -40 40 40 -40 40\nroad 9 0.07 2 -180 0 180 0\n"))
+    let tile = terrain_bake(doc, 33u64)
+    let json = editor_inspect_json("x\"y.stamps", doc, tile)
+    assert json.contains("\"stamps\":[{\"index\":0")
+    assert json.contains("\"kind_name\":\"pad\"")
+    assert json.contains("\"roads\":[{\"index\":0")
+    assert json.contains("\"walkable\":")
+    assert json.contains("x\\\"y.stamps")
+    assert json.contains("\"valid\":\"\"")
+}

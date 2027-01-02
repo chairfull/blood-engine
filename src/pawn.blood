@@ -36,11 +36,16 @@ pub struct Pawn {
     controller: u64
     pose: u64
     mount: u64 // pawn id this pawn is mounted on, or PAWN_NONE
-    rider: u64 // pawn id mounted on this pawn, or PAWN_NONE
+    rider: u64 // driver/main-seat pawn id, or PAWN_NONE
+    passenger: u64 // vehicle passenger-seat pawn id
+    mount_seat: u64 // seat slot on mount: 0 driver/main, 1 passenger
     seat: V3   // local seat offset (x right, y up, z forward)
     seat_yaw: f64
     dist: f64  // metres travelled under own power
     vy: f64    // capsule vertical velocity (possessed parity)
+    wheel: f64 // vehicle wheel spin angle, rad (visual)
+    steer: f64 // vehicle front-wheel steer angle, rad
+    slope: f64 // terrain grade along forward (rise/run)
     grounded: bool
     npc: u64   // linked NpcWorld index, or PAWN_NONE
     home: bool // the original player capsule pawn
@@ -100,11 +105,20 @@ pub fn pawn_is_mountable(kind: u64) -> bool {
 
 fn pawn_seat_local(kind: u64) -> V3 {
     match kind {
-        1u64 => v3(0.0, 0.95, -0.55), // cart bench
+        1u64 => v3(-0.34, 0.95, -0.55), // cart driver (bench left)
         2u64 => v3(0.0, 0.48, 0.02),  // chair seat
         3u64 => v3(0.0, 0.55, -0.25), // bed, head at -forward
         _ => v3(0.0, 0.0, 0.0),
     }
+}
+
+// Seat slot local offset: vehicle bench has driver (0, left)
+// and passenger (1, right); chair/bed only slot 0.
+pub fn pawn_seat_local_slot(kind: u64, slot: u64) -> V3 {
+    if kind == PAWN_VEHICLE && slot == 1u64 {
+        return v3(0.34, 0.95, -0.55)
+    }
+    pawn_seat_local(kind)
 }
 
 pub fn pawn_add(mut w: PawnWorld, kind: u64, name: str,
@@ -114,8 +128,10 @@ pub fn pawn_add(mut w: PawnWorld, kind: u64, name: str,
         id: id, kind: kind, name: name.clone(), pos: pos,
         yaw: yaw, speed: 0.0, controller: CTRL_NONE,
         pose: POSE_STAND, mount: PAWN_NONE, rider: PAWN_NONE,
+        passenger: PAWN_NONE, mount_seat: 0u64,
         seat: pawn_seat_local(kind), seat_yaw: 0.0, dist: 0.0,
-        vy: 0.0, grounded: true,
+        vy: 0.0, wheel: 0.0, steer: 0.0, slope: 0.0,
+        grounded: true,
         npc: PAWN_NONE, home: false })
     id
 }
@@ -138,7 +154,25 @@ pub fn pawn_local(pos: V3, yaw: f64, local: V3) -> V3 {
 }
 
 pub fn pawn_seat_point(p: Pawn) -> V3 {
-    pawn_local(p.pos, p.yaw, p.seat)
+    pawn_seat_point_slot(p, 0u64)
+}
+
+pub fn pawn_seat_point_slot(p: Pawn, slot: u64) -> V3 {
+    let local = pawn_seat_local_slot(p.kind, slot)
+    // Terrain pitch: seat rises/falls with grade along forward.
+    let pitched = v3(local.x,
+        local.y + local.z * clampf(p.slope, -0.6, 0.6),
+        local.z)
+    pawn_local(p.pos, p.yaw, pitched)
+}
+
+// Free seat slot on a mount, or PAWN_NONE when full.
+pub fn pawn_free_seat(p: Pawn) -> u64 {
+    if p.rider == PAWN_NONE { return 0u64 }
+    if p.kind == PAWN_VEHICLE && p.passenger == PAWN_NONE {
+        return 1u64
+    }
+    PAWN_NONE
 }
 
 fn pawn_dist_xz(a: V3, b: V3) -> f64 {
@@ -193,15 +227,32 @@ pub fn pawn_unpossess(mut w: PawnWorld) -> bool {
 // keeps it glued to the mount transform every tick.
 pub fn pawn_mount(mut w: PawnWorld, rider_id: u64,
     mount_id: u64) -> bool {
+    pawn_mount_seat(mut w, rider_id, mount_id, PAWN_NONE)
+}
+
+// Mount into a specific seat slot (PAWN_NONE = first free:
+// driver before passenger). Passenger pose is SIT, driver
+// DRIVE; chair/bed slot 0 only.
+pub fn pawn_mount_seat(mut w: PawnWorld, rider_id: u64,
+    mount_id: u64, want_slot: u64) -> bool {
     if rider_id >= w.pawns.len() || mount_id >= w.pawns.len()
         || rider_id == mount_id {
         return false
     }
     let mount = w.pawns[mount_id].clone()
-    if !pawn_is_mountable(mount.kind)
-        || mount.rider != PAWN_NONE {
+    if !pawn_is_mountable(mount.kind) {
         return false
     }
+    let slot = if want_slot == PAWN_NONE {
+        pawn_free_seat(mount)
+    } else if want_slot == 0u64 && mount.rider == PAWN_NONE {
+        0u64
+    } else if want_slot == 1u64
+        && mount.kind == PAWN_VEHICLE
+        && mount.passenger == PAWN_NONE {
+        1u64
+    } else { PAWN_NONE }
+    if slot == PAWN_NONE { return false }
     let rider = w.pawns[rider_id].clone()
     if rider.kind == PAWN_CHAIR || rider.kind == PAWN_BED {
         return false
@@ -211,14 +262,17 @@ pub fn pawn_mount(mut w: PawnWorld, rider_id: u64,
     }
     let r2 = w.pawns[rider_id].clone()
     r2.mount = mount_id
-    r2.pose = pawn_pose_for(mount.kind)
-    r2.pos = pawn_seat_point(mount)
+    r2.mount_seat = slot
+    r2.pose = if mount.kind == PAWN_VEHICLE && slot == 1u64 {
+        POSE_SIT } else { pawn_pose_for(mount.kind) }
+    r2.pos = pawn_seat_point_slot(mount, slot)
     r2.yaw = mount.yaw + mount.seat_yaw
     r2.speed = 0.0
     let rider_is_npc = r2.npc != PAWN_NONE
     w.pawns[rider_id] = r2
     let m2 = w.pawns[mount_id].clone()
-    m2.rider = rider_id
+    if slot == 1u64 { m2.passenger = rider_id }
+    else { m2.rider = rider_id }
     w.pawns[mount_id] = m2
     w.mounts = w.mounts + 1u64
     if rider_is_npc {
@@ -238,17 +292,23 @@ pub fn pawn_dismount(mut w: PawnWorld, rider_id: u64) -> bool {
         return false
     }
     let mount = w.pawns[rider.mount].clone()
+    // Driver exits left, passenger/chair/bed right.
+    let side = if mount.kind == PAWN_VEHICLE
+        && rider.mount_seat == 0u64 { -1.15 } else { 1.15 }
     let exit = pawn_local(mount.pos, mount.yaw,
-        v3(1.15, 0.0, 0.0))
+        v3(side, 0.0, -0.55))
     rider.mount = PAWN_NONE
     rider.pose = POSE_STAND
     rider.pos = exit
     rider.yaw = mount.yaw
+    let was_passenger = rider.mount_seat == 1u64
     w.pawns[rider_id] = rider
-    mount.rider = PAWN_NONE
-    if mount.kind == PAWN_VEHICLE {
-        // Rider leaving does not brake the cart; drag does.
+    if was_passenger {
+        mount.passenger = PAWN_NONE
+    } else {
+        mount.rider = PAWN_NONE
     }
+    // Rider leaving does not brake the cart; drag/slope do.
     w.pawns[mount.id] = mount
     w.dismounts = w.dismounts + 1u64
     true
@@ -262,47 +322,113 @@ pub fn pawn_sync_mounted(mut w: PawnWorld) {
             continue
         }
         let mount = w.pawns[p.mount]
-        p.pos = pawn_seat_point(mount)
+        p.pos = pawn_seat_point_slot(mount, p.mount_seat)
         p.yaw = mount.yaw + mount.seat_yaw
         w.pawns[i] = p
     }
 }
 
-// Vehicle pawn drive step (cart stub): throttle -1..1 (W/S),
-// steer -1..1 (A/D, + = right), grounded by caller-supplied
-// ground height at the new position via pawn_ground_vehicle.
-// Steering only bites while rolling; drag stops an unpowered
-// cart. Returns metres moved this tick.
+// Vehicle drive step: throttle -1..1 (W/S), steer -1..1
+// (A/D, + = right), brake = Space handbrake, grade = terrain
+// rise/run along forward (caller samples the tile; bbox3d
+// heightfield is the same surface, docs/PHYSICS.md). Bicycle
+// steering (yaw rate = v/wheelbase * tan(steer)), engine
+// accel tapering to top speed, S brakes before it reverses
+// (W likewise out of reverse), slope gravity rolls an
+// unpowered cart downhill, rolling+aero drag. Steering angle
+// is smoothed state, so wheels visibly wind on/off lock.
+// Returns metres moved this tick.
 pub const PAWN_CART_MAX: f64 = 12.0
 pub const PAWN_CART_REVERSE: f64 = 4.0
+pub const PAWN_CART_WHEELBASE: f64 = 1.70
+pub const PAWN_CART_WHEEL_R: f64 = 0.36
+pub const PAWN_CART_STEER_MAX: f64 = 0.55
 
 pub fn pawn_drive_step(mut w: PawnWorld, id: u64,
     throttle: f64, steer: f64, boost: bool) -> f64 {
+    pawn_drive_step_ex(mut w, id, throttle, steer, boost,
+        false, 0.0)
+}
+
+pub fn pawn_drive_step_ex(mut w: PawnWorld, id: u64,
+    throttle: f64, steer: f64, boost: bool, brake: bool,
+    grade: f64) -> f64 {
     if id >= w.pawns.len() { return 0.0 }
     let p = w.pawns[id].clone()
     if p.kind != PAWN_VEHICLE { return 0.0 }
     let dt = sim_step_dt()
     let top = if boost { 18.0 } else { PAWN_CART_MAX }
-    if throttle != 0.0 {
-        p.speed = p.speed + throttle * 7.0 * dt
-    } else {
-        // Rolling drag toward 0, no sign flip through zero.
-        let drag = 3.5 * dt
-        if p.speed > drag { p.speed = p.speed - drag }
-        else if p.speed < -drag { p.speed = p.speed + drag }
+    p.slope = clampf(grade, -0.8, 0.8)
+    // Steer angle chases the input (fast on, slower centring).
+    // Lock shrinks with speed: full lock parking, stable fast.
+    let lock = PAWN_CART_STEER_MAX
+        / (1.0 + p.speed.abs() * 0.16)
+    let want_steer = clampf(steer, -1.0, 1.0) * lock
+    let rate = if steer != 0.0 { 3.2 } else { 2.2 }
+    let dsteer = clampf(want_steer - p.steer,
+        -rate * dt, rate * dt)
+    p.steer = p.steer + dsteer
+    // Longitudinal forces (m/s^2).
+    let accel: f64 = 0.0
+    if brake {
+        // Handbrake: strong decel, holds on a slope.
+        let dec = 11.0 * dt
+        if p.speed > dec { p.speed = p.speed - dec }
+        else if p.speed < -dec { p.speed = p.speed + dec }
         else { p.speed = 0.0 }
+    } else {
+        if throttle > 0.0 {
+            if p.speed < -0.05 {
+                accel = 9.0 // W brakes out of reverse first
+            } else {
+                let taper = clampf(1.0 - p.speed / top,
+                    0.0, 1.0)
+                accel = (if boost { 7.5 } else { 5.5 })
+                    * (0.25 + 0.75 * taper)
+            }
+        } else if throttle < 0.0 {
+            if p.speed > 0.05 {
+                accel = -9.0 // S brakes before reversing
+            } else {
+                let taper = clampf(
+                    1.0 + p.speed / PAWN_CART_REVERSE, 0.0, 1.0)
+                accel = -3.5 * (0.25 + 0.75 * taper)
+            }
+        }
+        // Slope gravity along the grade + drag. Static hold:
+        // a gentle grade alone does not creep a parked cart.
+        let g = 9.81 * p.slope
+            / (1.0 + p.slope * p.slope).sqrt()
+        let rolling = if p.speed > 0.0 { 0.85 }
+            else if p.speed < 0.0 { -0.85 } else { 0.0 }
+        let aero = 0.012 * p.speed * p.speed.abs()
+        if p.speed == 0.0 && throttle == 0.0
+            && g.abs() < 1.1 {
+            accel = 0.0
+        } else {
+            accel = accel - g - rolling - aero
+        }
+        let before = p.speed
+        p.speed = p.speed + accel * dt
+        // Drag/slope-free coast settles exactly at 0.
+        if throttle == 0.0 && g.abs() < 0.6
+            && ((before > 0.0 && p.speed < 0.0)
+                || (before < 0.0 && p.speed > 0.0)) {
+            p.speed = 0.0
+        }
     }
     p.speed = clampf(p.speed, -PAWN_CART_REVERSE, top)
+    // Bicycle model: no turn at standstill, reverse flips it.
     if p.speed != 0.0 {
-        let grip = clampf(p.speed.abs() / 4.0, 0.0, 1.0)
-        let dir = if p.speed > 0.0 { 1.0 } else { -1.0 }
-        p.yaw = p.yaw + steer * 0.85 * grip * dir * dt
+        p.yaw = p.yaw + p.speed / PAWN_CART_WHEELBASE
+            * p.steer.tan() * dt
     }
     let f = pawn_forward(p.yaw)
     let moved = p.speed * dt
     p.pos = v3(p.pos.x + f.x * moved, p.pos.y,
         p.pos.z + f.z * moved)
     p.dist = p.dist + moved.abs()
+    p.wheel = p.wheel + moved / PAWN_CART_WHEEL_R
     w.pawns[id] = p
     pawn_sync_mounted(mut w)
     moved.abs()
@@ -327,7 +453,7 @@ pub fn pawn_nearest(w: PawnWorld, from: V3, max_d: f64,
     for i in 0..w.pawns.len() {
         let p = w.pawns[i]
         if filter == 0u64 && (!pawn_is_mountable(p.kind)
-            || p.rider != PAWN_NONE) { continue }
+            || pawn_free_seat(p) == PAWN_NONE) { continue }
         if filter == 1u64 && (p.home || i == w.controlled) {
             continue
         }
@@ -359,7 +485,11 @@ pub fn pawn_first_of_kind(w: PawnWorld, kind: u64) -> u64 {
 
 fn pawn_box(mut tris: Vec<Tri>, p: Pawn, local: V3, size: V3,
     albedo: Col) {
-    add_box(mut tris, pawn_local(p.pos, p.yaw, local), size,
+    // Grade pitch shear (vehicle only; slope 0 elsewhere).
+    let pitched = v3(local.x,
+        local.y + local.z * clampf(p.slope, -0.6, 0.6),
+        local.z)
+    add_box(mut tris, pawn_local(p.pos, p.yaw, pitched), size,
         albedo, -p.yaw)
 }
 
@@ -411,15 +541,52 @@ fn pawn_cart_tris(mut tris: Vec<Tri>, p: Pawn) {
         v3(1.30, 0.09, 0.45), col(0.38, 0.24, 0.12)) // bench
     pawn_box(mut tris, p, v3(0.0, 1.18, -0.82),
         v3(1.30, 0.50, 0.07), wood) // bench back
-    // Wheels: flattened ellipsoids, axle along pawn right.
+    // Wheels: spoked rims that spin (p.wheel) and, at the
+    // front, steer (p.steer). Rim chords + cross spokes via
+    // add_segment in the wheel plane; a bright spoke tip makes
+    // rotation legible at distance.
     for sx in [-0.82f64, 0.82] {
         for sz in [-0.85f64, 0.85] {
-            let c = pawn_local(p.pos, p.yaw, v3(sx, 0.36, sz))
-            add_ellipsoid(mut tris, c, v3(0.09, 0.36, 0.36),
-                dark, -p.yaw)
-            pawn_box(mut tris, p, v3(sx, 0.36, sz),
-                v3(0.16, 0.14, 0.14),
-                col(0.55, 0.45, 0.25)) // hub
+            let wyaw = p.yaw + if sz > 0.0 { p.steer }
+                else { 0.0 }
+            let centre = pawn_local(p.pos, p.yaw,
+                v3(sx, 0.36 + sz * clampf(p.slope, -0.6, 0.6),
+                    sz))
+            let axle = pawn_right(wyaw)
+            let fwd = pawn_forward(wyaw)
+            let r = PAWN_CART_WHEEL_R
+            // Rim: 10 chords, offset to the outer face.
+            let rim_c = vadd(centre,
+                vscale(axle, if sx > 0.0 { 0.05 } else { -0.05 }))
+            for k in 0..10u64 {
+                let a0 = p.wheel
+                    + k.to_f64() * 0.6283185
+                let a1 = a0 + 0.6283185
+                let q0 = vadd(rim_c, vadd(
+                    vscale(fwd, a0.cos() * r),
+                    v3(0.0, a0.sin() * r, 0.0)))
+                let q1 = vadd(rim_c, vadd(
+                    vscale(fwd, a1.cos() * r),
+                    v3(0.0, a1.sin() * r, 0.0)))
+                add_segment(mut tris, q0, q1, 0.055, 0.055,
+                    0.055, 0.055, dark)
+            }
+            // Cross spokes through the hub (spin with wheel).
+            for k in 0..2u64 {
+                let a = p.wheel + k.to_f64() * 1.5707963
+                let dir = vadd(vscale(fwd, a.cos() * r),
+                    v3(0.0, a.sin() * r, 0.0))
+                add_segment(mut tris,
+                    vsub(rim_c, dir), vadd(rim_c, dir),
+                    0.035, 0.035, 0.035, 0.035,
+                    col(0.55, 0.45, 0.25))
+            }
+            // Hub along the axle.
+            add_segment(mut tris,
+                vsub(centre, vscale(axle, 0.10)),
+                vadd(centre, vscale(axle, 0.10)),
+                0.08, 0.08, 0.08, 0.08,
+                col(0.40, 0.30, 0.16))
         }
     }
     // Shafts forward (where a horse would go).
@@ -553,4 +720,118 @@ test "mounted rider follows cart, drive moves both" {
     // Prop geometry exists and is bounded.
     let tris = pawn_tris(w)
     assert tris.len() > 100u64 && tris.len() < 4096u64
+}
+
+test "vehicle passenger seat, brake, slope, wheels" {
+    let w = pawn_world_new()
+    let driver = pawn_add(mut w, PAWN_CHARACTER, "You",
+        v3(0.0, 0.0, 3.0), 0.0)
+    let guest = pawn_add(mut w, PAWN_CHARACTER, "Ada",
+        v3(1.0, 0.0, 3.0), 0.0)
+    let third = pawn_add(mut w, PAWN_CHARACTER, "Ben",
+        v3(2.0, 0.0, 3.0), 0.0)
+    let cart = pawn_add(mut w, PAWN_VEHICLE, "Cart",
+        v3(0.0, 0.0, 0.0), 0.0)
+    // Passenger first (explicit seat), then driver auto-fills;
+    // a third rider is refused, bench full.
+    assert pawn_mount_seat(mut w, guest, cart, 1u64)
+    assert w.pawns[guest].pose == POSE_SIT
+    assert w.pawns[cart].passenger == guest
+    assert pawn_mount(mut w, driver, cart)
+    assert w.pawns[driver].pose == POSE_DRIVE
+    assert w.pawns[driver].mount_seat == 0u64
+    assert !pawn_mount(mut w, third, cart)
+    // Bench mates sit side by side, ~0.68 m apart.
+    let gap = pawn_dist_xz(w.pawns[driver].pos,
+        w.pawns[guest].pos)
+    assert gap > 0.6 && gap < 0.76
+    // Drive: wheels spin, steer winds on, both riders follow.
+    for _i in 0..180u64 {
+        pawn_drive_step_ex(mut w, cart, 1.0, 1.0, false,
+            false, 0.0)
+    }
+    assert w.pawns[cart].speed > 5.0
+    assert w.pawns[cart].wheel > 10.0
+    assert w.pawns[cart].steer > 0.1
+    assert w.pawns[cart].yaw > 0.3
+    let pseat = pawn_seat_point_slot(w.pawns[cart], 1u64)
+    assert pawn_dist_xz(w.pawns[guest].pos, pseat) < 0.001
+    // S brakes hard (no instant reverse), Space stops + holds.
+    let fast = w.pawns[cart].speed
+    for _i in 0..30u64 {
+        pawn_drive_step_ex(mut w, cart, -1.0, 0.0, false,
+            false, 0.0)
+    }
+    assert w.pawns[cart].speed < fast - 3.0
+    assert w.pawns[cart].speed > 0.0
+    for _i in 0..120u64 {
+        pawn_drive_step_ex(mut w, cart, 0.0, 0.0, false,
+            true, 0.0)
+    }
+    assert w.pawns[cart].speed == 0.0
+    assert w.pawns[cart].steer.abs() < 0.01 // centred
+    // Steer at standstill turns wheels, not the cart.
+    let yaw0 = w.pawns[cart].yaw
+    for _i in 0..60u64 {
+        pawn_drive_step_ex(mut w, cart, 0.0, 1.0, false,
+            false, 0.0)
+    }
+    assert w.pawns[cart].yaw == yaw0
+    assert w.pawns[cart].steer > 0.4
+    // Uphill grade fights the engine; downhill rolls parked.
+    let w2 = pawn_world_new()
+    let up = pawn_add(mut w2, PAWN_VEHICLE, "Cart",
+        v3(0.0, 0.0, 0.0), 0.0)
+    let flat = pawn_add(mut w2, PAWN_VEHICLE, "Cart",
+        v3(10.0, 0.0, 0.0), 0.0)
+    for _i in 0..180u64 {
+        pawn_drive_step_ex(mut w2, up, 1.0, 0.0, false,
+            false, 0.35)
+        pawn_drive_step_ex(mut w2, flat, 1.0, 0.0, false,
+            false, 0.0)
+    }
+    assert w2.pawns[flat].dist > w2.pawns[up].dist + 3.0
+    let w3 = pawn_world_new()
+    let hill = pawn_add(mut w3, PAWN_VEHICLE, "Cart",
+        v3(0.0, 0.0, 0.0), 0.0)
+    for _i in 0..180u64 {
+        pawn_drive_step_ex(mut w3, hill, 0.0, 0.0, false,
+            false, -0.30)
+    }
+    assert w3.pawns[hill].speed > 2.0 // rolled downhill
+    // Handbrake holds it on the same grade.
+    for _i in 0..300u64 {
+        pawn_drive_step_ex(mut w3, hill, 0.0, 0.0, false,
+            true, -0.30)
+    }
+    assert w3.pawns[hill].speed == 0.0
+    // Gentle grade does not creep a parked cart.
+    let w4 = pawn_world_new()
+    let gentle = pawn_add(mut w4, PAWN_VEHICLE, "Cart",
+        v3(0.0, 0.0, 0.0), 0.0)
+    for _i in 0..180u64 {
+        pawn_drive_step_ex(mut w4, gentle, 0.0, 0.0, false,
+            false, -0.08)
+    }
+    assert w4.pawns[gentle].speed == 0.0
+    // Passenger exits right, driver left; seats free up.
+    assert pawn_dismount(mut w, guest)
+    assert w.pawns[cart].passenger == PAWN_NONE
+    assert pawn_dismount(mut w, driver)
+    assert w.pawns[cart].rider == PAWN_NONE
+    // Wheel geometry changes with spin/steer (visual proof).
+    let tris0 = pawn_tris(w)
+    let c = w.pawns[cart].clone()
+    c.wheel = c.wheel + 0.7
+    c.steer = -0.4
+    w.pawns[cart] = c
+    let tris1 = pawn_tris(w)
+    assert tris0.len() == tris1.len()
+    assert tris0.len() < 4096u64
+    let moved: f64 = 0.0
+    for i in 0..tris0.len() {
+        moved = moved + (tris0[i].a.x - tris1[i].a.x).abs()
+            + (tris0[i].a.y - tris1[i].a.y).abs()
+    }
+    assert moved > 1.0
 }

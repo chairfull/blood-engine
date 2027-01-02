@@ -1,0 +1,836 @@
+// Night demo: "Lantern Row", a small authored village lane
+// south of the town pad, plus the host side of its 3-quest
+// chain (quests/night.quests, docs/DEMO.md). Generic demo
+// content on the existing systems only: quest areas/looks/
+// items/storylets, NPC kinds/posts/schedules, clustered point
+// lights, set triangles, UI tree. No new engine mechanism:
+// the chain gate (start quest N+1 when quest N sets its flag)
+// and the already-taken-item reconciliation are host policy,
+// the same shape as bark/spawn/schedule effect draining.
+//
+// Layout is pad-relative, +z south toward spawn (sign at
+// z+16, spawn at z+70): lane x -7..7, buildings flanking at
+// x -16 / +16, well west, market east, bell tower south-east,
+// entrance sign at z+62. The plaza backdrop and its colliders
+// (z -24..4) are untouched.
+namespace atrium
+
+pub const DEMO_HOUR: f64 = 19.6 // dusk; lamps carry the scene
+pub const DEMO_QUEST_PATH: str = "quests/night.quests"
+
+// Lamp head positions, pad-relative (x, height, z). One table
+// drives fixture triangles and point lights so they agree.
+pub fn demo_lamp_positions() -> Vec<V3> {
+    let p = Vec.new<V3>()
+    p.push(v3(3.0, 3.1, 18.0))   // town sign
+    p.push(v3(-5.5, 3.1, 21.0))
+    p.push(v3(5.5, 3.1, 29.0))
+    p.push(v3(-5.5, 3.1, 37.0))
+    p.push(v3(5.5, 3.1, 45.0))
+    p.push(v3(-5.5, 3.1, 53.0))
+    p.push(v3(-7.0, 3.3, 46.0))  // well
+    p.push(v3(9.0, 3.1, 54.0))   // bell yard
+    p
+}
+
+pub fn demo_lamp_lights(tile: TerrainTile, pad_x: f64,
+    pad_z: f64) -> Vec<Light> {
+    let lights = Vec.new<Light>()
+    for lp in demo_lamp_positions() {
+        let x = pad_x + lp.x
+        let z = pad_z + lp.z
+        lights.push(light_point(
+            v3(x, tile_sample(tile, x, z) + lp.y, z),
+            col(1.0, 0.72, 0.38), 20.0, 15.0))
+    }
+    lights
+}
+
+// ---- Village geometry ---------------------------------------
+// Set triangles like the plaza set: add_box / add_obox /
+// add_segment / add_ellipsoid, per-face shaded. Emissive
+// convention (lighting.blood): a colour channel > 1.05 is
+// unlit on the GPU path, so windows and lamp heads glow.
+
+fn demo_ground(tile: TerrainTile, pad_x: f64, pad_z: f64,
+    rx: f64, rz: f64) -> f64 {
+    tile_sample(tile, pad_x + rx, pad_z + rz)
+}
+
+fn demo_box(mut tris: Vec<Tri>, tile: TerrainTile,
+    pad_x: f64, pad_z: f64, rx: f64, ry: f64, rz: f64,
+    sx: f64, sy: f64, sz: f64, c: Col) {
+    let gy = demo_ground(tile, pad_x, pad_z, rx, rz)
+    add_box(mut tris, v3(pad_x + rx, gy + ry, pad_z + rz),
+        v3(sx, sy, sz), c, 0.0)
+}
+
+// One building: walls, gable roof (two slabs), lit windows on
+// the lane face, door, sign board. face = +1 door/window side
+// is +x (west buildings), -1 is -x (east buildings).
+fn demo_building(mut tris: Vec<Tri>, tile: TerrainTile,
+    pad_x: f64, pad_z: f64, rx: f64, rz: f64, w: f64,
+    d: f64, h: f64, wall: Col, roof: Col, face: f64,
+    seed: u64) {
+    let gy = demo_ground(tile, pad_x, pad_z, rx, rz)
+    let cx = pad_x + rx
+    let cz = pad_z + rz
+    add_box(mut tris, v3(cx, gy + h * 0.5, cz),
+        v3(w, h, d), wall, 0.0)
+    // Stone footing + corner posts read as structure at dusk.
+    add_box(mut tris, v3(cx, gy + 0.3, cz),
+        v3(w + 0.3, 0.6, d + 0.3), col(0.30, 0.28, 0.26), 0.0)
+    for sx in [-1.0f64, 1.0] {
+        for sz in [-1.0f64, 1.0] {
+            add_box(mut tris,
+                v3(cx + sx * (w * 0.5 - 0.15), gy + h * 0.5,
+                    cz + sz * (d * 0.5 - 0.15)),
+                v3(0.3, h, 0.3), col(0.16, 0.10, 0.06), 0.0)
+        }
+    }
+    // Gable roof: slabs rotated about z, ridge along z.
+    // add_obox axes are half-extents: slab half-length
+    // 0.34w puts the eave at 0.54w (slight overhang) at
+    // wall-top height and the ridge 0.40w above it.
+    for s in [-1.0f64, 1.0] {
+        let ang = s * 0.62
+        add_obox(mut tris,
+            v3(cx + s * w * 0.26, gy + h + w * 0.20, cz),
+            rot_z(v3(w * 0.34, 0.0, 0.0), ang),
+            rot_z(v3(0.0, 0.10, 0.0), ang),
+            v3(0.0, 0.0, d * 0.56), roof)
+    }
+    // Windows on the lane face, most lit warm, some dark.
+    let fx = cx + face * (w * 0.5 + 0.04)
+    let rows = if h > 6.5 { 2u64 } else { 1u64 }
+    for row in 0..rows {
+        for k in 0..3u64 {
+            let wz = cz - d * 0.32 + k.to_f64() * d * 0.32
+            let wy = gy + 1.9 + row.to_f64() * 2.4
+            let lit = (row * 3u64 + k + seed) % 4u64 != 0u64
+            let glass = if lit {
+                col(2.3, 1.45, 0.55)
+            } else { col(0.04, 0.08, 0.16) }
+            add_box(mut tris, v3(fx, wy, wz),
+                v3(0.08, 1.1, 0.9), glass, 0.0)
+            add_box(mut tris, v3(fx, wy + 0.62, wz),
+                v3(0.10, 0.12, 1.05), col(0.16, 0.10, 0.06),
+                0.0)
+        }
+    }
+    // Door + step + hanging sign board by the door.
+    add_box(mut tris, v3(fx, gy + 1.15, cz),
+        v3(0.10, 2.3, 1.2), col(0.10, 0.06, 0.04), 0.0)
+    add_box(mut tris,
+        v3(cx + face * (w * 0.5 + 0.45), gy + 0.12, cz),
+        v3(0.9, 0.24, 1.6), col(0.34, 0.32, 0.30), 0.0)
+    let sign_x = cx + face * (w * 0.5 + 0.85)
+    add_segment(mut tris, v3(sign_x, gy, cz + 1.6),
+        v3(sign_x, gy + 2.9, cz + 1.6), 0.07, 0.07, 0.06,
+        0.06, col(0.14, 0.09, 0.05))
+    add_box(mut tris, v3(sign_x, gy + 2.45, cz + 1.6),
+        v3(0.08, 0.75, 1.15), col(0.55, 0.36, 0.14), 0.0)
+    add_box(mut tris, v3(sign_x + face * 0.05, gy + 2.45,
+        cz + 1.6), v3(0.04, 0.5, 0.9),
+        col(1.9, 1.25, 0.45), 0.0)
+}
+
+fn demo_lamp(mut tris: Vec<Tri>, tile: TerrainTile,
+    pad_x: f64, pad_z: f64, lp: V3) {
+    let x = pad_x + lp.x
+    let z = pad_z + lp.z
+    let gy = tile_sample(tile, x, z)
+    add_segment(mut tris, v3(x, gy, z),
+        v3(x, gy + lp.y - 0.25, z), 0.09, 0.09, 0.06, 0.06,
+        col(0.08, 0.07, 0.07))
+    add_box(mut tris, v3(x, gy + 0.18, z),
+        v3(0.5, 0.36, 0.5), col(0.28, 0.26, 0.24), 0.0)
+    // Glass head (emissive) + cap.
+    add_box(mut tris, v3(x, gy + lp.y, z),
+        v3(0.42, 0.52, 0.42), col(2.6, 1.75, 0.75), 0.0)
+    add_box(mut tris, v3(x, gy + lp.y + 0.36, z),
+        v3(0.62, 0.14, 0.62), col(0.10, 0.09, 0.09), 0.0)
+}
+
+fn demo_stall(mut tris: Vec<Tri>, tile: TerrainTile,
+    pad_x: f64, pad_z: f64, rx: f64, rz: f64, canopy: Col) {
+    let gy = demo_ground(tile, pad_x, pad_z, rx, rz)
+    let cx = pad_x + rx
+    let cz = pad_z + rz
+    add_box(mut tris, v3(cx, gy + 0.55, cz),
+        v3(2.6, 1.1, 1.6), col(0.38, 0.24, 0.12), 0.0)
+    for sx in [-1.15f64, 1.15] {
+        for sz in [-0.7f64, 0.7] {
+            add_segment(mut tris, v3(cx + sx, gy, cz + sz),
+                v3(cx + sx, gy + 2.5, cz + sz), 0.06, 0.06,
+                0.05, 0.05, col(0.16, 0.10, 0.06))
+        }
+    }
+    // Striped canopy: alternating slabs, slight tilt.
+    for k in 0..5u64 {
+        let c = if k % 2u64 == 0u64 { canopy }
+            else { col(0.85, 0.80, 0.70) }
+        add_obox(mut tris,
+            v3(cx - 1.2 + k.to_f64() * 0.6, gy + 2.62, cz),
+            rot_z(v3(0.32, 0.0, 0.0), 0.10),
+            rot_z(v3(0.0, 0.05, 0.0), 0.10),
+            v3(0.0, 0.0, 1.05), c)
+    }
+    // Goods: bright crates and jars on the counter.
+    add_box(mut tris, v3(cx - 0.8, gy + 1.3, cz),
+        v3(0.6, 0.4, 0.6), col(0.75, 0.30, 0.10), 0.0)
+    add_box(mut tris, v3(cx + 0.1, gy + 1.28, cz - 0.3),
+        v3(0.55, 0.36, 0.55), col(0.20, 0.55, 0.22), 0.0)
+    add_ellipsoid(mut tris, v3(cx + 0.85, gy + 1.32, cz + 0.2),
+        v3(0.24, 0.30, 0.24), col(0.65, 0.42, 0.18), 0.0)
+}
+
+fn demo_tree(mut tris: Vec<Tri>, tile: TerrainTile,
+    pad_x: f64, pad_z: f64, rx: f64, rz: f64, s: f64) {
+    let gy = demo_ground(tile, pad_x, pad_z, rx, rz)
+    let x = pad_x + rx
+    let z = pad_z + rz
+    add_segment(mut tris, v3(x, gy, z), v3(x, gy + 2.6 * s, z),
+        0.22 * s, 0.22 * s, 0.13 * s, 0.13 * s,
+        col(0.13, 0.08, 0.05))
+    add_ellipsoid(mut tris, v3(x, gy + 3.9 * s, z),
+        v3(1.6 * s, 1.8 * s, 1.6 * s), col(0.02, 0.16, 0.05),
+        0.0)
+    add_ellipsoid(mut tris, v3(x - 1.0 * s, gy + 3.0 * s,
+        z + 0.3), v3(1.0 * s, 1.1 * s, 1.0 * s),
+        col(0.03, 0.22, 0.06), 0.0)
+    add_ellipsoid(mut tris, v3(x + 1.0 * s, gy + 3.2 * s,
+        z - 0.3), v3(1.05 * s, 1.15 * s, 1.05 * s),
+        col(0.015, 0.13, 0.04), 0.0)
+}
+
+// The whole authored lane as set triangles.
+pub fn demo_village_tris(tile: TerrainTile, pad_x: f64,
+    pad_z: f64) -> Vec<Tri> {
+    let tris = Vec.new<Tri>()
+    // Lane + cross paths: short slabs, each grounded at its
+    // own centre, so the path follows the slope south of
+    // the pad instead of burying/floating as one flat slab.
+    for k in 0..12u64 {
+        demo_box(mut tris, tile, pad_x, pad_z, 0.0, 0.05,
+            19.0 + k.to_f64() * 3.9, 9.0, 0.10, 4.1,
+            col(0.32, 0.27, 0.20))
+    }
+    for (px, pz, pw) in [(-8.0f64, 34.0f64, 8.0f64),
+        (8.0f64, 30.0f64, 8.0f64), (8.0f64, 44.0f64, 8.0f64),
+        (-4.0f64, 46.0f64, 6.0f64)] {
+        for k in 0..3u64 {
+            demo_box(mut tris, tile, pad_x, pad_z,
+                px - pw * 0.33 + k.to_f64() * pw * 0.33,
+                0.05, pz, pw * 0.36, 0.10, 3.2,
+                col(0.30, 0.25, 0.19))
+        }
+    }
+    // Buildings: west faces +x, east faces -x.
+    demo_building(mut tris, tile, pad_x, pad_z, -16.0, 22.0,
+        9.0, 8.0, 5.2, col(0.52, 0.42, 0.30),
+        col(0.30, 0.12, 0.08), 1.0, 1u64) // cottage
+    demo_building(mut tris, tile, pad_x, pad_z, -16.0, 34.0,
+        10.0, 9.0, 6.0, col(0.62, 0.45, 0.26),
+        col(0.42, 0.16, 0.07), 1.0, 0u64) // bakery
+    demo_building(mut tris, tile, pad_x, pad_z, -16.0, 50.0,
+        9.0, 9.0, 5.6, col(0.44, 0.38, 0.34),
+        col(0.16, 0.20, 0.30), 1.0, 2u64) // cottage
+    demo_building(mut tris, tile, pad_x, pad_z, 16.0, 30.0,
+        10.0, 9.0, 5.8, col(0.40, 0.30, 0.20),
+        col(0.22, 0.24, 0.28), -1.0, 3u64) // storehouse
+    demo_building(mut tris, tile, pad_x, pad_z, 16.5, 44.0,
+        11.0, 10.0, 7.6, col(0.56, 0.34, 0.22),
+        col(0.34, 0.10, 0.10), -1.0, 1u64) // inn
+    // Bell tower: tall stone shaft, arched belfry, spire, bell.
+    let tx = pad_x + 15.0
+    let tz = pad_z + 57.0
+    let tgy = demo_ground(tile, pad_x, pad_z, 15.0, 57.0)
+    add_box(mut tris, v3(tx, tgy + 5.5, tz),
+        v3(6.0, 11.0, 6.0), col(0.42, 0.40, 0.38), 0.0)
+    add_box(mut tris, v3(tx, tgy + 11.4, tz),
+        v3(7.0, 0.8, 7.0), col(0.30, 0.28, 0.26), 0.0)
+    for sx in [-2.6f64, 2.6] {
+        for sz in [-2.6f64, 2.6] {
+            add_box(mut tris, v3(tx + sx, tgy + 12.9, tz + sz),
+                v3(0.7, 2.6, 0.7), col(0.42, 0.40, 0.38), 0.0)
+        }
+    }
+    add_ellipsoid(mut tris, v3(tx, tgy + 12.7, tz),
+        v3(1.05, 1.25, 1.05), col(0.85, 0.62, 0.18), 0.0)
+    for s in [-1.0f64, 1.0] {
+        let ang = s * 0.70
+        add_obox(mut tris, v3(tx + s * 1.45, tgy + 14.9, tz),
+            rot_z(v3(1.9, 0.0, 0.0), ang),
+            rot_z(v3(0.0, 0.12, 0.0), ang),
+            v3(0.0, 0.0, 3.6), col(0.14, 0.22, 0.34))
+    }
+    // Tower door, slit windows, bell sign board (west face).
+    add_box(mut tris, v3(tx - 3.04, tgy + 1.3, tz),
+        v3(0.10, 2.6, 1.4), col(0.10, 0.06, 0.04), 0.0)
+    for k in 0..3u64 {
+        add_box(mut tris,
+            v3(tx - 3.04, tgy + 4.2 + k.to_f64() * 2.6, tz),
+            v3(0.08, 1.2, 0.55), col(2.3, 1.45, 0.55), 0.0)
+    }
+    add_box(mut tris, v3(pad_x + 11.6, tgy + 3.4, tz),
+        v3(0.10, 1.0, 1.8), col(0.55, 0.36, 0.14), 0.0)
+    add_box(mut tris, v3(pad_x + 11.53, tgy + 3.4, tz),
+        v3(0.04, 0.7, 1.5), col(1.9, 1.25, 0.45), 0.0)
+    // Well: stone ring, posts, roof, bucket.
+    let wx = pad_x - 7.0
+    let wz = pad_z + 46.0
+    let wgy = demo_ground(tile, pad_x, pad_z, -7.0, 46.0)
+    add_segment(mut tris, v3(wx, wgy, wz),
+        v3(wx, wgy + 1.0, wz), 1.15, 1.15, 1.05, 1.05,
+        col(0.36, 0.34, 0.32))
+    add_segment(mut tris, v3(wx, wgy + 0.92, wz),
+        v3(wx, wgy + 1.02, wz), 0.92, 0.92, 0.92, 0.92,
+        col(0.02, 0.05, 0.10))
+    for sx in [-1.25f64, 1.25] {
+        add_segment(mut tris, v3(wx + sx, wgy, wz),
+            v3(wx + sx, wgy + 2.7, wz), 0.09, 0.09, 0.07,
+            0.07, col(0.16, 0.10, 0.06))
+    }
+    for s in [-1.0f64, 1.0] {
+        let ang = s * 0.55
+        add_obox(mut tris, v3(wx + s * 0.75, wgy + 3.05, wz),
+            rot_z(v3(1.05, 0.0, 0.0), ang),
+            rot_z(v3(0.0, 0.07, 0.0), ang),
+            v3(0.0, 0.0, 1.35), col(0.36, 0.14, 0.08))
+    }
+    add_box(mut tris, v3(wx, wgy + 1.55, wz),
+        v3(0.5, 0.55, 0.5), col(0.30, 0.19, 0.10), 0.0)
+    // Market stalls east of the lane.
+    demo_stall(mut tris, tile, pad_x, pad_z, 9.0, 36.0,
+        col(0.72, 0.16, 0.12))
+    demo_stall(mut tris, tile, pad_x, pad_z, 9.5, 51.0,
+        col(0.14, 0.34, 0.52))
+    // Crates, barrels, sacks by doors and stalls.
+    for (rx, rz) in [(-10.5f64, 29.0f64), (-10.5f64, 38.5f64),
+        (10.8f64, 25.5f64), (10.8f64, 49.5f64), (-11.0f64, 45.0f64),
+        (7.5f64, 39.5f64)] {
+        demo_box(mut tris, tile, pad_x, pad_z, rx, 0.4f64, rz,
+            0.8f64, 0.8f64, 0.8f64, col(0.52f64, 0.36f64, 0.18f64))
+        demo_box(mut tris, tile, pad_x, pad_z, rx + 0.15f64,
+            1.05f64, rz - 0.1f64, 0.55f64, 0.5f64, 0.55f64,
+            col(0.62f64, 0.44f64, 0.22f64))
+    }
+    for (rx, rz) in [(-10.8f64, 31.5f64), (11.2f64, 34.0f64),
+        (-11.2f64, 52.0f64), (8.0f64, 33.0f64)] {
+        let gy = demo_ground(tile, pad_x, pad_z, rx, rz)
+        add_segment(mut tris, v3(pad_x + rx, gy, pad_z + rz),
+            v3(pad_x + rx, gy + 1.0f64, pad_z + rz), 0.36f64, 0.36f64,
+            0.32f64, 0.32f64, col(0.34f64, 0.20f64, 0.10f64))
+    }
+    // Fences flanking the lane, gaps at paths and doors.
+    for side in [-7.2f64, 7.2] {
+        let z: f64 = 19.0
+        while z < 62.0 {
+            let gap = (z > 27.0 && z < 33.0)
+                || (z > 41.0 && z < 47.0)
+                || (z > 32.0 && z < 38.0 && side > 0.0)
+            if !gap {
+                demo_box(mut tris, tile, pad_x, pad_z, side,
+                    0.55, z, 0.14, 1.1, 0.14,
+                    col(0.30, 0.20, 0.11))
+                demo_box(mut tris, tile, pad_x, pad_z, side,
+                    0.85, z + 1.0, 0.08, 0.12, 2.0,
+                    col(0.36, 0.24, 0.13))
+                demo_box(mut tris, tile, pad_x, pad_z, side,
+                    0.45, z + 1.0, 0.08, 0.12, 2.0,
+                    col(0.36, 0.24, 0.13))
+            }
+            z = z + 2.0
+        }
+    }
+    // Entrance sign: two posts, board, lantern hooks.
+    for sx in [2.6f64, 6.4] {
+        demo_box(mut tris, tile, pad_x, pad_z, sx, 1.7, 62.0,
+            0.22, 3.4, 0.22, col(0.16, 0.10, 0.06))
+    }
+    demo_box(mut tris, tile, pad_x, pad_z, 4.5, 3.05, 62.0,
+        4.4, 0.95, 0.14, col(0.20, 0.12, 0.07))
+    demo_box(mut tris, tile, pad_x, pad_z, 4.5, 3.05, 62.09,
+        4.0, 0.65, 0.04, col(1.9, 1.25, 0.45))
+    // Lamps + trees at the edges.
+    for lp in demo_lamp_positions() {
+        demo_lamp(mut tris, tile, pad_x, pad_z, lp)
+    }
+    demo_tree(mut tris, tile, pad_x, pad_z, -21.0, 28.0, 1.1)
+    demo_tree(mut tris, tile, pad_x, pad_z, -21.5, 44.0, 1.3)
+    demo_tree(mut tris, tile, pad_x, pad_z, 21.5, 36.0, 1.2)
+    demo_tree(mut tris, tile, pad_x, pad_z, -20.0, 60.0, 1.0)
+    demo_tree(mut tris, tile, pad_x, pad_z, 20.5, 62.0, 1.15)
+    tris
+}
+
+// Colliders for the authored buildings/props (player capsule
+// push-out + boom + physics hulls share this list in play).
+pub fn demo_boxes(tile: TerrainTile, pad_x: f64,
+    pad_z: f64) -> Vec<PhysBox> {
+    let boxes = Vec.new<PhysBox>()
+    // rx, rz, half-x, half-z, height
+    for (rx, rz, hx, hz, h) in [
+        (-16.0f64, 22.0f64, 4.5f64, 4.0f64, 5.2f64),
+        (-16.0f64, 34.0f64, 5.0f64, 4.5f64, 6.0f64),
+        (-16.0f64, 50.0f64, 4.5f64, 4.5f64, 5.6f64),
+        (16.0f64, 30.0f64, 5.0f64, 4.5f64, 5.8f64),
+        (16.5f64, 44.0f64, 5.5f64, 5.0f64, 7.6f64),
+        (15.0f64, 57.0f64, 3.0f64, 3.0f64, 11.0f64),
+        (-7.0f64, 46.0f64, 1.2f64, 1.2f64, 1.1f64),
+        (9.0f64, 36.0f64, 1.4f64, 0.9f64, 1.2f64),
+        (9.5f64, 51.0f64, 1.4f64, 0.9f64, 1.2f64),
+    ] {
+        let gy = demo_ground(tile, pad_x, pad_z, rx, rz)
+        boxes.push(PhysBox {
+            min: v3(pad_x + rx - hx, gy - 0.5, pad_z + rz - hz),
+            max: v3(pad_x + rx + hx, gy + h, pad_z + rz + hz) })
+    }
+    boxes
+}
+
+// ---- NPC roles / schedules ----------------------------------
+// First ten NPCs get village roles on the existing brain:
+// kind drives the schedule (worker at post 09-17, guard
+// patrols at night, social talks 17-22), post/home are the
+// authored places. Pairs stay pairs: leader + companion share
+// a workplace. Needs are set so dusk reads as evening, not
+// exhaustion. Spawn positions stay on the nav component; the
+// brain walks them to post/home when the schedule asks.
+pub fn demo_apply_roles(mut world: NpcWorld, tile: TerrainTile,
+    pad_x: f64, pad_z: f64) {
+    world.hour = DEMO_HOUR
+    // idx, kind, post rx/rz, home rx/rz
+    for (idx, kind, px, pz, hx, hz) in [
+        (0u64, NPC_KIND_GUARD, 0.0f64, 24.0f64, -12.0f64, 22.0f64),
+        (1u64, NPC_KIND_SOCIAL, 0.0f64, 24.0f64, -12.0f64, 22.0f64),
+        (2u64, NPC_KIND_WORKER, -11.0f64, 34.0f64, -12.0f64, 34.0f64),
+        (3u64, NPC_KIND_SOCIAL, -11.0f64, 34.0f64, -12.0f64, 34.0f64),
+        (4u64, NPC_KIND_WORKER, 11.0f64, 30.0f64, 12.0f64, 30.0f64),
+        (5u64, NPC_KIND_SOCIAL, 11.0f64, 30.0f64, 12.0f64, 30.0f64),
+        (6u64, NPC_KIND_SOCIAL, 11.0f64, 44.0f64, 12.0f64, 44.0f64),
+        (7u64, NPC_KIND_GUARD, 12.0f64, 57.0f64, 12.0f64, 57.0f64),
+        (8u64, NPC_KIND_SOCIAL, 9.0f64, 36.0f64, -12.0f64, 50.0f64),
+        (9u64, NPC_KIND_WORKER, 9.0f64, 36.0f64, -12.0f64, 50.0f64),
+    ] {
+        if idx >= world.npcs.len() { continue }
+        let npc = world.npcs[idx].clone()
+        npc.kind = kind
+        npc.post = v3(pad_x + px,
+            demo_ground(tile, pad_x, pad_z, px, pz),
+            pad_z + pz)
+        npc.home = v3(pad_x + hx,
+            demo_ground(tile, pad_x, pad_z, hx, hz),
+            pad_z + hz)
+        npc.hunger = 35.0
+        npc.energy = 30.0
+        npc.social = 45.0
+        world.npcs[idx] = npc
+    }
+}
+
+pub fn demo_role_name(idx: u64) -> str {
+    match idx {
+        0u64 => "lamplighter", 1u64 => "lamplighter's pair",
+        2u64 => "baker", 3u64 => "baker's pair",
+        4u64 => "storekeeper", 5u64 => "storekeeper's pair",
+        6u64 => "innkeeper", 7u64 => "bell warden",
+        8u64 => "market pair", 9u64 => "market stallholder",
+        _ => "villager",
+    }
+}
+
+// ---- Chain host + collectibles + win ------------------------
+
+pub fn demo_is_collectible(name: str) -> bool {
+    name.contains("moth-") || name.contains("shard-")
+}
+
+pub fn demo_collectibles(quests: QuestWorld) -> (u64, u64) {
+    let taken: u64 = 0
+    let total: u64 = 0
+    for item in quests.items {
+        if !demo_is_collectible(item.name) { continue }
+        total = total + 1u64
+        if item.taken { taken = taken + 1u64 }
+    }
+    (taken, total)
+}
+
+pub fn demo_won(quests: QuestWorld) -> bool {
+    quest_flag(quests, "demo-won") != 0.0
+        && quest_done_count(quests) >= 3u64
+}
+
+// Start the next quest when its gate flag is set, and
+// reconcile a current stage whose item was taken before the
+// stage became active (collecting a moth early must not
+// soft-lock the chain): re-publish the take so the quest
+// system advances through its normal event path.
+fn demo_chain_start_next(mut quests: QuestWorld) {
+    // Doc-order chain: quest N done (its gate flag set by the
+    // final stage) starts quest N+1.
+    for si in 0..quests.states.len() {
+        if quests.states[si].done
+            && si + 1u64 < quests.states.len()
+            && !quests.states[si + 1u64].done {
+            quests.states[si + 1u64].active = true
+        }
+    }
+    if quest_flag(quests, "row-lit") != 0.0 {
+        let _m = quest_start(mut quests, "moths")
+    }
+    if quest_flag(quests, "moths-free") != 0.0 {
+        let _b = quest_start(mut quests, "bell")
+    }
+}
+
+pub fn demo_chain_step(mut quests: QuestWorld) {
+    demo_chain_start_next(mut quests)
+    for _round in 0..8u64 {
+        let moved = false
+        for si in 0..quests.states.len() {
+            if !quests.states[si].active
+                || quests.states[si].done { continue }
+            let def = quests.quests[quests.states[si].quest]
+                .clone()
+            let stage = quests.states[si].stage
+            if stage >= def.stages.len() { continue }
+            let pred = def.stages[stage].pred.clone()
+            if pred.kind != EV_ITEM_TAKEN { continue }
+            for item in quests.items {
+                if item.name == pred.target && item.taken {
+                    quest_publish(mut quests, event_new(
+                        EV_ITEM_TAKEN, quests.player_actor,
+                        item.name.clone(), "village", item.pos,
+                        quests.tick))
+                    moved = true
+                }
+            }
+        }
+        if !moved { break }
+        demo_chain_start_next(mut quests)
+    }
+}
+
+// One-line HUD objective: the active chain quest's current
+// stage, collectibles, or the win line. The quest tracker
+// (quest.blood) still lists every quest top-right.
+pub fn demo_objective(quests: QuestWorld) -> str {
+    let (taken, total) = demo_collectibles(quests)
+    if demo_won(quests) {
+        return "DEMO COMPLETE - Lantern Row is lit  collectibles ${taken}/${total}"
+    }
+    for si in 0..quests.states.len() {
+        if !quests.states[si].active
+            || quests.states[si].done { continue }
+        let def = quests.quests[quests.states[si].quest]
+            .clone()
+        let stage = quests.states[si].stage
+        if stage < def.stages.len() {
+            return "${def.title}: ${def.stages[stage].objective}  collectibles ${taken}/${total}"
+        }
+    }
+    "Lantern Row  collectibles ${taken}/${total}"
+}
+
+// Top-centre objective panel (+ centred win panel). Same UI
+// tree as the HUD/tracker; screen surface, always on top.
+pub fn demo_hud_ui(quests: QuestWorld, font: UiFont,
+    ptr: UiPointer, screen_w: f64, screen_h: f64)
+    -> Vec<UiPlaced> {
+    let out = Vec.new<UiPlaced>()
+    let won = demo_won(quests)
+    let title = ui_label(
+        if won { "LANTERN ROW LIT" } else { "LANTERN ROW" },
+        if won { 30.0 } else { 16.0 })
+    title.weight = 1.3
+    title.r = 1.0; title.g = 0.82; title.b = 0.45
+    let obj = ui_label(demo_objective(quests),
+        if won { 19.0 } else { 17.0 })
+    obj.r = 0.95; obj.g = 0.94; obj.b = 0.90
+    let (taken, total) = demo_collectibles(quests)
+    let bar = ui_progress(
+        if total > 0u64 {
+            taken.to_f64() / total.to_f64()
+        } else { 0.0 }, 320.0, 10.0)
+    bar.r = 1.0; bar.g = 0.72; bar.b = 0.30
+    let kids = Vec.new<UiNode>()
+    kids.push(title)
+    kids.push(obj)
+    kids.push(bar)
+    let panel = ui_panel(kids)
+    panel.align = UI_CENTER
+    panel.pad = if won { 20.0 } else { 10.0 }
+    panel.gap = 6.0
+    panel.bg_r = 0.03; panel.bg_g = 0.03; panel.bg_b = 0.06
+    panel.bg_a = if won { 0.88 } else { 0.72 }
+    panel.border = 1.0
+    panel.bd_r = 0.95; panel.bd_g = 0.72; panel.bd_b = 0.35
+    let d = ui_draw_new()
+    ui_emit_root(mut d, font, panel, ptr)
+    let anchor = if won { UI_ANCHOR_MC } else { UI_ANCHOR_TC }
+    let (ox, oy) = ui_anchor_origin(anchor, 16.0,
+        d.root_w, d.root_h, screen_w, screen_h)
+    out.push(UiPlaced {
+        surface: ui_surface_screen(ox, oy, UI_DEPTH_TOP),
+        draw: d })
+    out
+}
+
+// World sign panels for the authored places (depth-tested,
+// fixed yaw facing the lane / south approach).
+pub fn demo_sign_ui(tile: TerrainTile, pad_x: f64,
+    pad_z: f64, font: UiFont, ptr: UiPointer)
+    -> Vec<UiPlaced> {
+    let out = Vec.new<UiPlaced>()
+    for (text, rx, ry, rz, yaw) in [
+        ("LANTERN ROW", 4.5f64, 3.05f64, 62.2f64, 0.0f64),
+        ("BAKERY", -10.9f64, 3.1f64, 34.0f64, 1.5707963f64),
+        ("STOREHOUSE", 10.9f64, 3.1f64, 30.0f64, -1.5707963f64),
+        ("INN", 10.9f64, 3.4f64, 44.0f64, -1.5707963f64),
+        ("BELL", 11.5f64, 3.4f64, 57.0f64, -1.5707963f64),
+    ] {
+        let lbl = ui_label(text, 30.0)
+        lbl.weight = 1.25
+        lbl.r = 1.0; lbl.g = 0.88; lbl.b = 0.60
+        let kids = Vec.new<UiNode>()
+        kids.push(lbl)
+        let panel = ui_panel(kids)
+        panel.align = UI_CENTER
+        panel.pad = 8.0
+        panel.bg_r = 0.05; panel.bg_g = 0.04; panel.bg_b = 0.03
+        panel.bg_a = 0.85
+        panel.border = 1.0
+        panel.bd_r = 0.85; panel.bd_g = 0.65; panel.bd_b = 0.35
+        let d = ui_draw_new()
+        ui_emit_root(mut d, font, panel, ptr)
+        let gy = demo_ground(tile, pad_x, pad_z, rx, rz)
+        out.push(UiPlaced {
+            surface: ui_surface_world(
+                v3(pad_x + rx, gy + ry, pad_z + rz), yaw,
+                0.010, d.root_w, d.root_h, UI_DEPTH_TESTED),
+            draw: d })
+    }
+    out
+}
+
+// ---- Self-test replay (quest-test verb, night document) -----
+// Deterministic actor script through the whole chain: enter,
+// read, oil, lamps, moths, release, bell, home, win. Same
+// shape as quest_self_test; asserts chain gating (quest 2/3
+// inactive until their flag), collectibles and the win flag.
+fn demo_check(mut passed: u64, mut failed: u64,
+    mut log: str, name: str, ok: bool) {
+    if ok { passed = passed + 1u64 }
+    else { failed = failed + 1u64 }
+    let verdict = if ok { "PASS" } else { "FAIL" }
+    log = "${log}  ${name} ${verdict}\n"
+}
+
+pub fn demo_self_test(doc_text: str) -> (u64, u64, str) {
+    let passed: u64 = 0
+    let failed: u64 = 0
+    let log = ""
+    let anchors = Vec.new<Anchor>()
+    anchors.push(Anchor { name: "pad", pos: v3(0.0, 0.0, 0.0) })
+    anchors.push(Anchor { name: "sign",
+        pos: v3(0.0, 2.3, 16.0) })
+    anchors.push(Anchor { name: "spawn",
+        pos: v3(0.0, 0.0, 70.0) })
+    anchors.push(Anchor { name: "bell",
+        pos: v3(12.0, 0.0, 57.0) })
+    let w = quest_doc_parse(doc_text, anchors)
+    w.player_actor = 1u64
+    demo_check(mut passed, mut failed, mut log,
+        "night doc parses clean quests=${w.quests.len()} areas=${w.areas.len()} looks=${w.looks.len()} items=${w.items.len()} errors=${w.errors.len()}",
+        w.errors.is_empty() && w.quests.len() == 3u64
+            && w.areas.len() == 7u64 && w.looks.len() == 2u64
+            && w.items.len() == 8u64)
+    demo_check(mut passed, mut failed, mut log,
+        "chain gated at start: q1 active, q2/q3 inactive, not won",
+        quest_state(w, "light-the-row").active
+            && !quest_state(w, "moths").active
+            && !quest_state(w, "bell").active
+            && !demo_won(w))
+    let actors = Vec.new<QuestActor>()
+    actors.push(QuestActor { id: 1u64, pos: v3(0.0, 0.0, 70.0),
+        layer: LAYER_PLAYER, mask: 3u64 })
+    // Collect a moth + shard early: must not soft-lock q2.
+    for name in ["moth-well", "shard-sign"] {
+        for i in 0..w.items.len() {
+            if w.items[i].name == name {
+                w.items[i].taken = true
+            }
+        }
+        quest_publish(mut w, event_new(EV_ITEM_TAKEN, 1u64,
+            name, "village", v3(0.0, 0.0, 44.0), w.tick))
+    }
+    // Enter the village, read the sign.
+    actors[0u64].pos = v3(0.0, 0.0, 40.0)
+    quest_area_step(mut w, actors.clone())
+    quest_tick(mut w)
+    for _i in 0..60u64 {
+        quest_look_step(mut w, 1u64, v3(0.0, 1.7, 21.0),
+            v3(0.0, 0.05, -1.0))
+        quest_tick(mut w)
+    }
+    demo_check(mut passed, mut failed, mut log,
+        "enter + read sign: q1 stage 2",
+        quest_state(w, "light-the-row").stage == 2u64)
+    // Oil, then linger at the lamps.
+    for i in 0..w.items.len() {
+        if w.items[i].name == "lantern-oil" {
+            w.items[i].taken = true
+        }
+    }
+    quest_publish(mut w, event_new(EV_ITEM_TAKEN, 1u64,
+        "lantern-oil", "village", v3(10.0, 0.0, 30.0), w.tick))
+    actors[0u64].pos = v3(0.0, 0.0, 24.0)
+    for _i in 0..200u64 {
+        quest_area_step(mut w, actors.clone())
+        quest_tick(mut w)
+    }
+    demo_chain_step(mut w)
+    demo_check(mut passed, mut failed, mut log,
+        "oil + lamps: q1 done, row-lit, q2 started past early moth",
+        quest_state(w, "light-the-row").done
+            && quest_flag(w, "row-lit") == 1.0
+            && quest_state(w, "moths").active
+            && quest_state(w, "moths").stage == 1u64)
+    // Remaining moths, release at the lamps.
+    for name in ["moth-bakery", "moth-market"] {
+        for i in 0..w.items.len() {
+            if w.items[i].name == name {
+                w.items[i].taken = true
+            }
+        }
+        quest_publish(mut w, event_new(EV_ITEM_TAKEN, 1u64,
+            name, "village", v3(0.0, 0.0, 34.0), w.tick))
+        quest_tick(mut w)
+    }
+    for _i in 0..200u64 {
+        quest_area_step(mut w, actors.clone())
+        quest_tick(mut w)
+    }
+    demo_chain_step(mut w)
+    demo_check(mut passed, mut failed, mut log,
+        "moths released: q2 done, moths-free, q3 started",
+        quest_state(w, "moths").done
+            && quest_flag(w, "moths-free") == 1.0
+            && quest_state(w, "bell").active)
+    // Bell sign, rope, ring, remaining shards, home.
+    for _i in 0..60u64 {
+        quest_look_step(mut w, 1u64, v3(12.0, 1.7, 63.0),
+            v3(0.0, 0.25, -1.0))
+        quest_tick(mut w)
+    }
+    for name in ["bell-rope", "shard-well", "shard-bell"] {
+        for i in 0..w.items.len() {
+            if w.items[i].name == name {
+                w.items[i].taken = true
+            }
+        }
+        quest_publish(mut w, event_new(EV_ITEM_TAKEN, 1u64,
+            name, "village", v3(12.0, 0.0, 57.0), w.tick))
+        quest_tick(mut w)
+    }
+    actors[0u64].pos = v3(12.0, 0.0, 57.0)
+    for _i in 0..260u64 {
+        quest_area_step(mut w, actors.clone())
+        quest_tick(mut w)
+    }
+    actors[0u64].pos = v3(0.0, 0.0, 34.0)
+    quest_area_step(mut w, actors.clone())
+    quest_tick(mut w)
+    actors[0u64].pos = v3(0.0, 0.0, 18.0)
+    quest_area_step(mut w, actors.clone())
+    quest_tick(mut w)
+    let (taken, total) = demo_collectibles(w)
+    demo_check(mut passed, mut failed, mut log,
+        "bell + home: q3 done, demo won, collectibles ${taken}/${total}, objective win line",
+        quest_state(w, "bell").done && demo_won(w)
+            && quest_done_count(w) == 3u64
+            && taken == 6u64 && total == 6u64
+            && demo_objective(w).contains("DEMO COMPLETE"))
+    (passed, failed, log)
+}
+
+test "demo village geometry, lamps and colliders agree" {
+    let doc = stamp_doc_parse(move std.bytes.of_str(
+        "seed 1\nsize 400\nwater -10\npad 5 20 0 0 4 -40 -40 40 -40 40 40 -40 40\n"))
+    let tile = terrain_bake(doc, 65u64)
+    let tris = demo_village_tris(tile, 0.0, -70.0)
+    assert tris.len() > 1200u64
+    // Emissive windows/lamp heads exist (GPU unlit convention).
+    let emissive: u64 = 0
+    for t in tris {
+        if t.ca.r > 1.05 || t.ca.g > 1.05 || t.ca.b > 1.05 {
+            emissive = emissive + 1u64
+        }
+    }
+    assert emissive > 80u64
+    let lights = demo_lamp_lights(tile, 0.0, -70.0)
+    assert lights.len() == demo_lamp_positions().len()
+    assert lights.len() == 8u64
+    let boxes = demo_boxes(tile, 0.0, -70.0)
+    assert boxes.len() == 9u64
+    for b in boxes {
+        assert b.max.x > b.min.x && b.max.y > b.min.y
+            && b.max.z > b.min.z
+    }
+    // Lane centre stays walkable: no collider over x=0.
+    for b in boxes {
+        assert !(b.min.x < 0.0 && b.max.x > 0.0
+            && b.min.z < -30.0 && b.max.z > -30.0)
+    }
+}
+
+test "demo roles set kinds posts and dusk hour" {
+    let doc = stamp_doc_parse(move std.bytes.of_str(
+        "seed 1\nsize 400\nwater -10\npad 5 20 0 0 4 -40 -40 40 -40 40 40 -40 40\n"))
+    let tile = terrain_bake(doc, 65u64)
+    let world = npc_world_from_tile(tile, 10u64, 12345u64,
+        v3(0.0, 0.0, 0.0))
+    demo_apply_roles(mut world, tile, 0.0, -70.0)
+    assert world.hour == DEMO_HOUR
+    assert world.npcs[0u64].kind == NPC_KIND_GUARD
+    assert world.npcs[2u64].kind == NPC_KIND_WORKER
+    assert world.npcs[7u64].kind == NPC_KIND_GUARD
+    // Baker post is the bakery door, bell warden at the tower.
+    assert world.npcs[2u64].post.x == -11.0
+    assert world.npcs[2u64].post.z == -36.0
+    assert world.npcs[7u64].post.z == -13.0
+    assert demo_role_name(0u64) == "lamplighter"
+    assert demo_role_name(99u64) == "villager"
+    // Schedule reading at dusk: social talks, guard patrols
+    // once night falls, worker worked the day shift.
+    assert npc_desired_state(world.npcs[1u64], DEMO_HOUR)
+        == NPC_TALK
+    assert npc_desired_state(world.npcs[0u64], 23.0)
+        == NPC_WALK
+    assert npc_desired_state(world.npcs[2u64], 12.0)
+        == NPC_IDLE
+}
+
+test "demo chain gates, collectibles and objective" {
+    let anchors = Vec.new<Anchor>()
+    anchors.push(Anchor { name: "pad", pos: v3(0.0, 0.0, 0.0) })
+    anchors.push(Anchor { name: "sign",
+        pos: v3(0.0, 2.3, 16.0) })
+    let text = "area village box -22 -3 14 22 15 64 anchor pad place village\nitem moth-well -6 1 44 anchor pad radius 3\nitem shard-sign -4 0.5 20 anchor pad radius 3\nflag row-lit 0\nquest q1 autostart title \"Q1\"\nstage a objective \"Enter\" when area_entered actor=player place=village do set row-lit 1\nquest q2 title \"Q2\"\nstage b objective \"Moth\" when item_taken actor=player item=moth-well do set demo-won 1\n"
+    let w = quest_doc_parse(text, anchors)
+    w.player_actor = 1u64
+    assert demo_objective(w).contains("Q1: Enter")
+    assert !demo_won(w)
+    // Early moth, then q1 completes: chain starts q2 and the
+    // taken-item reconciliation finishes it, no soft-lock.
+    w.items[0u64].taken = true
+    quest_publish(mut w, event_new(EV_AREA_ENTERED, 1u64,
+        "village", "village", v3(0.0, 0.0, 40.0), w.tick))
+    demo_chain_step(mut w)
+    assert quest_state(w, "q2").done
+    let (taken, total) = demo_collectibles(w)
+    assert taken == 1u64 && total == 2u64
+}

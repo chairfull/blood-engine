@@ -265,3 +265,40 @@ static index patterns uploaded once; globals dirty-slot runs.
 Target <100 KB/frame at 50 NPCs, R9 verdict owed.
 Quality defaults for the R9 floor: MSAA2 (`--msaa 4` to
 restore), cloud low marches alternate frames.
+
+## GPU timestamp queries (per-pass ms in play)
+
+Play frames time six buckets on the GPU — `shadow`
+(cascade passes summed), `cloud` (march; composite is in
+main), `froxel` (inject+integrate compute + bloom +
+post composite), `main` (sky/set/dyn/characters),
+`ui` (world batch in main + top/screen batches in post),
+`grass` (cull compute + indirect draw). Reported as
+`ts-*` mean ms per harvested frame in the play/stream
+exit line (inside `gpu_breakdown`) and last-frame in the
+P profile HUD. Shadow/cloud read low on frames their
+pass is skipped (cascade cache, alternate-frame cloud):
+that is the per-presented-frame budget share.
+
+Feature-gated, never required (`gpu_ts_new` in
+gpu.blood, 4-deep query-set/resolve/staging ring, async
+map harvest, no added wait):
+
+- `ts-mode=inside`: `TIMESTAMP_QUERY` +
+  `TIMESTAMP_QUERY_INSIDE_PASSES` granted — pass
+  begin/end plus inside-pass marks splitting the
+  grass draw and UI segments out of main/post.
+- `ts-mode=pass`: `TIMESTAMP_QUERY` only — pass
+  begin/end; main includes grass-draw + world UI,
+  froxel includes post + top/screen UI, grass is cull
+  only, `ts-ui` stays 0.
+- `ts-mode=off`: neither granted (or timestamp period
+  0) — no query set created, CPU `gpu-*` encode/wait
+  breakdown is the fallback, unchanged.
+
+`validate-gpu` play arm creates the ring and runs
+writes/marks/resolve/readback through its one frame, so
+the path validates on lavapipe before the R9; its line
+prints the negotiated `ts-mode`. Which mode RADV/R9
+grants, and the bucket numbers, are owed from the next
+play exit line.

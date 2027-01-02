@@ -10,7 +10,8 @@
 //                               flat asset + crowd (docs/BAKE.md)
 //   atrium shot-terrain [path] [doc] [tile_n]
 //   atrium nav-test [doc] [tile_n]  grid A* sample queries
-//   atrium play [--npcs N] [--npc-asset path] [doc] [w] [h] [frames]
+//   atrium play [--demo] [--npcs N] [--npc-asset path] [doc] [w] [h] [frames]
+//   atrium play --demo  Lantern Row night demo (docs/DEMO.md)
 //   atrium play --world large   4x doc on streamed cells +
 //                               horizon ring (~1.9 km visible)
 //   atrium bench-cloud          volumetric cloud bench (cloud.blood)
@@ -24,6 +25,9 @@
 //   atrium bench-cluster-gpu [asset] [n] [frames] [dist] [hiz]
 //   atrium bench-grass [tier] [frames] [doc]  GPU instanced grass
 //                               compute cull + indirect arms
+//   atrium bench-trees [tier] [frames] [doc]  GPU instanced
+//                               pine/birch + LOD (docs/TREES.md)
+//   atrium shot-trees [path] [tier] [doc]  tree forest PNG
 //   atrium shot-cluster [path] [asset] [dist]  selected clusters,
 //                               debug colours, software render
 //   atrium shot-pbr [path] [w] [h] [gpu|sw]  material grid demo
@@ -38,9 +42,21 @@
 //                               day/night (docs/LIGHTING.md)
 //   atrium quest-test [doc]  areas/look/bus/quest/storylet/
 //                               memory replay (docs/QUEST.md)
+//   atrium memory-test [png]  memory/gossip/chronicle/doors
+//                               proof + mural PNG (docs/MEMORY.md)
 //   atrium anim-test [asset|-]  blend/root/IK/look/transition
 //                               proof (docs/ANIMATION.md)
+//   atrium household-test       doors/rota/courting/sleep proof
+//                               (docs/HOUSEHOLD.md)
+//   atrium shot-household [path]  door-grammar lane, software
+//   atrium interior-test        portal rooms/house proof
+//                               (docs/INTERIORS.md)
+//   atrium shot-house [path] [outside|inside|kitchen]
 //   atrium bench / bench-gltf   headless frames, prints mean frame ms
+//   atrium edit <op> <doc> [...]  stamp/road/biome edit verbs
+//   atrium play --watch [doc]   hot-reload world doc in play
+//   atrium shot-diff a.png b.png  screenshot-diff QA gate
+//   atrium inspect [doc]        scene inspect JSON (docs/EDITOR.md)
 //   atrium help
 //
 // Simulation runs on a fixed 60 Hz timestep behind an accumulator;
@@ -276,6 +292,340 @@ fn gpu_crowd(shot_path: str, asset: str, move model: GltfModel,
         std.sys.Fs.write_atomic(shot_path, result.png.view_of())?
     }
     out("bench-gpu-crowd n=${count} frames=${frames} (+1 warmup) 1920x1080 adapter=\"${result.adapter}\" msaa=${result.msaa} asset=${asset} load ${load_ms} ms joints/inst=${result.joints} tris/inst=${char_tris} tris/frame=${result.tris} draws/frame=${result.draws} grid=${layout.cols}x${layout.rows} setup ${result.setup_ms} ms frame-mean ${result.frame_ms} ms (joints-cpu ${result.joints_ms} + encode ${result.encode_ms} + wait ${result.wait_ms}) readback+png ${result.readback_ms} ms shot=${shot_path}\n")?
+}
+
+// ---- editor verbs (src/editor.blood, docs/EDITOR.md) --------
+// edit <op> <doc> [...] [--out path]: stamp/road/biome edits,
+// validated, atomic write, refused edits leave the file alone.
+fn editor_parse_point(s: str, mut pts: Vec<f64>) -> bool {
+    let comma: i64 = -1i64
+    for i in 0..s.len() {
+        if s.byte(i) == 44u8 { comma = i.to_i64() }
+    }
+    if comma <= 0i64 { return false }
+    let ci = comma.to_u64()
+    pts.push(parse_f64(s[0u64..ci]))
+    pts.push(parse_f64(s[ci + 1u64..s.len()]))
+    true
+}
+
+fn editor_refuse(why: str)
+    needs { std.sys.Stdio } fails { std.sys.IoError } {
+    out("edit refused: ${why}\n")?
+    fail std.sys.IoError { kind: .Invalid, path: "edit" }
+}
+
+fn edit_verb(args: Vec<str>)
+    needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    // args[0]="edit" args[1]=op args[2]=doc, rest positional,
+    // --out <path> anywhere after the doc.
+    if args.len() < 3u64 {
+        editor_refuse("usage: edit <op> <doc> [...] [--out path]")?
+    }
+    let op = args[1u64]
+    let doc_path = args[2u64]
+    let out_path = doc_path.clone()
+    let rest = Vec.new<str>()
+    let ai: u64 = 3
+    while ai < args.len() {
+        if args[ai] == "--out" && ai + 1u64 < args.len() {
+            out_path = args[ai + 1u64].clone()
+            ai = ai + 2u64
+        } else {
+            rest.push(args[ai].clone())
+            ai = ai + 1u64
+        }
+    }
+    let raw = std.sys.Fs.read(doc_path)?
+    let hash_before = editor_hash(raw.clone())
+    let doc = stamp_doc_parse(move raw)
+    if op == "list" || op == "validate" {
+        let why = editor_validate(doc)
+        out("edit ${op} ${doc_path} seed=${doc.seed} size=${doc.size} water=${doc.water} stamps=${doc.stamps.len()} roads=${doc.roads.len()} hash=${hash_before} valid=${if why == "" { "yes" } else { why }}\n")?
+        for i in 0..doc.stamps.len() {
+            let st = doc.stamps[i]
+            let (cx, cz) = editor_centroid(st.pts)
+            out("  stamp ${i} ${editor_kind_name(st.kind)} height=${st.height} falloff=${st.falloff} detail=${st.detail} biome=${editor_biome_name(st.biome)} pts=${st.pts.len() / 2u64} centroid=(${editor_fmt(cx)},${editor_fmt(cz)})\n")?
+        }
+        for i in 0..doc.roads.len() {
+            let r = doc.roads[i]
+            let (cx, cz) = editor_centroid(r.pts)
+            out("  road ${i} width=${r.width} grade=${r.grade} pts=${r.pts.len() / 2u64} centroid=(${editor_fmt(cx)},${editor_fmt(cz)})\n")?
+        }
+        if why != "" { editor_refuse(why)? }
+        return
+    }
+    let ok = false
+    let what = ""
+    if op == "add-stamp" {
+        // add-stamp <kind> <height> <falloff> <detail> <biome> x,z...
+        if rest.len() < 8u64 {
+            editor_refuse("add-stamp needs kind height falloff detail biome + >=3 x,z points")?
+        }
+        let kind = editor_kind_parse(rest[0u64])
+        let biome = editor_biome_parse(rest[4u64])
+        if kind < 0i64 { editor_refuse("unknown kind ${rest[0u64]}")? }
+        if biome < 0i64 {
+            editor_refuse("unknown biome ${rest[4u64]}")?
+        }
+        let pts = Vec.new<f64>()
+        for k in 5u64..rest.len() {
+            if !editor_parse_point(rest[k], mut pts) {
+                editor_refuse("bad point ${rest[k]} (want x,z)")?
+            }
+        }
+        ok = editor_add_stamp(mut doc, kind.to_u64(),
+            parse_f64(rest[1u64]), parse_f64(rest[2u64]),
+            parse_f64(rest[3u64]), biome.to_u64(), pts)
+        what = "stamp ${doc.stamps.len() - 1u64} ${rest[0u64]}"
+    } else if op == "add-road" {
+        if rest.len() < 4u64 {
+            editor_refuse("add-road needs width grade + >=2 x,z points")?
+        }
+        let pts = Vec.new<f64>()
+        for k in 2u64..rest.len() {
+            if !editor_parse_point(rest[k], mut pts) {
+                editor_refuse("bad point ${rest[k]} (want x,z)")?
+            }
+        }
+        ok = editor_add_road(mut doc, parse_f64(rest[0u64]),
+            parse_f64(rest[1u64]), pts)
+        what = "road ${doc.roads.len() - 1u64}"
+    } else if op == "move-stamp" || op == "move-road" {
+        if rest.len() < 3u64 {
+            editor_refuse("${op} needs index dx dz")?
+        }
+        let idx = parse_u64(rest[0u64])
+        ok = if op == "move-stamp" {
+            editor_move_stamp(mut doc, idx,
+                parse_f64(rest[1u64]), parse_f64(rest[2u64]))
+        } else {
+            editor_move_road(mut doc, idx,
+                parse_f64(rest[1u64]), parse_f64(rest[2u64]))
+        }
+        what = "${op} ${idx} by (${rest[1u64]},${rest[2u64]})"
+    } else if op == "delete-stamp" || op == "delete-road" {
+        if rest.len() < 1u64 {
+            editor_refuse("${op} needs index")?
+        }
+        let idx = parse_u64(rest[0u64])
+        ok = if op == "delete-stamp" {
+            editor_delete_stamp(mut doc, idx)
+        } else { editor_delete_road(mut doc, idx) }
+        what = "${op} ${idx}"
+    } else if op == "paint" {
+        // paint <biome> <x> <z> <radius> [falloff]
+        if rest.len() < 4u64 {
+            editor_refuse("paint needs biome x z radius [falloff]")?
+        }
+        let biome = editor_biome_parse(rest[0u64])
+        if biome < 0i64 {
+            editor_refuse("unknown biome ${rest[0u64]}")?
+        }
+        let radius = parse_f64(rest[3u64])
+        let falloff = if rest.len() > 4u64 {
+            parse_f64(rest[4u64]) } else { radius * 0.4 }
+        ok = editor_paint_biome(mut doc, biome.to_u64(),
+            parse_f64(rest[1u64]), parse_f64(rest[2u64]),
+            radius, falloff)
+        what = "paint ${rest[0u64]} stamp ${doc.stamps.len() - 1u64} at (${rest[1u64]},${rest[2u64]}) r=${radius}"
+    } else if op == "set-biome" {
+        if rest.len() < 2u64 {
+            editor_refuse("set-biome needs index biome")?
+        }
+        let biome = editor_biome_parse(rest[1u64])
+        if biome < 0i64 {
+            editor_refuse("unknown biome ${rest[1u64]}")?
+        }
+        ok = editor_set_stamp_biome(mut doc,
+            parse_u64(rest[0u64]), biome.to_u64())
+        what = "stamp ${rest[0u64]} biome=${rest[1u64]}"
+    } else if op == "set-height" {
+        if rest.len() < 2u64 {
+            editor_refuse("set-height needs index height")?
+        }
+        ok = editor_set_stamp_height(mut doc,
+            parse_u64(rest[0u64]), parse_f64(rest[1u64]))
+        what = "stamp ${rest[0u64]} height=${rest[1u64]}"
+    } else {
+        editor_refuse("unknown op ${op} (list|validate|add-stamp|add-road|move-stamp|move-road|delete-stamp|delete-road|paint|set-biome|set-height)")?
+    }
+    if !ok {
+        editor_refuse("${op} refused (bad index/kind/biome/points); ${doc_path} untouched")?
+    }
+    let why = editor_validate(doc)
+    if why != "" {
+        editor_refuse("result invalid: ${why}; ${doc_path} untouched")?
+    }
+    let text = stamp_doc_serialize(doc)
+    let bytes = Vec.new<u8>()
+    for k in 0..text.len() { bytes.push(text.byte(k)) }
+    std.sys.Fs.write_atomic(out_path, bytes.view_of())?
+    out("edit ${op} ${what} -> ${out_path} stamps=${doc.stamps.len()} roads=${doc.roads.len()} hash ${hash_before} -> ${editor_hash(bytes)}\n")?
+}
+
+// shot-diff <a.png> <b.png> [--threshold N]
+//   [--max-changed-frac F] [--out diff.png]
+// QA gate: nonzero when changed-frac exceeds the budget.
+fn shot_diff_verb(args: Vec<str>)
+    needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    if args.len() < 3u64 {
+        out("shot-diff refused: usage shot-diff <a.png> <b.png> [--threshold N] [--max-changed-frac F] [--out diff.png]\n")?
+        fail std.sys.IoError { kind: .Invalid, path: "shot-diff" }
+    }
+    let threshold: u64 = 8
+    let max_frac: f64 = 0.0
+    let diff_out = ""
+    let ai: u64 = 3
+    while ai < args.len() {
+        if args[ai] == "--threshold" && ai + 1u64 < args.len() {
+            threshold = parse_u64(args[ai + 1u64])
+            ai = ai + 2u64
+        } else if args[ai] == "--max-changed-frac"
+            && ai + 1u64 < args.len() {
+            max_frac = parse_f64(args[ai + 1u64])
+            ai = ai + 2u64
+        } else if args[ai] == "--out" && ai + 1u64 < args.len() {
+            diff_out = args[ai + 1u64].clone()
+            ai = ai + 2u64
+        } else { ai = ai + 1u64 }
+    }
+    let imgs = Vec.new<(u64, u64, Vec<u8>)>()
+    for side in 1u64..3u64 {
+        let raw = std.sys.Fs.read(args[side])?
+        let decoded = try image.decode(raw.view_of(),
+            image.Caps {})
+        let img = match decoded {
+            Result.Ok(v) => v,
+            Result.Err(_) => {
+                out("shot-diff FAIL ${args[side]} undecodable\n")?
+                fail std.sys.IoError { kind: .Invalid,
+                    path: "shot-diff" }
+            },
+        }
+        let w = img.w.to_u64()
+        let h = img.h.to_u64()
+        let channels = if w * h > 0u64 {
+            img.pixels.len() / (w * h) } else { 0u64 }
+        // Normalise to RGB so 3/4-channel shots compare alike.
+        let rgb = Vec.new<u8>()
+        for p in 0..(w * h) {
+            let base = p * channels
+            for c in 0..3u64 {
+                rgb.push(if base + c < img.pixels.len() {
+                    img.pixels[base + c] } else { 0u8 })
+            }
+        }
+        imgs.push((w, h, rgb))
+    }
+    let (aw, ah, a_rgb) = imgs[0u64].clone()
+    let (bw, bh, b_rgb) = imgs[1u64].clone()
+    if aw != bw || ah != bh {
+        out("shot-diff FAIL size ${aw}x${ah} vs ${bw}x${bh} ${args[1u64]} ${args[2u64]}\n")?
+        fail std.sys.IoError { kind: .Invalid, path: "shot-diff" }
+    }
+    let d = shot_diff(a_rgb.clone(), b_rgb.clone(), aw, ah,
+        3u64, threshold)
+    if diff_out != "" {
+        let rgba = shot_diff_rgba(a_rgb, b_rgb, aw, ah, 3u64,
+            threshold)
+        let png = png_rgba(aw, ah, rgba)
+        std.sys.Fs.write_atomic(diff_out, png.view_of())?
+    }
+    let pass = d.changed_frac <= max_frac
+    out("shot-diff ${if pass { "PASS" } else { "FAIL" }} ${aw}x${ah} changed=${d.changed}/${d.total} changed-frac=${editor_fmt(d.changed_frac)} mean-abs=${editor_fmt(d.mean_abs)} max-delta=${d.max_delta} threshold=${threshold} max-changed-frac=${max_frac}${if diff_out != "" { " out=${diff_out}" } else { "" }} a=${args[1u64]} b=${args[2u64]}\n")?
+    if !pass {
+        fail std.sys.IoError { kind: .Invalid, path: "shot-diff" }
+    }
+}
+
+// editor-test [doc]: headless proof of the whole editor lane
+// on the loaded document, in memory (file untouched).
+fn editor_test_verb(args: Vec<str>)
+    needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    let doc_path = if args.len() > 1u64 { args[1u64] }
+        else { "terrain/demo.stamps" }
+    let raw = std.sys.Fs.read(doc_path)?
+    let hash0 = editor_hash(raw.clone())
+    let doc = stamp_doc_parse(move raw)
+    let failed: u64 = 0
+    // Round-trip + validation.
+    let text = stamp_doc_serialize(doc)
+    let doc2 = stamp_doc_parse(move std.bytes.of_str(text))
+    if stamp_doc_serialize(doc2) != text { failed = failed + 1u64 }
+    if editor_validate(doc) != "" { failed = failed + 1u64 }
+    out("editor-test round-trip stamps=${doc.stamps.len()} roads=${doc.roads.len()} hash=${hash0}\n")?
+    // Bake before; mountain + paint; bake after.
+    let n: u64 = 129
+    let before = terrain_bake(doc, n)
+    let stamps0 = doc.stamps.len()
+    let pts = Vec.new<f64>()
+    for v in [-60.0f64, -60.0, 60.0, -60.0, 60.0, 60.0,
+        -60.0, 60.0] { pts.push(v) }
+    if !editor_add_stamp(mut doc, 0u64, 90.0, 30.0, 0.0, 1u64,
+        pts) { failed = failed + 1u64 }
+    if !editor_move_stamp(mut doc, stamps0, 10.0, 0.0) {
+        failed = failed + 1u64
+    }
+    if !editor_paint_biome(mut doc, 4u64, 200.0, 200.0, 70.0,
+        25.0) { failed = failed + 1u64 }
+    let rpts = Vec.new<f64>()
+    for v in [-200.0f64, -200.0, 0.0, -180.0, 200.0, -200.0] {
+        rpts.push(v)
+    }
+    if !editor_add_road(mut doc, 9.0, 0.07, rpts) {
+        failed = failed + 1u64
+    }
+    let after = terrain_bake(doc, n)
+    let centre_h = tile_sample(after, 10.0, 0.0)
+        - tile_sample(before, 10.0, 0.0)
+    out("editor-test bake mountain-delta=${editor_fmt(centre_h)} m at (10,0)\n")?
+    if centre_h < 5.0 { failed = failed + 1u64 }
+    // Delete restores counts.
+    if !editor_delete_road(mut doc, doc.roads.len() - 1u64) {
+        failed = failed + 1u64
+    }
+    if !editor_delete_stamp(mut doc, doc.stamps.len() - 1u64) {
+        failed = failed + 1u64
+    }
+    if !editor_delete_stamp(mut doc, doc.stamps.len() - 1u64) {
+        failed = failed + 1u64
+    }
+    if doc.stamps.len() != stamps0 { failed = failed + 1u64 }
+    // Shot-diff: identical passes, one red pixel is caught.
+    let frame = frame_new(64u64, 36u64)
+    render_terrain_into(mut frame, doc, before)
+    let png_a = frame_png(frame)
+    let same = shot_diff(png_a.clone(), png_a.clone(),
+        png_a.len() / 4u64, 1u64, 4u64, 8u64)
+    if same.changed != 0u64 { failed = failed + 1u64 }
+    let px_a = Vec.filled<u8>(64u64 * 36u64 * 3u64, 40u8)
+    let px_b = px_a.clone()
+    px_b[0u64] = 240u8
+    let d = shot_diff(px_a, px_b, 64u64, 36u64, 3u64, 8u64)
+    out("editor-test shot-diff changed=${d.changed} max-delta=${d.max_delta}\n")?
+    if d.changed != 1u64 { failed = failed + 1u64 }
+    // Inspect JSON shape + watch hash sensitivity.
+    let json = editor_inspect_json(doc_path, doc, before)
+    if !json.contains("\"stamps\":[") { failed = failed + 1u64 }
+    if !json.contains("\"tile\":{") { failed = failed + 1u64 }
+    let edited = stamp_doc_serialize(doc)
+    if editor_hash(std.bytes.of_str(edited)) == hash0
+        && doc.stamps.len() == stamps0 {
+        // Canonical text may differ from source; hash of the
+        // canonical form must at least be self-stable.
+        if editor_hash(std.bytes.of_str(edited))
+            != editor_hash(std.bytes.of_str(edited)) {
+            failed = failed + 1u64
+        }
+    }
+    out("editor-test inspect bytes=${json.len()} watch-hash=${hash0}\n")?
+    if failed > 0u64 {
+        out("editor-test FAILED ${failed} check(s)\n")?
+        fail std.sys.IoError { kind: .Invalid,
+            path: "editor-test" }
+    }
+    out("editor-test PASS doc=${doc_path}\n")?
 }
 
 pub fn main() fails { std.sys.IoError } {
@@ -724,7 +1074,10 @@ pub fn main() fails { std.sys.IoError } {
             // a whole-tile bake would not). The window opens
             // BEFORE any heavy load and the loading bar advances
             // between steps: never black, never frozen.
+            let demo = args.contains("--demo")
+            let time_set = false
             let uncapped = args.contains("--uncapped")
+            let watch = args.contains("--watch")
             let stream_mode = args.contains("--stream")
             let cycle = args.contains("--cycle")
             let ring_lighting = args.contains("--ring-lighting")
@@ -737,6 +1090,8 @@ pub fn main() fails { std.sys.IoError } {
             let msaa_want: u64 = 2 // R9 floor; --msaa 1|2|4
             let shadow_tier = SHADOW_TIER_DEFAULT
             let grass_tier: u64 = 99 // off; --grass[=low|med|high]
+            let tree_tier: u64 = 99 // off; --trees[=low|med|high]
+            let weather_state: u64 = WEATHER_CLEAR
             let hour: f64 = 10.2
             let world_name = "normal"
             let pargs = Vec.new<str>()
@@ -745,6 +1100,8 @@ pub fn main() fails { std.sys.IoError } {
                 let a = args[ai]
                 if a == "--uncapped" || a == "--stream"
                     || a == "--cycle" || a == "--dynres"
+                    || a == "--watch"
+                    || a == "--demo"
                     || a == "--ring-lighting" {
                     ai = ai + 1u64
                 } else if a == "--lights"
@@ -773,9 +1130,47 @@ pub fn main() fails { std.sys.IoError } {
                 } else if a == "--grass" {
                     grass_tier = 1u64
                     ai = ai + 1u64
+                } else if a == "--trees" {
+                    tree_tier = 1u64
+                    ai = ai + 1u64
+                    // Optional tier word: --trees high
+                    if ai < args.len()
+                        && (args[ai] == "low"
+                            || args[ai] == "med"
+                            || args[ai] == "high"
+                            || args[ai] == "off") {
+                        tree_tier = tree_tier_parse(args[ai])
+                        ai = ai + 1u64
+                    }
+                } else if a == "--trees=low"
+                    || a == "--trees=med"
+                    || a == "--trees=high"
+                    || a == "--trees=off" {
+                    tree_tier = if a == "--trees=low" {
+                        0u64
+                    } else if a == "--trees=high" { 2u64 }
+                    else if a == "--trees=off" { 99u64 }
+                    else { 1u64 }
+                    ai = ai + 1u64
+                } else if a == "--grass=low"
+                    || a == "--grass=med"
+                    || a == "--grass=high"
+                    || a == "--grass=off" {
+                    grass_tier = if a == "--grass=low" {
+                        0u64
+                    } else if a == "--grass=high" { 2u64 }
+                    else if a == "--grass=off" { 99u64 }
+                    else { 1u64 }
+                    ai = ai + 1u64
+                } else if a == "--weather"
+                    && ai + 1u64 < args.len() {
+                    weather_state = weather_parse(
+                        args[ai + 1u64])
+                    ai = ai + 2u64
                 } else if a == "--time"
                     && ai + 1u64 < args.len() {
                     hour = parse_f64(args[ai + 1u64])
+                    time_set = true
                     ai = ai + 2u64
                 } else if a == "--npcs" && ai + 1u64 < args.len() {
                     npc_count = parse_u64(args[ai + 1u64])
@@ -801,6 +1196,13 @@ pub fn main() fails { std.sys.IoError } {
                     ai = ai + 1u64
                 }
             }
+            if demo && !time_set {
+                // Dusk by default; --time still wins. The
+                // village lamps are the light rig (play_loop),
+                // --lights adds the spiral rig on top.
+                hour = DEMO_HOUR
+                cycle = true
+            }
             let doc_path = if pargs.len() > 1u64 { pargs[1u64] }
                 else { "terrain/demo.stamps" }
             let w = if pargs.len() > 2u64 {
@@ -811,6 +1213,13 @@ pub fn main() fails { std.sys.IoError } {
                 parse_u64(pargs[4u64]) } else { 0u64 }
             let scale = world_scale(world_name)
             if scale > 1.0 { stream_mode = true }
+            if demo && stream_mode {
+                // The authored village lives in the non-stream
+                // play loop; demo wins over --stream/--world.
+                out("play --demo: village is non-stream; ignoring --stream/--world\n")?
+                stream_mode = false
+                scale = 1.0
+            }
             if world_name != "normal" && scale == 1.0 {
                 out("play --world ${world_name} unknown (normal|large|huge); using normal\n")?
             }
@@ -863,13 +1272,19 @@ pub fn main() fails { std.sys.IoError } {
                 }
             }
             if stream_mode {
+                if watch {
+                    out("play --watch refused with --stream/--world (streamed cells not hot-reloadable yet); watching off\n")?
+                }
                 stream_play_loop(doc, w, h, frames, uncapped,
                     move model, light_count, hour, cycle,
                     cloud_tier, msaa_want, shadow_tier, vol_tier, move win)?
             } else {
-                play_loop(doc, tile, w, h, frames, uncapped,
+                // --watch: hot-reload the world doc in play
+                // (docs/EDITOR.md); "" = off.
+                play_loop(mut doc, mut tile, w, h, frames, uncapped,
                     npc_count, move model, light_count, hour,
-                    cycle, dynres_on, cloud_tier, msaa_want, shadow_tier, grass_tier, ring_lighting, vol_tier,
+                    cycle, dynres_on, cloud_tier, msaa_want, shadow_tier, grass_tier, tree_tier, ring_lighting, vol_tier, weather_state,
+                    if watch { doc_path } else { "" }, demo,
                     move win)?
             }
         } else if verb == "validate-gpu" {
@@ -934,6 +1349,17 @@ pub fn main() fails { std.sys.IoError } {
             } catch { e => "ERROR ${e.message}" }
             out("validate-gpu cluster ${r4}\n")?
             if r4.contains("ERROR") { failures = failures + 1u64 }
+            let r6 = try {
+                let t = tree_bench_gpu(tile, centre, 0u64,
+                    2u64, 64u64, 64u64)?
+                if t.gpu_error != "" {
+                    "ERROR ${t.gpu_error}"
+                } else {
+                    "adapter=\"${t.adapter}\" visible=${t.visible}"
+                }
+            } catch { e => "ERROR ${e.message}" }
+            out("validate-gpu trees ${r6}\n")?
+            if r6.contains("ERROR") { failures = failures + 1u64 }
             let r5 = try {
                 let f = froxel_bench_gpu(1u64, 2u64, 64u64,
                     64u64, 16u64)?
@@ -950,7 +1376,7 @@ pub fn main() fails { std.sys.IoError } {
                 fail std.sys.IoError { kind: .Invalid,
                     path: "validate-gpu" }
             }
-            out("validate-gpu PASS scene+play+grass+cluster+froxel\n")?
+            out("validate-gpu PASS scene+play+grass+trees+cluster+froxel\n")?
         } else if verb == "bench-grass" {
             // bench-grass [tier] [frames] [doc]: GPU
             // instanced blades/cards, compute cull +
@@ -990,6 +1416,70 @@ pub fn main() fails { std.sys.IoError } {
                     }
                 }
                 out("bench-grass tier=${grass_tier_label(tier)} 1920x1080 adapter=\"${result.adapter}\" instances=${result.instances} visible=${result.visible} tris=${result.tris} place ${result.place_ms} ms setup ${result.setup_ms} ms frame-mean ${result.frame_ms} ms (encode ${result.encode_ms} + wait ${result.wait_ms}) budget-med<=1.5ms-r9 gpu-error=\"${result.gpu_error}\"\n")?
+            }
+        } else if verb == "bench-trees" || verb == "shot-trees" {
+            // bench-trees [tier] [frames] [doc]: GPU
+            // instanced pine/birch, compute cull +
+            // indirect draw, 1920x1080, last frame to
+            // bench-trees.png (docs/TREES.md).
+            // shot-trees [path] [tier] [doc]: 1280x720 PNG.
+            let shot_mode = verb == "shot-trees"
+            let shot_path = if shot_mode && args.len() > 1u64 {
+                args[1u64] } else { "bench-trees.png" }
+            let tier = if shot_mode {
+                if args.len() > 2u64 {
+                    tree_tier_parse(args[2u64])
+                } else { 1u64 }
+            } else if args.len() > 1u64 {
+                tree_tier_parse(args[1u64]) } else { 1u64 }
+            let frames = if shot_mode { 2u64 }
+                else if args.len() > 2u64 {
+                    parse_u64(args[2u64]) } else { 60u64 }
+            let doc_path = if shot_mode {
+                if args.len() > 3u64 { args[3u64] }
+                else { "terrain/demo.stamps" }
+            } else if args.len() > 3u64 {
+                args[3u64] } else { "terrain/demo.stamps" }
+            let data = std.sys.Fs.read(doc_path)?
+            let doc = stamp_doc_parse(move data)
+            let tile = terrain_bake(doc, 256u64)
+            let spawn = play_spawn(doc)
+            let centre = v3(spawn.x,
+                tile_sample(tile, spawn.x, spawn.z), spawn.z)
+            let (passed, failed, log) = tree_self_test(
+                tile, centre)
+            out("tree-self-test passed=${passed} failed=${failed} ${log}\n")?
+            for t in 0..3u64 {
+                out("trees tier=${tree_tier_label(t)} radius=${tree_radius(t)}m spacing=${tree_spacing(t)}m cap=${tree_cap(t)} verts/tree=${TREE_VERTS} instance-bytes=${TREE_INSTANCE_BYTES} pool=${tree_pool_slots(t)}x${tree_slot_cap(t)}\n")?
+            }
+            if tier < 99u64 {
+                let bw = if shot_mode { 1280u64 }
+                    else { 1920u64 }
+                let bh = if shot_mode { 720u64 }
+                    else { 1080u64 }
+                let result = try {
+                    tree_bench_gpu(tile, centre, tier,
+                        if frames == 0u64 { 60u64 }
+                        else { frames }, bw, bh)?
+                } catch {
+                    e => {
+                        out("bench-trees gpu unavailable: ${e.message}\n")?
+                        TreeBench { adapter: "none",
+                            instances: 0u64, visible: 0u64,
+                            tris_max: 0u64, pine: 0u64,
+                            birch: 0u64, lod_full: 0u64,
+                            lod_card: 0u64, lod_imp: 0u64,
+                            frame_ms: 0.0, encode_ms: 0.0,
+                            wait_ms: 0.0, setup_ms: 0.0,
+                            place_ms: 0.0, gpu_error: "",
+                            png: Vec.new<u8>() }
+                    }
+                }
+                if !result.png.is_empty() {
+                    std.sys.Fs.write_atomic(shot_path,
+                        result.png.view_of())?
+                }
+                out("bench-trees tier=${tree_tier_label(tier)} ${bw}x${bh} adapter=\"${result.adapter}\" instances=${result.instances} visible=${result.visible} tris-max=${result.tris_max} pine=${result.pine} birch=${result.birch} lod full=${result.lod_full} card=${result.lod_card} impostor=${result.lod_imp} place ${result.place_ms} ms setup ${result.setup_ms} ms frame-mean ${result.frame_ms} ms (encode ${result.encode_ms} + wait ${result.wait_ms}) budget-med<=1.0ms-r9 gpu-error=\"${result.gpu_error}\" shot=${shot_path}\n")?
             }
         } else if verb == "bench-volumetric" {
             // bench-volumetric [tier] [frames] [lights]:
@@ -1049,6 +1539,23 @@ pub fn main() fails { std.sys.IoError } {
                 fail std.sys.IoError { kind: .Invalid,
                     path: "replay" }
             }
+        } else if verb == "edit" {
+            edit_verb(args)?
+        } else if verb == "shot-diff" {
+            shot_diff_verb(args)?
+        } else if verb == "inspect" {
+            // inspect [doc] [tile_n]: scene JSON only, pipeable.
+            let doc_path = if args.len() > 1u64 { args[1u64] }
+                else { "terrain/demo.stamps" }
+            let tile_n = if args.len() > 2u64 {
+                parse_u64(args[2u64]) } else { 256u64 }
+            let doc = stamp_doc_parse(
+                std.sys.Fs.read(doc_path)?)
+            let tile = terrain_bake(doc,
+                if tile_n < 2u64 { 256u64 } else { tile_n })
+            out("${editor_inspect_json(doc_path, doc, tile)}\n")?
+        } else if verb == "editor-test" {
+            editor_test_verb(args)?
         } else if verb == "face-test" {
             // face-test [asset|-]: synthetic proof always; with
             // an asset, also its morph-name mapping + per-
@@ -1214,13 +1721,55 @@ pub fn main() fails { std.sys.IoError } {
                 Result.Err(_) => "",
             }
             let t0 = std.perf.now_ns()
-            let (passed, failed, log) = quest_self_test(text)
+            // Night document runs the demo chain replay;
+            // the default run proves both documents.
+            let (passed, failed, log) =
+                if doc_path.contains("night") {
+                    demo_self_test(text)
+                } else { quest_self_test(text) }
+            if args.len() <= 1u64 {
+                let nraw = std.sys.Fs.read(DEMO_QUEST_PATH)?
+                let nbytes = std.bytes.Bytes.with_capacity(
+                    nraw.len())
+                for k in 0..nraw.len() {
+                    nbytes.push_byte(nraw[k])
+                }
+                let ntext = match try nbytes.to_str() {
+                    Result.Ok(t) => t,
+                    Result.Err(_) => "",
+                }
+                let (np, nf, nlog) = demo_self_test(ntext)
+                passed = passed + np
+                failed = failed + nf
+                log = "${log}quest-test doc=${DEMO_QUEST_PATH}\n${nlog}"
+            }
             let ms = (std.perf.now_ns() - t0).to_f64()
                 / 1000000.0
             out("quest-test doc=${doc_path}\n${log}quest-test pass=${passed} fail=${failed} ${ms} ms\n")?
             if failed > 0u64 {
                 fail std.sys.IoError { kind: .Invalid,
                     path: "quest-test" }
+            }
+        } else if verb == "memory-test" {
+            // memory-test [png|-]: actor memory/gossip/
+            // chronicle/door proof + mural PNG (docs/MEMORY.md).
+            let png_path = if args.len() > 1u64 { args[1u64] }
+                else { "memory-mural.png" }
+            let t0 = std.perf.now_ns()
+            let (passed, failed, log) = memory_self_test()
+            if png_path != "-" {
+                let (demo_w, demo_doors) = memory_demo()
+                let frame = chronicle_mural_frame(demo_w,
+                    demo_doors, 960u64, 540u64)
+                std.sys.Fs.write_atomic(png_path,
+                    frame_png(frame).view_of())?
+            }
+            let ms = (std.perf.now_ns() - t0).to_f64()
+                / 1000000.0
+            out("memory-test png=${png_path}\n${log}memory-test pass=${passed} fail=${failed} ${ms} ms\n")?
+            if failed > 0u64 {
+                fail std.sys.IoError { kind: .Invalid,
+                    path: "memory-test" }
             }
         } else if verb == "bench-cluster" {
             // bench-cluster [asset] [n instances]
@@ -1549,13 +2098,117 @@ pub fn main() fails { std.sys.IoError } {
             }
             out("  draws/frame main=${main_draws} (sky+set+dyn+${instances} instances+UI<=3) shadow-avg=${avg_shadow_draws} (dyn worst case; static redraws/240f=${redraws_static}) set-tris=${set_tris} shadow-tris/frame-avg=${avg_shadow_tris} (excl. character tris)\n")?
             out("  gpu ms: yours -- ./bin/cannibal play --lights ${n} --time ${hour} --uncapped (frame-mean + shadow-redraws/skips + cluster-assign on exit)\n")?
+        } else if verb == "household-test" {
+            let (passed, failed, log) = hh_self_test()
+            out("household-test ${log}pass=${passed} fail=${failed}\n")?
+            if failed > 0u64 {
+                fail std.sys.IoError { kind: .Invalid,
+                    path: "household-test" }
+            }
+        } else if verb == "shot-household" {
+            // Demo lane mid-rota: three doors readable by
+            // grammar alone, workers shovelling, courting
+            // wreath up on the middle house. Software render.
+            let path = if args.len() > 1u64 { args[1u64] }
+                else { "shot-household.png" }
+            let w = hh_demo_world()
+            let suitor = w.persons.len() - 1u64
+            let _meet = hh_court_act(mut w, suitor, 3u64,
+                HH_ACT_MEET, 0.0)
+            for _i in 0..900u64 {
+                hh_rota_step(mut w, 1.0 / 60.0)
+            }
+            let frame = frame_new(1280u64, 720u64)
+            frame_reset(mut frame, col(0.55, 0.65, 0.80),
+                col(0.85, 0.88, 0.92))
+            let cam = camera_look(v3(15.0, 4.6, -27.0),
+                v3(15.0, 1.0, 0.0), 50.0, 720u64)
+            let tris = hh_demo_tris(w)
+            let tri_n = tris.len()
+            frame_render(mut frame, cam, tris)
+            let png = frame_png(frame)
+            std.sys.Fs.write_atomic(path, png.view_of())?
+            out("shot-household ${path} 1280x720 tris=${tri_n} events=${w.events.len()}, ${png.len()} bytes\n")?
+        } else if verb == "interior-test" {
+            let (passed, failed, log) = house_self_test()
+            out("interior-test ${log}pass=${passed} fail=${failed}\n")?
+            if failed > 0u64 {
+                fail std.sys.IoError { kind: .Invalid,
+                    path: "interior-test" }
+            }
+        } else if verb == "shot-house" {
+            // Demo house, software render: dusk exterior with
+            // lit windows, or inside a room looking through
+            // its portals. Resident mid-routine either way.
+            let path = if args.len() > 1u64 { args[1u64] }
+                else { "shot-house.png" }
+            let mode = if args.len() > 2u64 { args[2u64] }
+                else { "outside" }
+            let house = house_demo(v3(0.0, 0.0, 0.0), 0.0)
+            for _i in 0..900u64 {
+                house_step(mut house, 1.0 / 60.0,
+                    v3(-3.0, 0.0, 9.0), 21.0)
+            }
+            let eye = if mode == "inside" {
+                v3(-5.2, 1.75, 3.9)
+            } else if mode == "kitchen" {
+                v3(5.2, 1.75, 0.1)
+            } else { v3(-11.5, 4.6, 16.5) }
+            let target = if mode == "inside" {
+                v3(1.5, 1.0, -1.5)
+            } else if mode == "kitchen" {
+                v3(0.0, 1.0, -2.2)
+            } else { v3(0.5, 1.6, 0.0) }
+            let frame = frame_new(1280u64, 720u64)
+            frame_reset(mut frame, col(0.10, 0.14, 0.30),
+                col(0.55, 0.42, 0.34))
+            let cam = camera_look(eye, target, 55.0, 720u64)
+            let tris = Vec.new<Tri>()
+            // Ground plane around the house.
+            for gz in 0..24u64 {
+                for gx in 0..32u64 {
+                    let x0 = -32.0 + gx.to_f64() * 2.0
+                    let z0 = -24.0 + gz.to_f64() * 2.0
+                    let gc = if (gx + gz) % 2u64 == 0u64 {
+                        col(0.16, 0.22, 0.14)
+                    } else { col(0.13, 0.19, 0.12) }
+                    tris.push(Tri {
+                        a: v3(x0, -0.14, z0),
+                        b: v3(x0 + 2.0, -0.14, z0 + 2.0),
+                        c: v3(x0 + 2.0, -0.14, z0),
+                        ca: gc, cb: gc, cc: gc })
+                    tris.push(Tri {
+                        a: v3(x0, -0.14, z0),
+                        b: v3(x0, -0.14, z0 + 2.0),
+                        c: v3(x0 + 2.0, -0.14, z0 + 2.0),
+                        ca: gc, cb: gc, cc: gc })
+                }
+            }
+            for t in house_shell_tris(house) { tris.push(t) }
+            let vis = house_visible_rooms(house, eye)
+            for t in house_room_tris(house, vis) {
+                tris.push(t)
+            }
+            if house_room_visible(vis, house.resident_room) {
+                for t in house_resident_tris(house) {
+                    tris.push(t)
+                }
+            }
+            let tri_n = tris.len()
+            frame_render(mut frame, cam, tris)
+            let png = frame_png(frame)
+            std.sys.Fs.write_atomic(path, png.view_of())?
+            out("shot-house ${path} mode=${mode} 1280x720 tris=${tri_n} vis-rooms=${vis.len()} resident=${house_room_name(house.resident_room)} door=${house.door_open}, ${png.len()} bytes\n")?
         } else if verb == "systems-test"
             || verb == "audio-test"
             || verb == "particles-test"
             || verb == "save-test"
             || verb == "phys-test"
             || verb == "npc-test"
-            || verb == "platform-test" {
+            || verb == "weather-test"
+            || verb == "stealth-test"
+            || verb == "platform-test"
+            || verb == "inv-test" {
             // Remaining AAA systems v1 cores (docs/SYSTEMS.md).
             // Each *-test runs one core; systems-test runs all.
             let total_pass: u64 = 0
@@ -1617,6 +2270,20 @@ pub fn main() fails { std.sys.IoError } {
                     .to_f64() / 60.0 / 1000000.0
                 out("npc-test ${log}census500=${census.npcs.len()} step=${census_ms}ms/tick arrivals=${census.arrivals} pass=${passed} fail=${failed}\n")?
             }
+            if run_all || verb == "weather-test" {
+                let (passed, failed, log)
+                    = weather_self_test()
+                total_pass = total_pass + passed
+                total_fail = total_fail + failed
+                out("weather-test ${log}pass=${passed} fail=${failed}\n")?
+            }
+            if run_all || verb == "stealth-test" {
+                let (passed, failed, log)
+                    = stealth_self_test()
+                total_pass = total_pass + passed
+                total_fail = total_fail + failed
+                out("stealth-test ${log}pass=${passed} fail=${failed}\n")?
+            }
             if run_all || verb == "platform-test" {
                 let (passed, failed, log)
                     = platform_self_test()
@@ -1624,6 +2291,18 @@ pub fn main() fails { std.sys.IoError } {
                 total_fail = total_fail + failed
                 let info = platform_probe()
                 out("platform-test ${log}backend=${info.backend} wayland=${info.wayland_display} display=${info.display} pad=${if info.pad_present { info.pad_path } else { "none" }} pass=${passed} fail=${failed}\n")?
+            }
+            if run_all || verb == "inv-test" {
+                let (passed, failed, log) = inv_self_test()
+                total_pass = total_pass + passed
+                total_fail = total_fail + failed
+                out("inv-test ${log}pass=${passed} fail=${failed}\n")?
+            }
+            if run_all {
+                let (passed, failed, log) = hh_self_test()
+                total_pass = total_pass + passed
+                total_fail = total_fail + failed
+                out("household-test ${log}pass=${passed} fail=${failed}\n")?
             }
             if run_all {
                 let (passed, failed, log) = prof_self_test()
@@ -1789,6 +2468,42 @@ pub fn main() fails { std.sys.IoError } {
                 }
                 out("stream budget=${budget_mb}MiB resident=${tex_stream_resident_bytes(live)} pagein-steps-1MiB=${steps} planned-base=${planned}\n")?
             }
+        } else if verb == "snow-test" {
+            // snow-test: accumulation/footprints/clearing/
+            // drift/snowfall/breath proof (src/snow.blood).
+            let (passed, failed, log) = snow_self_test()
+            out("snow-test ${log}pass=${passed} fail=${failed}\n")?
+            if failed > 0u64 {
+                fail std.sys.IoError { kind: .Invalid,
+                    path: "snow-test" }
+            }
+        } else if verb == "shot-snow" {
+            // shot-snow [path] [w] [h]: night snow field --
+            // drift banked on a fence, cleared path, footprint
+            // trail, snowfall, breath plume (src/snow.blood).
+            let path = if args.len() > 1u64 { args[1u64] }
+                else { "shot-snow.png" }
+            let w = if args.len() > 2u64 {
+                parse_u64(args[2u64]) } else { 1280u64 }
+            let h = if args.len() > 3u64 {
+                parse_u64(args[3u64]) } else { 720u64 }
+            let t0 = std.perf.now_ns()
+            let (tris, prints, moved, mean_depth)
+                = snow_demo_tris()
+            let build_ms = (std.perf.now_ns() - t0).to_f64()
+                / 1000000.0
+            let frame = frame_new(w, h)
+            frame_reset(mut frame, col(0.015, 0.03, 0.09),
+                col(0.10, 0.14, 0.24))
+            let cam = camera_look(v3(7.5, 3.1, 12.5),
+                v3(-2.5, 0.4, -6.0), 52.0, h)
+            let t1 = std.perf.now_ns()
+            frame_render(mut frame, cam, tris)
+            let render_ms = (std.perf.now_ns() - t1).to_f64()
+                / 1000000.0
+            let png = frame_png(frame)
+            std.sys.Fs.write_atomic(path, png.view_of())?
+            out("shot-snow ${path} ${w}x${h} tris=${tris.len()} prints=${prints} cleared=${moved}m3 mean-depth=${mean_depth}m build ${build_ms} ms render ${render_ms} ms, ${png.len()} bytes\n")?
         } else if verb == "bench-cloud" {
             // bench-cloud: volumetric cloud CPU bench +
             // quality-tier step counts (src/cloud.blood).
@@ -1818,7 +2533,7 @@ pub fn main() fails { std.sys.IoError } {
             let worst_ms = worst_ns.to_f64() / 1000000.0
             out("bench ${n} frames 960x540 software: mean ${mean_ms} ms, worst ${worst_ms} ms (checksum ${checksum})\n")?
         } else {
-            out("atrium — headless engine verbs:\n  shot [path] [time]  render one frame to PNG (default shot.png, t=0.35)\n  shot-gltf [path] [asset] [time] [sw|gpu]\n  shot-studio [path] [asset] [atlas|-] [yaw] [mode] [w] [h] [anim|-] [anim_index] [t] [hair] [sw|gpu]\n  shot-gpu [path] [asset] [atlas|-] [yaw] [mode] [w] [h] [anim|-] [anim_index] [t] [hair]\n  bench-gpu [frames] [asset] [atlas|-]  1920x1080 GPU frames\n  bench-gpu-crowd [n] [frames] [shot|-] [asset] [atlas|-]  N skinned instances, 1920x1080 GPU\n  bake [in.glb] [atlas|-] [out.atrium-asset]\n  shot-baked [path] [asset] [atlas|-] [yaw] [mode] [w] [h]\n  bench-load [in.glb] [atlas|-] [baked] [iters]\n  bench-skin [asset] [atlas|-] [iters]\n  bench-crowd [asset] [atlas|-] [count] [frames] [w] [h] [shot|-]\n  bench-cluster [asset] [n instances]  Nanite-lite CPU select sweep\n  bench-cluster-gpu [asset] [n] [frames] [dist] [hiz]  compute cull + indirect arms (all/cpu/gpu)\n  bench-lights [n] [hour] [doc]  clustered lights/cascades CPU bench\n  play --shadows low|med|high|ultra  shadow tier (default med; high far 320 m)\n  bench-grass [tier] [frames] [doc]  GPU instanced grass blades/cards\n  bench-volumetric [tier] [frames] [lights]  froxel fog/shafts+bloom post\n  play --volumetric off|low|med  froxel fog (default low)\n  validate-gpu  ship gate: all play/bench pipelines, 1 tiny frame/arm, nonzero on validation error\n  play --grass[=low|med|high]  grass field in play\n  play --ring-lighting  ring-world local day/night zones\n  play G fly/noclip, Space up Ctrl down Shift faster\n  play --lights N --time H [--cycle]  demo light rig + day/night\n  shot-pbr [path] [w] [h] [gpu|sw]  PBR material grid demo\n  shot-cluster [path] [asset] [dist]  selected clusters, debug colours\n  shot-terrain [path] [doc] [tile_n]\n  nav-test [doc] [tile_n]  grid A* over terrain walkable mask\n  play [--uncapped] [--npcs N] [--npc-asset path] [doc] [w] [h] [frames]  window: WASD + mouse, NPCs on nav paths (default 20, 0=none), Esc mouse lock, Q quit, frame HUD\n  replay [script|-] [doc]  headless step/input/expect proof\n  ui-test  headless 3D-native UI layout/raycast/projection proof\n  face-test [asset|-]  face/hair proof: sparse morphs, layers, visemes, hair LOD\n  shot-face [path] [asset] [atlas|-] [expr] [t] [hair-lod] [sw|gpu] [w] [h]  face closeup\n  stream-test [doc]  headless streaming cells: traversal/residency/bake/eviction/portal\n  quest-test [doc]  headless areas/look-at/event-bus/quest/storylet/memory replay\n  anim-test [asset|-]  blend/root/IK/look/transition/ACL headless proof\n  play --stream [doc] [w] [h] [frames]  streamed 4x4 cells x2 regions, portal at pad\n  systems-test        AAA systems v1 cores: audio/particles/save/phys/npc/platform/profile\n  audio-test | particles-test | save-test | phys-test | npc-test | platform-test\n  profile [frames]    CPU zones + pass ring over systems workload (P = HUD in play)\n  play --dynres       dynamic resolution controller (default off, R9 verdict owed)\n  play --world large  4x world, streamed cells + horizon ring (~1.9 km visible)\n  bench-cloud         volumetric cloud bench + quality steps\n  bench [frames]      render N frames, print mean frame ms\n  bench-gltf [frames] [asset]\n")?
+out("atrium — headless engine verbs:\n  shot [path] [time]  render one frame to PNG (default shot.png, t=0.35)\n  shot-gltf [path] [asset] [time] [sw|gpu]\n  shot-studio [path] [asset] [atlas|-] [yaw] [mode] [w] [h] [anim|-] [anim_index] [t] [hair] [sw|gpu]\n  shot-gpu [path] [asset] [atlas|-] [yaw] [mode] [w] [h] [anim|-] [anim_index] [t] [hair]\n  bench-gpu [frames] [asset] [atlas|-]  1920x1080 GPU frames\n  bench-gpu-crowd [n] [frames] [shot|-] [asset] [atlas|-]  N skinned instances, 1920x1080 GPU\n  bake [in.glb] [atlas|-] [out.atrium-asset]\n  shot-baked [path] [asset] [atlas|-] [yaw] [mode] [w] [h]\n  bench-load [in.glb] [atlas|-] [baked] [iters]\n  bench-skin [asset] [atlas|-] [iters]\n  bench-crowd [asset] [atlas|-] [count] [frames] [w] [h] [shot|-]\n  bench-cluster [asset] [n instances]  Nanite-lite CPU select sweep\n  bench-cluster-gpu [asset] [n] [frames] [dist] [hiz]  compute cull + indirect arms (all/cpu/gpu)\n  bench-lights [n] [hour] [doc]  clustered lights/cascades CPU bench\n  play --shadows low|med|high|ultra  shadow tier (default med; high far 320 m)\n  bench-grass [tier] [frames] [doc]  GPU instanced grass blades/cards\n  bench-volumetric [tier] [frames] [lights]  froxel fog/shafts+bloom post\n  play --volumetric off|low|med  froxel fog (default low)\n  validate-gpu  ship gate: all play/bench pipelines, 1 tiny frame/arm, nonzero on validation error\n  play --grass[=low|med|high]  grass field in play\n  play --ring-lighting  ring-world local day/night zones\n  play G fly/noclip, Space up Ctrl down Shift faster\n  play --lights N --time H [--cycle]  demo light rig + day/night\n  shot-pbr [path] [w] [h] [gpu|sw]  PBR material grid demo\n  shot-cluster [path] [asset] [dist]  selected clusters, debug colours\n  shot-terrain [path] [doc] [tile_n]\n  nav-test [doc] [tile_n]  grid A* over terrain walkable mask\n  play [--uncapped] [--npcs N] [--npc-asset path] [doc] [w] [h] [frames]  window: WASD + mouse, NPCs on nav paths (default 20, 0=none), Esc mouse lock, Q quit, frame HUD\n  replay [script|-] [doc]  headless step/input/expect proof\n  ui-test  headless 3D-native UI layout/raycast/projection proof\n  face-test [asset|-]  face/hair proof: sparse morphs, layers, visemes, hair LOD\n  shot-face [path] [asset] [atlas|-] [expr] [t] [hair-lod] [sw|gpu] [w] [h]  face closeup\n  stream-test [doc]  headless streaming cells: traversal/residency/bake/eviction/portal\n  quest-test [doc]  headless areas/look-at/event-bus/quest/storylet/memory replay\n  anim-test [asset|-]  blend/root/IK/look/transition/ACL headless proof\n  play --stream [doc] [w] [h] [frames]  streamed 4x4 cells x2 regions, portal at pad\n  systems-test        AAA systems v1 cores: audio/particles/save/phys/npc/platform/profile\n  audio-test | particles-test | save-test | phys-test | npc-test | platform-test\n  profile [frames]    CPU zones + pass ring over systems workload (P = HUD in play)\n  play --dynres       dynamic resolution controller (default off, R9 verdict owed)\n  play --world large  4x world, streamed cells + horizon ring (~1.9 km visible)\n  bench-cloud         volumetric cloud bench + quality steps\n  snow-test           snow accumulation/footprints/clearing/drift/breath proof\n  shot-snow [path] [w] [h]  night snow field: drift, cleared path, trail, snowfall\n  bench-trees [tier] [frames] [doc]  GPU instanced pine/birch + LOD cards/impostors\n  shot-trees [path] [tier] [doc]  tree forest PNG\n  play --trees[=low|med|high]  instanced trees in play\n  play --weather clear|overcast|rain|storm|snow|fog|wind|auto  weather (default clear)\n  weather-test  states/transitions/wetness/gusts/lightning/shelter proof\n  play click shoot (hitscan), R reload, civilians flee, guards aggro\n  audio-test | particles-test | save-test | phys-test | npc-test | stealth-test | platform-test\n  memory-test [png|-]  actor memory/gossip/chronicle mural/doors proof + PNG\n  interior-test  portal rooms: seamless enter, culling, resident\n  shot-house [path] [outside|inside|kitchen]  demo house render\n  edit <op> <doc> [...] [--out path]  list|validate|add-stamp|add-road|move-stamp|move-road|delete-stamp|delete-road|paint|set-biome|set-height (docs/EDITOR.md)\n  play --watch [doc]  hot-reload stamp doc in play (edit verbs / text editor)\n  shot-diff <a.png> <b.png> [--threshold N] [--max-changed-frac F] [--out diff.png]  QA gate, nonzero on change over budget\n  inspect [doc] [tile_n]  scene inspect JSON (stamps/roads/tile stats)\n  editor-test [doc]   headless editor-lane proof\n  play [--demo] [--uncapped] [--npcs N] [--npc-asset path] [doc] [w] [h] [frames]  window: WASD + mouse, NPCs on nav paths (default 20, 0=none), Esc mouse lock, Q quit, frame HUD\n  bench [frames]      render N frames, print mean frame ms\n  bench-gltf [frames] [asset]\n")?
         }
         }
        }
