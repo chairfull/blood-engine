@@ -946,6 +946,12 @@ pub fn stream_step(mut w: StreamWorld, mut p: Player,
     stream_portal_check(mut w, mut p)
 }
 
+fn stream_grass_actors(p: Player) -> Vec<V3> {
+    let actors = Vec.new<V3>()
+    actors.push(v3(p.x, p.y, p.z))
+    actors
+}
+
 pub fn stream_eye(w: StreamWorld, p: Player) -> V3 {
     let feet = if p.ticks == 0u64 {
         stream_sample(w, p.x, p.z) } else { p.y }
@@ -1426,7 +1432,7 @@ pub fn stream_play_loop(doc: StampDoc, w: u64, h: u64,
         for t in fixture_tris { dyn.push(t) }
         let dyn_n_all = dyn.len()
         gpu_play_frame(mut gpu, eye, target, placed, instances,
-            dyn, dyn_n_all)
+            dyn, dyn_n_all, stream_grass_actors(player))
         input.toggle_view = false
         frames = frames + 1u64
         let frame_ms = (std.perf.now_ns() - frame_t0).to_f64()

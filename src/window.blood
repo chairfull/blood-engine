@@ -137,6 +137,9 @@ pub struct Window {
     code_p: u32
     code_f5: u32
     code_f9: u32
+    code_g: u32
+    code_ctrl_l: u32
+    code_ctrl_r: u32
     lock_wanted: bool
     gc: u64            // loading-frame GC (0 = none / dummy)
     load_active: bool  // redraw loading frame on Expose
@@ -156,6 +159,8 @@ pub struct WinInput {
     d: bool
     shift: bool
     space: bool
+    ctrl: bool
+    toggle_fly: bool // G rising edge (godmode fly/noclip)
     toggle_view: bool
     cycle_outfit: bool
     toggle_lock: bool
@@ -178,7 +183,8 @@ pub struct WinInput {
 
 pub fn win_input_new() -> WinInput {
     WinInput { w: false, a: false, s: false, d: false,
-        shift: false, space: false, toggle_view: false, cycle_outfit: false,
+        shift: false, space: false, ctrl: false, toggle_fly: false,
+        toggle_view: false, cycle_outfit: false,
         toggle_lock: false, interact: false, possess: false,
         toggle_profile: false, save_game: false,
         load_game: false,
@@ -373,6 +379,9 @@ pub fn window_open_x11(w: u64, h: u64, title: str)
         code_p: X11Lib.keysym_to_keycode(kc, dpy, 0x70u64),
         code_f5: X11Lib.keysym_to_keycode(kc, dpy, 0xffc2u64),
         code_f9: X11Lib.keysym_to_keycode(kc, dpy, 0xffc6u64),
+        code_g: X11Lib.keysym_to_keycode(kc, dpy, 0x67u64),
+        code_ctrl_l: X11Lib.keysym_to_keycode(kc, dpy, 0xffe3u64),
+        code_ctrl_r: X11Lib.keysym_to_keycode(kc, dpy, 0xffe4u64),
         lock_wanted: true,
         gc: X11Lib.create_gc(fp[X_CREATE_GC], dpy, win,
             0u64, 0u64),
@@ -401,7 +410,8 @@ pub fn window_none(w: u64, h: u64) -> Window {
         code_shift_l: 0u32, code_shift_r: 0u32, code_esc: 0u32,
         code_q: 0u32, code_space: 0u32, code_v: 0u32,
         code_o: 0u32, code_e: 0u32, code_f: 0u32, code_p: 0u32,
-        code_f5: 0u32, code_f9: 0u32, lock_wanted: false,
+        code_f5: 0u32, code_f9: 0u32, code_g: 0u32,
+        code_ctrl_l: 0u32, code_ctrl_r: 0u32, lock_wanted: false,
         gc: 0u64, load_active: false, load_frac: 0.0,
         load_label: "",
         prev_keys: Vec.filled<u8>(32u64, 0u8), action_held: 0u64,
@@ -603,6 +613,7 @@ fn latch_into(mut win: Window, mut input: WinInput,
     else if idx == 6u64 { input.load_game = true }
     else if idx == 7u64 { input.toggle_lock = true }
     else if idx == 8u64 { input.quit = true }
+    else if idx == 9u64 { input.toggle_fly = true }
 }
 fn action_index(win: Window, keycode: u32) -> u64 {
     if keycode == win.code_v { return 0u64 }
@@ -614,6 +625,7 @@ fn action_index(win: Window, keycode: u32) -> u64 {
     if keycode == win.code_f9 { return 6u64 }
     if keycode == win.code_esc { return 7u64 }
     if keycode == win.code_q { return 8u64 }
+    if keycode == win.code_g { return 9u64 }
     99u64
 }
 
@@ -650,6 +662,9 @@ pub fn window_poll(mut win: Window, mut input: WinInput)
                 input.shift = down
             } else if keycode == win.code_space {
                 input.space = down
+            } else if keycode == win.code_ctrl_l
+                || keycode == win.code_ctrl_r {
+                input.ctrl = down
             }
             let ai = action_index(win, keycode)
             if ai != 99u64 {
@@ -729,6 +744,8 @@ pub fn window_poll(mut win: Window, mut input: WinInput)
     input.shift = keymap_down(keys, win.code_shift_l)
         || keymap_down(keys, win.code_shift_r)
     input.space = keymap_down(keys, win.code_space)
+    input.ctrl = keymap_down(keys, win.code_ctrl_l)
+        || keymap_down(keys, win.code_ctrl_r)
     latch_into(mut win, mut input, 0u64,
         keymap_down(keys, win.code_v))
     latch_into(mut win, mut input, 1u64,
@@ -747,6 +764,8 @@ pub fn window_poll(mut win: Window, mut input: WinInput)
         keymap_down(keys, win.code_esc))
     latch_into(mut win, mut input, 8u64,
         keymap_down(keys, win.code_q))
+    latch_into(mut win, mut input, 9u64,
+        keymap_down(keys, win.code_g))
     win.prev_keys = keys
     let _ = X11Lib.flush(win.fp[X_FLUSH], win.dpy)
 }

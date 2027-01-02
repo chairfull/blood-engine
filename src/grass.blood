@@ -612,8 +612,17 @@ pub struct GrassBench {
     pub gpu_error: str
 }
 
-fn grass_uniform_bytes(view_proj: Mat4, eye: V3, time: f64,
-    radius: f64, count: u64) -> Vec<u8> {
+// Actors = pawn FEET world positions (bend centre). Never
+// derive from eye/camera: bench leftover eye+2/eye-6 put
+// the bend ~1m forward-right of the player on R9.
+pub fn grass_bench_actors(centre: V3) -> Vec<V3> {
+    let actors = Vec.new<V3>()
+    actors.push(centre)
+    actors
+}
+
+pub fn grass_uniform_bytes(view_proj: Mat4, eye: V3, time: f64,
+    radius: f64, count: u64, actors: Vec<V3>) -> Vec<u8> {
     let out = std.bytes.Bytes.with_capacity(256u64)
     for i in 0..16u64 { gpu_push_f32(mut out, view_proj.m[i]) }
     let rows: [[f64]] = [
@@ -625,13 +634,16 @@ fn grass_uniform_bytes(view_proj: Mat4, eye: V3, time: f64,
     for row in rows {
         for v in row { gpu_push_f32(mut out, v) }
     }
-    // 8 actors: bench actor at origin-ish, rest off.
-    gpu_push_f32(mut out, eye.x + 2.0)
-    gpu_push_f32(mut out, eye.y)
-    gpu_push_f32(mut out, eye.z - 6.0)
-    gpu_push_f32(mut out, 1.1)
-    for _i in 0..7u64 {
-        for _k in 0..4u64 { gpu_push_f32(mut out, 0.0) }
+    // 8 actor slots: feet xyz + bend radius, rest off.
+    for i in 0..8u64 {
+        if i < actors.len() {
+            gpu_push_f32(mut out, actors[i].x)
+            gpu_push_f32(mut out, actors[i].y)
+            gpu_push_f32(mut out, actors[i].z)
+            gpu_push_f32(mut out, 1.1)
+        } else {
+            for _k in 0..4u64 { gpu_push_f32(mut out, 0.0) }
+        }
     }
     std.bytes.Bytes.into_vec(move out)
 }
@@ -811,7 +823,8 @@ pub fn grass_bench_gpu(tile: TerrainTile, centre: V3,
         let t_frame = std.perf.now_ns()
         device.write_buffer(uniform_buffer, 0u64,
             grass_uniform_bytes(view_proj, eye,
-                frame_i.to_f64() / 60.0, radius, count))
+                frame_i.to_f64() / 60.0, radius, count,
+                grass_bench_actors(centre)))
         // Indirect args: vertex_count, instance_count
         // (atomic, reset here), first_vertex, first_instance.
         let args = std.bytes.Bytes.with_capacity(16u64)
@@ -972,4 +985,29 @@ test "grass tiers rings placement wind bend wgsl" {
         v3(0.0, tile_sample(tile, 0.0, 0.0), 0.0))
     assert failed == 0u64
     assert passed >= 7u64
+}
+
+fn grass_rd_f32(bytes: Vec<u8>, off: u64) -> f64 {
+    let bits = bytes[off].to_u32()
+        | (bytes[off + 1u64].to_u32() << 8u32)
+        | (bytes[off + 2u64].to_u32() << 16u32)
+        | (bytes[off + 3u64].to_u32() << 24u32)
+    f32.from_bits(bits).to_f64()
+}
+
+test "grass bend centre is pawn feet not camera" {
+    // Eye far from feet: actor slot 0 must carry feet xyz.
+    let feet = v3(10.0, 3.0, -20.0)
+    let eye = v3(12.0, 8.0, -26.0)
+    let bytes = grass_uniform_bytes(mat_identity(), eye,
+        0.0, 75.0, 100u64, grass_bench_actors(feet))
+    // mat4 64B + 4 rows 64B = actor0 at byte 128.
+    assert (grass_rd_f32(bytes, 128u64) - 10.0).abs() < 0.001
+    assert (grass_rd_f32(bytes, 132u64) - 3.0).abs() < 0.001
+    assert (grass_rd_f32(bytes, 136u64) + 20.0).abs() < 0.001
+    assert grass_rd_f32(bytes, 140u64) > 0.0
+    // Bend at feet pushes grass at feet, not at eye offset.
+    let at_feet = grass_actor_bend(
+        v3(10.5, 3.0, -20.0), 1.0, feet, 1.1, 0.55)
+    assert at_feet.x > 0.0
 }

@@ -46,7 +46,7 @@ pub const SHADOW_TIER_LOW: u64 = 0
 pub const SHADOW_TIER_MED: u64 = 1
 pub const SHADOW_TIER_HIGH: u64 = 2
 pub const SHADOW_TIER_ULTRA: u64 = 3
-pub const SHADOW_TIER_DEFAULT: u64 = 2 // HIGH
+pub const SHADOW_TIER_DEFAULT: u64 = 1 // MED (R9 frame 9.92ms gpu-wait 5.83 at HIGH 12-tap; --shadows high opts up)
 
 pub struct ShadowQuality {
     tier: u64
@@ -268,6 +268,134 @@ pub fn lighting_set_hour(mut l: Lighting, hour: f64) {
     let avg = cscale(cadd(l.sky_top, l.sky_horizon), 0.5)
     l.ambient = cadd(cscale(avg, 0.48),
         col(0.008, 0.010, 0.016))
+}
+
+// ---- lighting zones (ring-world day/night) ------------------
+// Per-region sun/sky/ambient: a ring world has no global
+// hour -- local time follows angle around the ring, so one
+// side is noon while the opposite side is night. Character
+// is lit by the LOCAL zone blend at its position, never a
+// global sun below its horizon. Zones carry a local hour;
+// blend is smoothstep over the zone blend band.
+pub struct LightingZone {
+    centre: V3
+    radius: f64
+    blend: f64 // metres of smooth falloff at the edge
+    hour: f64  // local hour in this zone
+}
+
+pub fn lighting_zone_weight(zone: LightingZone, pos: V3)
+    -> f64 {
+    let dx = pos.x - zone.centre.x
+    let dz = pos.z - zone.centre.z
+    let d = (dx * dx + dz * dz).sqrt()
+    let inner = zone.radius - zone.blend
+    if d <= inner { return 1.0 }
+    if d >= zone.radius { return 0.0 }
+    let t = (zone.radius - d) / zone.blend
+    t * t * (3.0 - 2.0 * t) // smoothstep
+}
+
+// Ring of zones: local hour advances around the ring.
+pub fn lighting_ring_zones(centre: V3, radius: f64,
+    count: u64, base_hour: f64) -> Vec<LightingZone> {
+    let zones = Vec.new<LightingZone>()
+    for i in 0..count {
+        let a = i.to_f64() / count.to_f64() * 6.2831853
+        zones.push(LightingZone {
+            centre: v3(centre.x + a.cos() * radius, centre.y,
+                centre.z + a.sin() * radius),
+            radius: radius * 1.15,
+            blend: radius * 0.55,
+            hour: base_hour + i.to_f64() / count.to_f64()
+                * 24.0,
+        })
+    }
+    zones
+}
+
+// Blended lighting at pos: weighted zones over base. Sun
+// direction/intensity, sky and ambient all blend; result
+// sun is renormalised, intensity carried by sun_color.
+pub fn lighting_at_zones(base: Lighting,
+    zones: Vec<LightingZone>, pos: V3) -> Lighting {
+    let out = Lighting {
+        hour: base.hour, sun_dir: base.sun_dir,
+        sun_color: base.sun_color, sky_top: base.sky_top,
+        sky_horizon: base.sky_horizon, ambient: base.ambient,
+        day_factor: base.day_factor,
+        lights: base.lights.clone(),
+        shadow_far: base.shadow_far,
+        shadow_tier: base.shadow_tier,
+        static_sig: base.static_sig,
+    }
+    let total: f64 = 0.0
+    let sun = v3(0.0, 0.0, 0.0)
+    let sun_col = col(0.0, 0.0, 0.0)
+    let top = col(0.0, 0.0, 0.0)
+    let hor = col(0.0, 0.0, 0.0)
+    let amb = col(0.0, 0.0, 0.0)
+    let day: f64 = 0.0
+    for zone in zones {
+        let w = lighting_zone_weight(zone, pos)
+        if w <= 0.0 { continue }
+        let zl = lighting_at_hour(zone.hour,
+            Vec.new<Light>(), base.shadow_far)
+        total = total + w
+        sun = vadd(sun, vscale(zl.sun_dir, w))
+        sun_col = cadd(sun_col, cscale(zl.sun_color, w))
+        top = cadd(top, cscale(zl.sky_top, w))
+        hor = cadd(hor, cscale(zl.sky_horizon, w))
+        amb = cadd(amb, cscale(zl.ambient, w))
+        day = day + zl.day_factor * w
+    }
+    if total <= 0.0 { return out }
+    // Remainder weight stays with base (outside all zones
+    // is base; deep inside one zone is that zone).
+    let bw = if total < 1.0 { 1.0 - total } else { 0.0 }
+    let norm = total + bw
+    sun = vadd(sun, vscale(base.sun_dir, bw))
+    out.sun_dir = vnorm(sun)
+    out.sun_color = cscale(cadd(sun_col,
+        cscale(base.sun_color, bw)), 1.0 / norm)
+    out.sky_top = cscale(cadd(top,
+        cscale(base.sky_top, bw)), 1.0 / norm)
+    out.sky_horizon = cscale(cadd(hor,
+        cscale(base.sky_horizon, bw)), 1.0 / norm)
+    out.ambient = cscale(cadd(amb,
+        cscale(base.ambient, bw)), 1.0 / norm)
+    out.day_factor = (day + base.day_factor * bw) / norm
+    out
+}
+
+test "lighting zones blend local day night" {
+    let base = lighting_at_hour(0.0, Vec.new<Light>(), 140.0)
+    let zones = Vec.new<LightingZone>()
+    zones.push(LightingZone { centre: v3(0.0, 0.0, 0.0),
+        radius: 100.0, blend: 40.0, hour: 12.0 })
+    // Inside: noon sun despite global midnight base.
+    let inside = lighting_at_zones(base, zones,
+        v3(0.0, 0.0, 0.0))
+    assert inside.day_factor > 0.9
+    assert inside.sun_dir.y > 0.7
+    assert inside.ambient.r > base.ambient.r * 4.0
+    // Outside: base night unchanged.
+    let outside = lighting_at_zones(base, zones,
+        v3(500.0, 0.0, 0.0))
+    assert outside.day_factor < 0.1
+    // Boundary: smooth between, monotonic-ish midpoint.
+    let edge = lighting_at_zones(base, zones,
+        v3(80.0, 0.0, 0.0))
+    assert edge.day_factor > outside.day_factor
+    assert edge.day_factor < inside.day_factor
+    // Ring zones: opposite sides opposite local time.
+    let ring = lighting_ring_zones(v3(0.0, 0.0, 0.0),
+        400.0, 8u64, 12.0)
+    let noon_side = lighting_at_zones(base, ring,
+        v3(400.0, 0.0, 0.0))
+    let night_side = lighting_at_zones(base, ring,
+        v3(-400.0, 0.0, 0.0))
+    assert noon_side.day_factor > night_side.day_factor + 0.4
 }
 
 // ---- cascades --------------------------------------------------

@@ -4284,7 +4284,7 @@ pub fn gpu_play_resize(mut g: GpuPlay, w: u64, h: u64)
 pub fn gpu_play_frame(mut g: GpuPlay, eye: V3, target: V3,
     placed: Vec<UiPlaced>,
     instances: Vec<CrowdInstance>, dyn_tris: Vec<Tri>,
-    dyn_static_n: u64)
+    dyn_static_n: u64, grass_actors: Vec<V3>)
     needs { bgpu.Gpu, std.Log } {
     let acquired = try {
         g.surface.get_current_texture(g.device)?
@@ -4638,7 +4638,8 @@ pub fn gpu_play_frame(mut g: GpuPlay, eye: V3, target: V3,
             mat_look_at(eye, target, v3(0.0, 1.0, 0.0)))
         let uni_g = grass_uniform_bytes(vp_g, eye,
             g.frame_no.to_f64() / 60.0,
-            grass_radius(g.grass_tier), g.grass_count)
+            grass_radius(g.grass_tier), g.grass_count,
+            grass_actors)
         g.bytes_uploaded = g.bytes_uploaded + uni_g.len()
         g.bytes_grass = g.bytes_grass + uni_g.len()
         g.write_calls = g.write_calls + 1u64

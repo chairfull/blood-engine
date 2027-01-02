@@ -23,6 +23,7 @@ pub struct Player {
     pitch: f64 // positive looks up
     dist: f64  // metres travelled, for expect/stats
     ticks: u64
+    fly: bool  // godmode fly/noclip (G)
 }
 
 // Loco speeds matched to authored anim (walk 1.45 / run
@@ -53,7 +54,7 @@ pub fn play_spawn(doc: StampDoc) -> Player {
     Player { x: cx, y: 0.0, z: cz + 85.0, vy: 0.0,
         grounded: false, third_person: true, boom: 5.0,
         face_yaw: 0.0, speed_now: 0.0, yaw: 0.0, pitch: -0.04,
-        dist: 0.0, ticks: 0u64 }
+        dist: 0.0, ticks: 0u64, fly: false }
 }
 
 pub fn play_head(p: Player, tile: TerrainTile) -> V3 {
@@ -150,6 +151,47 @@ pub fn play_step_boxes(mut p: Player, input: WinInput,
         -1.45, 1.45)
     if input.toggle_view {
         p.third_person = !p.third_person
+    }
+    if input.toggle_fly {
+        p.fly = !p.fly
+        p.vy = 0.0
+        p.grounded = false
+    }
+    if p.fly {
+        // Godmode fly/noclip: WASD along look (pitch incl),
+        // Space up / Ctrl down, Shift faster. No collision,
+        // gravity, slope or box push-out.
+        let fwd_in: f64 = (if input.w { 1.0 } else { 0.0 })
+            - (if input.s { 1.0 } else { 0.0 })
+        let right_in: f64 = (if input.d { 1.0 } else { 0.0 })
+            - (if input.a { 1.0 } else { 0.0 })
+        let up_in: f64 = (if input.space { 1.0 } else { 0.0 })
+            - (if input.ctrl { 1.0 } else { 0.0 })
+        let speed = if input.shift { 60.0 } else { 18.0 }
+        let cp = p.pitch.cos()
+        let fwd = v3(p.yaw.sin() * cp, p.pitch.sin(),
+            -p.yaw.cos() * cp)
+        let right = v3(p.yaw.cos(), 0.0, p.yaw.sin())
+        let mv = vadd(vadd(vscale(fwd, fwd_in),
+            vscale(right, right_in)), v3(0.0, up_in, 0.0))
+        let len = vlen(mv)
+        p.speed_now = 0.0
+        if len > 0.0 {
+            let step = vscale(mv, speed * dt / len)
+            p.x = p.x + step.x
+            p.y = p.y + step.y
+            p.z = p.z + step.z
+            p.dist = p.dist + speed * dt
+            p.speed_now = speed
+            p.face_yaw = p.yaw
+        }
+        p.vy = 0.0
+        p.grounded = false
+        if p.boom < 5.0 {
+            p.boom = clampf(p.boom + dt * 3.0, 0.0, 5.0)
+        }
+        p.ticks = p.ticks + 1u64
+        return
     }
     let fwd_in: f64 = (if input.w { 1.0 } else { 0.0 })
         - (if input.s { 1.0 } else { 0.0 })
@@ -648,7 +690,7 @@ pub fn play_controller_step(mut player: Player,
             third_person: player.third_person,
             boom: player.boom, face_yaw: c.yaw, speed_now: 0.0,
             yaw: player.yaw, pitch: player.pitch,
-            dist: c.dist, ticks: 1u64 }
+            dist: c.dist, ticks: 1u64, fly: player.fly }
         let step_input = input
         step_input.mouse_dx = 0.0
         step_input.mouse_dy = 0.0
@@ -967,6 +1009,8 @@ pub fn replay_run(script: str, doc: StampDoc, tile: TerrainTile)
             input.d = has_key(keys, "D")
             input.shift = has_key(keys, "SHIFT")
             input.space = has_key(keys, "SPACE")
+            input.ctrl = has_key(keys, "CTRL")
+            input.toggle_fly = has_key(keys, "G")
             input.toggle_view = has_key(keys, "V")
             input.cycle_outfit = has_key(keys, "O")
             input.interact = has_key(keys, "E")
@@ -977,6 +1021,7 @@ pub fn replay_run(script: str, doc: StampDoc, tile: TerrainTile)
                     tick_input.interact = false
                     tick_input.possess = false
                     tick_input.toggle_view = false
+                    tick_input.toggle_fly = false
                 }
                 let log = replay_tick(mut player, mut pawns,
                     mut world, mut quests, tick_input, tile)
@@ -1132,6 +1177,8 @@ pub fn replay_run(script: str, doc: StampDoc, tile: TerrainTile)
                 else if field == "vy" { player.vy }
                 else if field == "grounded" {
                     if player.grounded { 1.0 } else { 0.0 } }
+                else if field == "fly" {
+                    if player.fly { 1.0 } else { 0.0 } }
                 else if field == "third" {
                     if player.third_person { 1.0 } else { 0.0 } }
                 else if field == "body-visible" {
@@ -1357,7 +1404,7 @@ pub fn split_words(line: str) -> Vec<str> {
 
 // Built-in proof script: walk to the plaza, look right, run on.
 pub fn replay_default_script() -> str {
-"step 90\nexpect grounded ~ 1\ninput SPACE --ticks 12\nexpect vy > 1\nstep 90\nexpect grounded ~ 1\ninput V --ticks 1\nexpect third ~ 0\nexpect body-visible ~ 0\ninput V --ticks 1\nexpect third ~ 1\nexpect body-visible ~ 1\nexpect cam-dist > 2\nnpcs 6 12345\nexpect npcs ~ 6\nshot play-start.png\ninput W --ticks 240\nexpect dist ~ 11\nshot play-mid.png\nlook 320 -20\nexpect yaw ~ 0.8\ninput W+SHIFT --ticks 120\nexpect dist ~ 25\nstep 3600\nexpect npc-dist > 40\nexpect npc-arrivals > 0\nexpect npc-pair-gap < 12\nshot play-end.png\ngoto-pawn chair\ninteract\nexpect mounted ~ 1\nexpect pose ~ 1\nstep 30\ninteract\nexpect mounted ~ 0\nexpect dismounts > 0\ngoto-pawn bed\ninteract\nexpect pose ~ 2\ninteract\nexpect mounted ~ 0\ngoto-pawn cart\ninteract\nexpect pose ~ 3\ninput W --ticks 180\nexpect vehicle-dist > 5\nexpect rider-gap < 0.1\ninput S --ticks 60\ninteract\nexpect mounted ~ 0\npossess\nexpect pawn-kind ~ 1\ninput W --ticks 120\nexpect vehicle-dist > 30\npossess\nexpect pawn-kind ~ 0\ngoto-npc\npossess\nexpect pawn-npc ~ 1\ninput W --ticks 60\nexpect pawn-dist > 2\npossess\nexpect pawn-npc ~ 0\nnpc-sit\nexpect npc-mounted ~ 1\nstep 120\nexpect npc-mounted ~ 1\nnpc-stand\nexpect npc-mounted ~ 0\nexpect mounts > 3\nexpect possesses > 3\nshot play-pawn.png\nface happy\nstep 30\nexpect face-happy > 0.8\nexpect face-disp > 0.005\nface talk\nstep 6\nexpect face-aa > 0.3\nexpect ticks ~ 4761\ngoto-parcel\nexpect parcel-dist < 2\ninteract\nexpect parcel-taken ~ 1\nexpect quest-stage > 2\n"
+"step 90\nexpect grounded ~ 1\ninput SPACE --ticks 12\nexpect vy > 1\nstep 90\nexpect grounded ~ 1\ninput V --ticks 1\nexpect third ~ 0\nexpect body-visible ~ 0\ninput V --ticks 1\nexpect third ~ 1\nexpect body-visible ~ 1\nexpect cam-dist > 2\nnpcs 6 12345\nexpect npcs ~ 6\nshot play-start.png\ninput W --ticks 240\nexpect dist ~ 11\nshot play-mid.png\nlook 320 -20\nexpect yaw ~ 0.8\ninput W+SHIFT --ticks 120\nexpect dist ~ 25\nstep 3600\nexpect npc-dist > 40\nexpect npc-arrivals > 0\nexpect npc-pair-gap < 12\nshot play-end.png\ngoto-pawn chair\ninteract\nexpect mounted ~ 1\nexpect pose ~ 1\nstep 30\ninteract\nexpect mounted ~ 0\nexpect dismounts > 0\ngoto-pawn bed\ninteract\nexpect pose ~ 2\ninteract\nexpect mounted ~ 0\ngoto-pawn cart\ninteract\nexpect pose ~ 3\ninput W --ticks 180\nexpect vehicle-dist > 5\nexpect rider-gap < 0.1\ninput S --ticks 60\ninteract\nexpect mounted ~ 0\npossess\nexpect pawn-kind ~ 1\ninput W --ticks 120\nexpect vehicle-dist > 30\npossess\nexpect pawn-kind ~ 0\ngoto-npc\npossess\nexpect pawn-npc ~ 1\ninput W --ticks 60\nexpect pawn-dist > 2\npossess\nexpect pawn-npc ~ 0\nnpc-sit\nexpect npc-mounted ~ 1\nstep 120\nexpect npc-mounted ~ 1\nnpc-stand\nexpect npc-mounted ~ 0\nexpect mounts > 3\nexpect possesses > 3\nshot play-pawn.png\nface happy\nstep 30\nexpect face-happy > 0.8\nexpect face-disp > 0.005\nface talk\nstep 6\nexpect face-aa > 0.3\nexpect ticks ~ 4761\ngoto-parcel\nexpect parcel-dist < 2\ninteract\nexpect parcel-taken ~ 1\nexpect quest-stage > 2\ninput G --ticks 1\nexpect fly ~ 1\ninput W+SPACE --ticks 60\nexpect y > 5\ninput CTRL --ticks 30\ninput G --ticks 1\nexpect fly ~ 0\n"
 }
 
 // ---- Window loop -------------------------------------------------
@@ -2076,7 +2123,7 @@ pub fn play_loop(doc: StampDoc, tile: TerrainTile, w: u64,
     h: u64, max_frames: u64, uncapped: bool,
     npc_count: u64, move model: GltfModel,
     light_count: u64, hour: f64, cycle: bool, dynres_on: bool,
-    cloud_tier: u64, msaa_want: u64, shadow_tier: u64, grass_tier: u64, move win: Window)
+    cloud_tier: u64, msaa_want: u64, shadow_tier: u64, grass_tier: u64, ring_lighting: bool, move win: Window)
     needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, X11Lib, WlLib, PadLib, std.Unsafe, AudioLib, bgpu.Gpu, std.Log }
     fails { std.sys.IoError } {
     let hour = hour // owned copy; --cycle advances it
@@ -2200,7 +2247,7 @@ pub fn play_loop(doc: StampDoc, tile: TerrainTile, w: u64,
     window_loading(mut win, 1.0, "Ready")
     window_loading_done(mut win)
     errdefer gpu_play_close(move gpu)
-    out("play ${win.w}x${win.h} gpu-error=\"${gpu.gpu_error}\" adapter=\"${gpu.adapter_label}\" msaa=${gpu.msaa_count} present=${gpu.present_label} tris=${tris} npcs=${world.npcs.len()} quests=${quests.quests.len()} quest-errors=${quests.errors.len()} lights=${light_count} clouds=${cloud_tier_label(cloud_tier)} shadows=${shadow_tier_label(shadow_tier)} grass=${grass_tier_label(grass_tier)} grass-instances=${grass_field.len()} time=${hour} cycle=${cycle} audio=${audio_out.label} pad=${if pad.present { pad.path } else { "none" }} dynres=${dynres_on} crates=${phys.crates.len()} WASD + mouse, Shift run, Space jump, E use (sit/drive/talk), F possess, V view, O outfit, P profile, F5 save, F9 load, Esc mouse lock, Q quit\n")?
+    out("play ${win.w}x${win.h} gpu-error=\"${gpu.gpu_error}\" adapter=\"${gpu.adapter_label}\" msaa=${gpu.msaa_count} present=${gpu.present_label} tris=${tris} npcs=${world.npcs.len()} quests=${quests.quests.len()} quest-errors=${quests.errors.len()} lights=${light_count} clouds=${cloud_tier_label(cloud_tier)} shadows=${shadow_tier_label(shadow_tier)} grass=${grass_tier_label(grass_tier)} grass-instances=${grass_field.len()} time=${hour} cycle=${cycle} audio=${audio_out.label} pad=${if pad.present { pad.path } else { "none" }} dynres=${dynres_on} crates=${phys.crates.len()} WASD + mouse, Shift run, Space jump, E use (sit/drive/talk), F possess, V view, O outfit, G fly, P profile, F5 save, F9 load, Esc mouse lock, Q quit\n")?
     let input = win_input_new()
     let sim = sim_new()
     let frames: u64 = 0
@@ -2223,6 +2270,22 @@ pub fn play_loop(doc: StampDoc, tile: TerrainTile, w: u64,
             // in the shadow cache handles cascade redraws.
             hour = hour + dt / 120.0
             lighting_set_hour(mut gpu.scene.lighting, hour)
+            gpu.scene.sky_top = gpu.scene.lighting.sky_top
+            gpu.scene.sky_horizon
+                = gpu.scene.lighting.sky_horizon
+        }
+        if ring_lighting {
+            // Local zone lighting at the player (ring-world
+            // day/night): sun/sky/ambient blend by position.
+            let base_l = lighting_at_hour(hour,
+                Vec.new<Light>(), gpu.scene.lighting.shadow_far)
+            lighting_set_shadow_tier(mut base_l, shadow_tier)
+            // Ring anchored at world origin; local hour
+            // follows angle around it.
+            let zones = lighting_ring_zones(
+                v3(0.0, 0.0, 0.0), 400.0, 8u64, hour)
+            gpu.scene.lighting = lighting_at_zones(base_l,
+                zones, v3(player.x, player.y, player.z))
             gpu.scene.sky_top = gpu.scene.lighting.sky_top
             gpu.scene.sky_horizon
                 = gpu.scene.lighting.sky_horizon
@@ -2465,8 +2528,10 @@ pub fn play_loop(doc: StampDoc, tile: TerrainTile, w: u64,
             p_anchor.y + if p_action == ACT_TALK { 2.75 }
                 else if p_action == ACT_DISMOUNT { 1.35 }
                 else { 1.95 }, p_anchor.z)
-        let pawn_label = if pawns.controlled == pawns.home {
-            "PAWN YOU - F POSSESS"
+        let pawn_label = if player.fly {
+            "FLY NOCLIP - G OFF - SPACE UP CTRL DOWN"
+        } else if pawns.controlled == pawns.home {
+            "PAWN YOU - F POSSESS - G FLY"
         } else {
             "PAWN ${pawn_controlled_name(pawns)} - F RETURN"
         }
@@ -2523,10 +2588,23 @@ pub fn play_loop(doc: StampDoc, tile: TerrainTile, w: u64,
                     grass_tier)
             }
         }
+        // Grass bend actors: controlled pawn FEET first,
+        // then nearest NPC feet (never camera/boom).
+        let view_p = pawn_view_player(player, pawns)
+        let grass_actors = Vec.new<V3>()
+        grass_actors.push(v3(view_p.x, view_p.y, view_p.z))
+        for npc in world.npcs {
+            if grass_actors.len() >= 8u64 { break }
+            let ndx = npc.pos.x - view_p.x
+            let ndz = npc.pos.z - view_p.z
+            if ndx * ndx + ndz * ndz < 900.0 {
+                grass_actors.push(npc.pos)
+            }
+        }
         prof_begin(mut prof, ZONE_GPU_SUBMIT)
         gpu_play_frame(mut gpu, eye, target,
             placed.clone(), instances, dyn_tris,
-            dyn_static_n)
+            dyn_static_n, grass_actors)
         prof_end(mut prof, ZONE_GPU_SUBMIT)
         prof_record(mut prof, ZONE_GPU_UPLOAD,
             ((gpu.ms_upload - gpu_ms_before[0u64])
