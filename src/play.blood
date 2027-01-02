@@ -2141,13 +2141,12 @@ pub fn play_loop(doc: StampDoc, tile: TerrainTile, w: u64,
     }
     window_loading(mut win, 0.58, "Building world")
     let player = play_spawn(doc)
-    // Grass field (docs/GRASS.md): deterministic placement
-    // from stamp biome/splat around the player; recentred
-    // as the player moves (gpu draw hook in gpu.blood).
-    let grass_centre = v3(player.x,
-        tile_sample(tile, player.x, player.z), player.z)
-    let grass_field = grass_place(tile, grass_centre,
-        grass_tier, 777u64)
+    // Grass tiles (docs/GRASS.md): world-anchored 16 m
+    // tiles, initial fill here under the loading screen;
+    // walking places only new edge tiles, budgeted/frame.
+    let grass_field = grass_field_new(grass_tier, 777u64)
+    let grass_uploads = grass_field_update(mut grass_field,
+        tile, player.x, player.z, 100000000u64)
     // NPC base placement (centred, feet y=0) computed before
     // the model moves into the scene. World grid from the play
     // tile (256); anchor is the player spawn.
@@ -2249,11 +2248,13 @@ pub fn play_loop(doc: StampDoc, tile: TerrainTile, w: u64,
         }
     }
     let gpu = opened_gpu
-    gpu_play_set_grass(mut gpu, grass_field, grass_tier)
+    gpu_play_grass_init(mut gpu, grass_tier)
+    gpu_play_grass_upload(mut gpu, grass_uploads,
+        grass_field.slot_count)
     window_loading(mut win, 1.0, "Ready")
     window_loading_done(mut win)
     errdefer gpu_play_close(move gpu)
-    out("play ${win.w}x${win.h} gpu-error=\"${gpu.gpu_error}\" adapter=\"${gpu.adapter_label}\" msaa=${gpu.msaa_count} present=${gpu.present_label} tris=${tris} npcs=${world.npcs.len()} quests=${quests.quests.len()} quest-errors=${quests.errors.len()} lights=${light_count} clouds=${cloud_tier_label(cloud_tier)} volumetric=${froxel_tier_label(vol_tier)} shadows=${shadow_tier_label(shadow_tier)} grass=${grass_tier_label(grass_tier)} grass-instances=${grass_field.len()} time=${hour} cycle=${cycle} audio=${audio_out.label} pad=${if pad.present { pad.path } else { "none" }} dynres=${dynres_on} crates=${phys.crates.len()} WASD + mouse, Shift run, Space jump, E use (sit/drive/talk), F possess, V view, O outfit, G fly, P profile, F5 save, F9 load, Esc mouse lock, Q quit\n")?
+    out("play ${win.w}x${win.h} gpu-error=\"${gpu.gpu_error}\" adapter=\"${gpu.adapter_label}\" msaa=${gpu.msaa_count} present=${gpu.present_label} tris=${tris} npcs=${world.npcs.len()} quests=${quests.quests.len()} quest-errors=${quests.errors.len()} lights=${light_count} grass-recentres=${grass_field.recentres} grass-tiles=${grass_field.tiles_placed} grass-upload-bytes=${grass_field.upload_bytes} clouds=${cloud_tier_label(cloud_tier)} volumetric=${froxel_tier_label(vol_tier)} shadows=${shadow_tier_label(shadow_tier)} grass=${grass_tier_label(grass_tier)} grass-instances=${grass_field_total(grass_field)} time=${hour} cycle=${cycle} audio=${audio_out.label} pad=${if pad.present { pad.path } else { "none" }} dynres=${dynres_on} crates=${phys.crates.len()} WASD + mouse, Shift run, Space jump, E use (sit/drive/talk), F possess, V view, O outfit, G fly, P profile, F5 save, F9 load, Esc mouse lock, Q quit\n")?
     let input = win_input_new()
     let sim = sim_new()
     let frames: u64 = 0
@@ -2575,20 +2576,17 @@ pub fn play_loop(doc: StampDoc, tile: TerrainTile, w: u64,
         let gpu_t0 = std.perf.now_ns()
         let gpu_ms_before = [gpu.ms_upload, gpu.ms_shadow,
             gpu.ms_cloud, gpu.ms_main, gpu.ms_ui, gpu.ms_wait]
-        // Grass recentring: rebuild field when the player
-        // leaves the inner ring (upload once per rebuild).
+        // Grass tiles: budgeted incremental placement
+        // (~1 tile/frame med); retained tiles untouched,
+        // new edge tiles fade in at the field rim.
         if grass_tier < 99u64 {
-            let gdx = player.x - grass_centre.x
-            let gdz = player.z - grass_centre.z
-            let glim = grass_radius(grass_tier) * 0.35
-            if gdx * gdx + gdz * gdz > glim * glim {
-                grass_centre = v3(player.x,
-                    tile_sample(tile, player.x, player.z),
-                    player.z)
-                grass_field = grass_place(tile, grass_centre,
-                    grass_tier, 777u64)
-                gpu_play_set_grass(mut gpu, grass_field,
-                    grass_tier)
+            let uploads = grass_field_update(
+                mut grass_field, tile, player.x, player.z,
+                9000u64)
+            if !uploads.is_empty()
+                || grass_field.pending > 0u64 {
+                gpu_play_grass_upload(mut gpu, uploads,
+                    grass_field.slot_count)
             }
         }
         // Grass bend actors: controlled pawn FEET first,
@@ -2692,7 +2690,7 @@ pub fn play_loop(doc: StampDoc, tile: TerrainTile, w: u64,
         frame_total_ms / frames.to_f64() } else { 0.0 }
     let mode = if max_frames > 0u64 {
         "proof(synthetic-input)" } else { "interactive" }
-    out("play exit mode=${mode} frames=${frames} ticks=${player.ticks} pos=(${player.x},${player.z}) yaw=${player.yaw} dist=${player.dist} npcs=${world.npcs.len()} npc-arrivals=${world.arrivals} pawn=${pawn_controlled_name(pawns)} possesses=${pawns.possesses} mounts=${pawns.mounts} dismounts=${pawns.dismounts} npc-mounts=${pawns.npc_mounts} quests-done=${quest_done_count(quests)}/${quests.quests.len()} quest-events=${quests.events.len()} memories=${quests.memories.len()} frame-mean ${mean} ms p50 ${frame_percentile(frame_times, 0.50)} p95 ${frame_percentile(frame_times, 0.95)} p99 ${frame_percentile(frame_times, 0.99)} frame-worst ${frame_worst_ms} ms present=${gpu.present_label} lights=${light_count} time=${hour} anim-evals=${anim.evals} anim-cache=${anim.cache_uses}/${anim.cache.hits + anim.cache.misses} anim-buckets=${anim.cache.keys.len()} anim-transitions=${play_anim_transitions(anim)} shadow-redraws=${gpu.shadow_redraws} shadow-skips=${gpu.shadow_skips} cluster-assign ${gpu.light_assign_ms} ms ${gpu_breakdown(gpu)} clouds=${cloud_tier_label(cloud_tier)} volumetric=${froxel_tier_label(vol_tier)} audio=${audio_out.label} audio-blocks=${audio_out.blocks_written} particles=${particles.pos.len()} crates=${phys.crates.len()} joints=${phys.joints} phys-step ${phys.step_ms} ms dynres-scale=${dynres.scale} gpu-error=\"${gpu.gpu_error}\" adapter=\"${gpu.adapter_label}\"\n")?
+    out("play exit mode=${mode} frames=${frames} ticks=${player.ticks} pos=(${player.x},${player.z}) yaw=${player.yaw} dist=${player.dist} npcs=${world.npcs.len()} npc-arrivals=${world.arrivals} pawn=${pawn_controlled_name(pawns)} possesses=${pawns.possesses} mounts=${pawns.mounts} dismounts=${pawns.dismounts} npc-mounts=${pawns.npc_mounts} quests-done=${quest_done_count(quests)}/${quests.quests.len()} quest-events=${quests.events.len()} memories=${quests.memories.len()} frame-mean ${mean} ms p50 ${frame_percentile(frame_times, 0.50)} p95 ${frame_percentile(frame_times, 0.95)} p99 ${frame_percentile(frame_times, 0.99)} frame-worst ${frame_worst_ms} ms present=${gpu.present_label} lights=${light_count} time=${hour} anim-evals=${anim.evals} anim-cache=${anim.cache_uses}/${anim.cache.hits + anim.cache.misses} anim-buckets=${anim.cache.keys.len()} anim-transitions=${play_anim_transitions(anim)} shadow-redraws=${gpu.shadow_redraws} shadow-skips=${gpu.shadow_skips} cluster-assign ${gpu.light_assign_ms} ms ${gpu_breakdown(gpu)} grass-recentres=${grass_field.recentres} grass-tiles=${grass_field.tiles_placed} grass-upload-bytes=${grass_field.upload_bytes} clouds=${cloud_tier_label(cloud_tier)} volumetric=${froxel_tier_label(vol_tier)} audio=${audio_out.label} audio-blocks=${audio_out.blocks_written} particles=${particles.pos.len()} crates=${phys.crates.len()} joints=${phys.joints} phys-step ${phys.step_ms} ms dynres-scale=${dynres.scale} gpu-error=\"${gpu.gpu_error}\" adapter=\"${gpu.adapter_label}\"\n")?
     out(prof_report(prof))?
     audio_close(mut audio_out)
     gpu_play_close(move gpu)

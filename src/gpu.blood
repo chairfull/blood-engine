@@ -3077,16 +3077,21 @@ pub linear struct GpuPlay {
     npc_count: u64
     pub adapter_label: str
     pub msaa_count: u64
-    // Grass field (docs/GRASS.md): empty vecs = off.
-    // Set/recentred via gpu_play_set_grass; compute cull
-    // + one indirect draw inside the main pass.
+    // Grass tiles (docs/GRASS.md): empty vecs = off.
+    // Buffers/pipelines created ONCE in gpu_play_grass_init
+    // (fixed slot pool); walking uploads only new edge-tile
+    // ranges via gpu_play_grass_upload. Compute cull + one
+    // indirect draw inside the main pass.
     grass_group: Vec<bgpu.BindGroup>
     grass_render_group: Vec<bgpu.BindGroup>
     grass_uniform: Vec<bgpu.Buffer>
     grass_args: Vec<bgpu.Buffer>
+    grass_inst: Vec<bgpu.Buffer>
+    grass_counts: Vec<bgpu.Buffer>
     grass_cull: Vec<bgpu.ComputePipeline>
     grass_pipe: Vec<bgpu.RenderPipeline>
     grass_count: u64
+    grass_slot_cap: u64
     grass_tier: u64
     pub bytes_grass: u64
     pub gpu_error: str
@@ -4025,9 +4030,12 @@ pub fn gpu_play_open(move scene: SceneDraw, display: u64, window: u64,
         grass_render_group: Vec.new<bgpu.BindGroup>(),
         grass_uniform: Vec.new<bgpu.Buffer>(),
         grass_args: Vec.new<bgpu.Buffer>(),
+        grass_inst: Vec.new<bgpu.Buffer>(),
+        grass_counts: Vec.new<bgpu.Buffer>(),
         grass_cull: Vec.new<bgpu.ComputePipeline>(),
         grass_pipe: Vec.new<bgpu.RenderPipeline>(),
-        grass_count: 0u64, grass_tier: 99u64,
+        grass_count: 0u64, grass_slot_cap: 0u64,
+        grass_tier: 99u64,
         bytes_grass: 0u64, gpu_error: "",
         vol_tier: vol_tier, scene_format: scene_format,
         vol: vol, ms_vol: 0.0, bytes_vol: 0u64,
@@ -4254,32 +4262,32 @@ pub fn gpu_validate_play(scene: SceneDraw) -> str
     "${label} msaa=${msaa} format=Bgra8Unorm"
 }
 
-pub fn gpu_play_set_grass(mut g: GpuPlay,
-    field: Vec<GrassInstance>, tier: u64)
+pub fn gpu_play_grass_init(mut g: GpuPlay, tier: u64)
     needs { bgpu.Gpu, std.Log } {
-    g.grass_group = Vec.new<bgpu.BindGroup>()
-    g.grass_render_group = Vec.new<bgpu.BindGroup>()
-    g.grass_uniform = Vec.new<bgpu.Buffer>()
-    g.grass_args = Vec.new<bgpu.Buffer>()
-    g.grass_cull = Vec.new<bgpu.ComputePipeline>()
-    g.grass_pipe = Vec.new<bgpu.RenderPipeline>()
-    g.grass_count = field.len()
     g.grass_tier = tier
-    if tier >= 99u64 || field.is_empty() {
+    if tier >= 99u64 {
         g.grass_count = 0u64
         return
     }
-    let count = field.len()
-    let packed = grass_pack(field)
-    g.bytes_uploaded = g.bytes_uploaded + packed.len()
-    g.bytes_grass = g.bytes_grass + packed.len()
-    g.write_calls = g.write_calls + 1u64
-    let inst_buffer = g.device.create_buffer_init(
-        label: "play grass instances", contents: packed,
-        usage: bgpu_types.BufferUsages.STORAGE)
+    // Fixed slot pool, created once: recentring never
+    // recreates buffers/pipelines (the old set_grass did,
+    // every inner-ring crossing = lag spike).
+    let pool = grass_pool_slots(tier)
+    let cap = grass_slot_cap(tier)
+    g.grass_slot_cap = cap
+    g.grass_count = pool * cap
+    let inst_buffer = g.device.create_buffer(
+        label: "play grass instances",
+        size: pool * cap * GRASS_INSTANCE_BYTES,
+        usage: bgpu_types.BufferUsages.STORAGE
+            | bgpu_types.BufferUsages.COPY_DST)
     let visible_buffer = g.device.create_buffer(
-        size: std.num.max(count, 1u64) * 4u64,
+        size: pool * cap * 4u64,
         usage: bgpu_types.BufferUsages.STORAGE)
+    let counts_buffer = g.device.create_buffer(
+        label: "play grass counts", size: pool * 4u64,
+        usage: bgpu_types.BufferUsages.STORAGE
+            | bgpu_types.BufferUsages.COPY_DST)
     let args_buffer = g.device.create_buffer(size: 16u64,
         usage: bgpu_types.BufferUsages.STORAGE
             | bgpu_types.BufferUsages.INDIRECT
@@ -4308,6 +4316,11 @@ pub fn gpu_play_set_grass(mut g: GpuPlay,
             ty: .Buffer { ty: .Storage { read_only: false },
                 has_dynamic_offset: false,
                 min_binding_size: .Some(16u64) } },
+        bgpu_types.BindGroupLayoutEntry { binding: 4u32,
+            visibility: bgpu_types.ShaderStages.COMPUTE,
+            ty: .Buffer { ty: .Storage { read_only: true },
+                has_dynamic_offset: false,
+                min_binding_size: .Some(4u64) } },
     ])
     let group = g.device.create_bind_group(layout: layout,
         entries: [
@@ -4325,6 +4338,9 @@ pub fn gpu_play_set_grass(mut g: GpuPlay,
             resource: .Buffer(bgpu.BufferBinding {
                 buffer: args_buffer,
                 size: .Some(16u64) }) },
+        bgpu.BindGroupEntry { binding: 4u32,
+            resource: .Buffer(bgpu.BufferBinding {
+                buffer: counts_buffer, size: .None }) },
     ])
     // Render group excludes binding 3 (args): the same buffer
     // cannot be storage-bound in the render pass that draws
@@ -4394,8 +4410,38 @@ pub fn gpu_play_set_grass(mut g: GpuPlay,
     g.grass_render_group.push(render_group)
     g.grass_uniform.push(uniform_buffer)
     g.grass_args.push(args_buffer)
+    g.grass_inst.push(inst_buffer)
+    g.grass_counts.push(counts_buffer)
     g.grass_cull.push(cull)
     g.grass_pipe.push(pipe)
+}
+
+// Upload newly placed tiles into their slot ranges + the
+// counts array (evictions ride counts=0). Bytes are only
+// the new tiles, never the whole field.
+pub fn gpu_play_grass_upload(mut g: GpuPlay,
+    uploads: Vec<GrassUpload>, slot_count: Vec<u64>)
+    needs { bgpu.Gpu, std.Log } {
+    if g.grass_inst.is_empty() { return }
+    for up in uploads {
+        if up.packed.is_empty() { continue }
+        g.device.write_buffer(g.grass_inst[0u64],
+            up.slot * g.grass_slot_cap
+                * GRASS_INSTANCE_BYTES,
+            up.packed)
+        g.bytes_uploaded = g.bytes_uploaded + up.packed.len()
+        g.bytes_grass = g.bytes_grass + up.packed.len()
+        g.write_calls = g.write_calls + 1u64
+    }
+    let counts = std.bytes.Bytes.with_capacity(
+        slot_count.len() * 4u64)
+    for c in slot_count { grass_push_u32(mut counts, c) }
+    let counts_vec = std.bytes.Bytes.into_vec(move counts)
+    g.device.write_buffer(g.grass_counts[0u64], 0u64,
+        counts_vec)
+    g.bytes_uploaded = g.bytes_uploaded + counts_vec.len()
+    g.bytes_grass = g.bytes_grass + counts_vec.len()
+    g.write_calls = g.write_calls + 1u64
 }
 
 pub fn gpu_play_resize(mut g: GpuPlay, w: u64, h: u64)
@@ -4842,7 +4888,7 @@ pub fn gpu_play_frame(mut g: GpuPlay, eye: V3, target: V3,
         let uni_g = grass_uniform_bytes(vp_g, eye,
             g.frame_no.to_f64() / 60.0,
             grass_radius(g.grass_tier), g.grass_count,
-            grass_actors)
+            g.grass_slot_cap, grass_actors)
         g.bytes_uploaded = g.bytes_uploaded + uni_g.len()
         g.bytes_grass = g.bytes_grass + uni_g.len()
         g.write_calls = g.write_calls + 1u64
