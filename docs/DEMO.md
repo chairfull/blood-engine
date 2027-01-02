@@ -58,3 +58,19 @@ night falls (22:00). Spawn/nav are unchanged.
 - Unit tests in `src/demo.blood`: village tris/emissive
   windows, lamp lights = fixtures, colliders keep the lane
   walkable, roles/kinds/posts/schedule reading, chain gating.
+
+## Procedural town (`town_generate`, src/demo.blood)
+
+Seeded grid or radial town as playable-landing data: street graph
+(nodes/edges), lots, buildings (home/shop/inn/workshop/hall) with
+street-facing doors, lamps, tables/stalls/crates/barrels/trees/
+well/sign props, NPC home/workplace assignments (pairs share a
+home, slots respected), spawn point. `town_validate` gates the
+landing: streets connected, zero footprint overlaps, every door
+reachable from a street without crossing a building.
+`town_tris`/`town_boxes`/`town_lamp_lights`/`town_apply_assignments`
+wire it into scene/colliders/lights/NPCs like the authored village.
+`town_dawn_refresh(town, day)` returns deterministic day-rollover
+data: per-building restock, table resets, residents/workers due.
+Not yet host-wired into a verb (play integration is the next slice);
+radial colliders are conservative AABBs.

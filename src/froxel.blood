@@ -9,7 +9,9 @@
 //             from last frame's grid and blended.
 //   integrate compute, one thread per froxel column:
 //             front-to-back inscatter + transmittance.
-//   composite fullscreen post over the LDR scene target:
+//   composite fullscreen post over the scene target
+//             (LDR Rgba8, or HDR Rgba16Float + ACES/exposure
+//             here when CANNIBAL_HDR=1, gpu.blood):
 //             scene depth picks the integrated slice
 //             (trilinear), out = inscatter + scene * T,
 //             plus a quarter-res emissive/bright bloom
@@ -414,11 +416,14 @@ fn cs_integrate(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 "
 
-// Post composite + bloom. Scene is LDR tonemapped already
-// (main shader ACES); fog inscatter is added in that
-// space with a soft clamp so shafts bloom instead of
-// clipping to flat white. Depth variant by MSAA: depth
-// attachment is multisampled exactly when colour is.
+// Post composite + bloom. LDR (viewport.w < 0): scene is
+// tonemapped already (main shader ACES), fog inscatter
+// added in that space with a soft clamp, bloom last --
+// unchanged legacy path. HDR (viewport.w = exposure > 0):
+// scene is linear Rgba16Float, fog + bloom (from HDR
+// values) add in linear, ACES + gamma happen here once.
+// Depth variant by MSAA: depth attachment is multisampled
+// exactly when colour is.
 pub fn froxel_post_wgsl(msaa: bool) -> str {
     let depth_decl = if msaa {
         "@group(0) @binding(1) var depth_tex: texture_depth_multisampled_2d;\nfn f_depth(c: vec2<i32>) -> f32 { return textureLoad(depth_tex, c, 0); }\n"
@@ -487,9 +492,21 @@ fn fs_post(v: PostOut) -> @location(0) vec4<f32> {
     view_z = clamp(view_z, 0.5, 128.0);
     let fog = f_integrated(v.uv, view_z);
     var col = scene.rgb * fog.a + fog.rgb;
+    let bloom = textureSample(bloom_tex, scene_samp, v.uv);
+    if (fu.viewport.w > 0.0) {
+        // HDR: bloom from linear HDR, then ACES+exposure
+        // (same curve/gamma as gpu.blood tonemap).
+        col += bloom.rgb * fu.viewport.z;
+        let ev = clamp(col * fu.viewport.w,
+            vec3<f32>(0.0), vec3<f32>(16.0));
+        let aces = clamp(ev * (2.51 * ev + 0.03)
+            / (ev * (2.43 * ev + 0.59) + 0.14),
+            vec3<f32>(0.0), vec3<f32>(1.0));
+        return vec4<f32>(pow(aces,
+            vec3<f32>(1.0 / 2.2)), 1.0);
+    }
     // Soft shoulder: inscatter over LDR scene.
     col = col / (1.0 + max(col - 1.0, vec3<f32>(0.0)) * 0.35);
-    let bloom = textureSample(bloom_tex, scene_samp, v.uv);
     col += bloom.rgb * fu.viewport.z;
     return vec4<f32>(clamp(col, vec3<f32>(0.0),
         vec3<f32>(1.0)), 1.0);
@@ -500,7 +517,10 @@ fn fs_post(v: PostOut) -> @location(0) vec4<f32> {
 // Bloom bright + blur share one module/layout: src texture
 // + sampler + uniform (viewport = src w/h, dir x/y).
 pub const FROXEL_BLOOM_WGSL: str = "
-struct BloomUniforms { viewport: vec4<f32> };
+struct BloomUniforms {
+    viewport: vec4<f32>,
+    params: vec4<f32>,
+};
 @group(0) @binding(0) var<uniform> bu: BloomUniforms;
 @group(0) @binding(1) var src_tex: texture_2d<f32>;
 @group(0) @binding(2) var src_samp: sampler;
@@ -521,9 +541,10 @@ fn vs_bloom(@builtin(vertex_index) vi: u32) -> BloomOut {
 fn fs_bloom_bright(v: BloomOut) -> @location(0) vec4<f32> {
     let c = textureSample(src_tex, src_samp, v.uv).rgb;
     let l = dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
-    // Soft threshold: emissive/lamp cores near LDR white
-    // bloom, lit diffuse below 0.82 does not.
-    let k = smoothstep(0.82, 1.0, l);
+    // Soft threshold from params.xy: LDR (0.82,1.0)
+    // emissive cores bloom; HDR (1.0,1.8) only values
+    // above display white bloom, sunlit diffuse does not.
+    let k = smoothstep(bu.params.x, bu.params.y, l);
     return vec4<f32>(c * k, 1.0);
 }
 @fragment
@@ -615,7 +636,13 @@ pub fn froxel_uniform_bytes(tier: u64, cam: FroxelCam,
     gpu_push_f32(mut out, 0.0)
     let bloom_strength = if tier == 1u64 { 0.28 }
         else { 0.22 }
-    for v in [w.to_f64(), h.to_f64(), bloom_strength, 0.82] {
+    // viewport.w: +exposure = HDR post (ACES here),
+    // -exposure = legacy LDR composite. Was unused 0.82.
+    let exposure = if lighting.hdr_post {
+        std.num.max(lighting.exposure, 0.01)
+    } else { -std.num.max(lighting.exposure, 0.01) }
+    for v in [w.to_f64(), h.to_f64(), bloom_strength,
+        exposure] {
         gpu_push_f32(mut out, v)
     }
     while out.len() < FROXEL_UNIFORM_BYTES {
@@ -630,6 +657,7 @@ pub fn froxel_uniform_bytes(tier: u64, cam: FroxelCam,
 // froxel buffers to the tier grid.
 pub struct FroxelGpu {
     pub tier: u64
+    pub hdr: bool // scene target Rgba16Float + HDR post
     pub uniform: Vec<bgpu.Buffer>
     pub inject_pipe: Vec<bgpu.ComputePipeline>
     pub integrate_pipe: Vec<bgpu.ComputePipeline>
@@ -651,7 +679,7 @@ pub struct FroxelGpu {
 }
 
 pub fn froxel_gpu_empty() -> FroxelGpu {
-    FroxelGpu { tier: 99u64,
+    FroxelGpu { tier: 99u64, hdr: false,
         uniform: Vec.new<bgpu.Buffer>(),
         inject_pipe: Vec.new<bgpu.ComputePipeline>(),
         integrate_pipe: Vec.new<bgpu.ComputePipeline>(),
@@ -681,10 +709,12 @@ fn froxel_storage(device: bgpu.Device, label: str,
 
 // Create every froxel pipeline/bindgroup. lights/cluster/
 // shadow are the play clustered-lighting objects (bench
-// passes its own). surface_format is the present format;
-// scene renders Rgba8Unorm offscreen when volumetric on.
+// passes its own). surface_format is the present format; scene renders
+// offscreen when volumetric on (Rgba8Unorm LDR, or
+// Rgba16Float when hdr).
 pub fn froxel_gpu_create(device: bgpu.Device, tier: u64,
     surface_format: bgpu_types.TextureFormat, msaa: u32,
+    hdr: bool,
     w: u64, h: u64, lights_buf: bgpu.Buffer,
     cluster_buf: bgpu.Buffer,
     shadow_view: bgpu.TextureView,
@@ -692,6 +722,7 @@ pub fn froxel_gpu_create(device: bgpu.Device, tier: u64,
     needs { bgpu.Gpu, std.Log } fails { bgpu.Error } {
     let g = froxel_gpu_empty()
     g.tier = tier
+    g.hdr = hdr
     if tier >= 99u64 { return g }
     let count = froxel_count(tier)
     let uniform = device.create_buffer(
@@ -897,7 +928,7 @@ pub fn froxel_gpu_create(device: bgpu.Device, tier: u64,
             cull_mode: .None })
     // Bloom chain: bright (scene -> quarter), blur H/V
     // ping-pong at quarter res.
-    let bloom_uniform = device.create_buffer(size: 16u64,
+    let bloom_uniform = device.create_buffer(size: 32u64,
         usage: bgpu_types.BufferUsages.UNIFORM
             | bgpu_types.BufferUsages.COPY_DST)
     let bloom_layout = device.create_bind_group_layout(
@@ -906,7 +937,7 @@ pub fn froxel_gpu_create(device: bgpu.Device, tier: u64,
                 visibility: fragment,
                 ty: .Buffer { ty: .Uniform,
                     has_dynamic_offset: false,
-                    min_binding_size: .Some(16u64) } },
+                    min_binding_size: .Some(32u64) } },
             bgpu_types.BindGroupLayoutEntry { binding: 1u32,
                 visibility: fragment,
                 ty: .Texture { multisampled: false,
@@ -959,7 +990,7 @@ pub fn froxel_gpu_create(device: bgpu.Device, tier: u64,
     g
 }
 
-// (Re)create window-sized targets: LDR scene (resolve
+// (Re)create window-sized targets: scene (resolve
 // target for MSAA main pass), quarter-res bloom ping-pong,
 // post bind group (depth view changes on resize).
 pub fn froxel_gpu_resize(mut g: FroxelGpu,
@@ -977,7 +1008,9 @@ pub fn froxel_gpu_resize(mut g: FroxelGpu,
         label: "froxel scene",
         size: bgpu_types.Extent3d { width: w.to_u32(),
             height: h.to_u32(), depth_or_array_layers: 1 },
-        format: bgpu_types.TextureFormat.Rgba8Unorm,
+        format: if g.hdr {
+            bgpu_types.TextureFormat.Rgba16Float
+        } else { bgpu_types.TextureFormat.Rgba8Unorm },
         usage: bgpu_types.TextureUsages.RENDER_ATTACHMENT
             | bgpu_types.TextureUsages.TEXTURE_BINDING)
     let scene_view = device.create_view(scene_tex)
@@ -1008,7 +1041,7 @@ pub fn froxel_gpu_resize(mut g: FroxelGpu,
                 bgpu.BindGroupEntry { binding: 0u32,
                     resource: .Buffer(bgpu.BufferBinding {
                         buffer: g.bloom_uniform[0u64],
-                        size: .Some(16u64) }) },
+                        size: .Some(32u64) }) },
                 bgpu.BindGroupEntry { binding: 1u32,
                     resource: .TextureView(src) },
                 bgpu.BindGroupEntry { binding: 2u32,
@@ -1097,8 +1130,13 @@ pub fn froxel_encode_bloom(mut g: FroxelGpu,
 fn froxel_bloom_uniform(device: bgpu.Device, g: FroxelGpu,
     bw: u64, bh: u64, dx: f64, dy: f64)
     needs { bgpu.Gpu, std.Log } {
-    let out = std.bytes.Bytes.with_capacity(16u64)
+    let out = std.bytes.Bytes.with_capacity(32u64)
     for v in [bw.to_f64(), bh.to_f64(), dx, dy] {
+        gpu_push_f32(mut out, v)
+    }
+    let lo: f64 = if g.hdr { 1.0 } else { 0.82 }
+    let hi: f64 = if g.hdr { 1.8 } else { 1.0 }
+    for v in [lo, hi, 0.0, 0.0] {
         gpu_push_f32(mut out, v)
     }
     device.write_buffer(g.bloom_uniform[0u64], 0u64,
@@ -1199,7 +1237,8 @@ pub fn froxel_bench_gpu(tier: u64, frames: u64, w: u64,
     let target_view = device.create_view(target_tex)
     device.drop(target_tex)
     let g = froxel_gpu_create(device, tier,
-        bgpu_types.TextureFormat.Bgra8Unorm, 1u32, w, h,
+        bgpu_types.TextureFormat.Bgra8Unorm, 1u32, false,
+        w, h,
         lights_buf, cluster_buf, shadow_view, depth_view)?
     let cascades = cascade_fit(eye, target, 62.0,
         w.to_f64() / h.to_f64(), lighting.sun_dir, 220.0)
@@ -1343,6 +1382,23 @@ pub fn froxel_self_test() -> (u64, u64, str) {
             > froxel_temporal_blend(0u64) {
         passed = passed + 1u64
     } else { failed = failed + 1u64 }
+    // HDR post contract: signed exposure in viewport.w
+    // (offset 428, buffer padded to 448), ACES in post,
+    // bloom threshold params.
+    let hdr_lighting = lighting_default()
+    hdr_lighting.hdr_post = true
+    hdr_lighting.exposure = 1.25
+    let uni_hdr = froxel_uniform_bytes(0u64, cam, cam,
+        hdr_lighting, cascades, 0.0, 1920u64, 1080u64,
+        true, 2500.0)
+    if uni_hdr.len() == FROXEL_UNIFORM_BYTES
+        && uni[431u64] == 191u8
+        && uni_hdr[431u64] == 63u8
+        && froxel_post_wgsl(false).contains("fu.viewport.w")
+        && froxel_post_wgsl(false).contains("2.51")
+        && FROXEL_BLOOM_WGSL.contains("bu.params.x") {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
     // WGSL shape: entries present, no read_write in post.
     if FROXEL_INJECT_WGSL.contains("fn cs_inject")
         && FROXEL_INTEGRATE_WGSL.contains("fn cs_integrate")
@@ -1360,5 +1416,5 @@ pub fn froxel_self_test() -> (u64, u64, str) {
 test "froxel tiers slices density integrate uniform" {
     let (passed, failed, _log) = froxel_self_test()
     assert failed == 0u64
-    assert passed >= 6u64
+    assert passed >= 7u64
 }

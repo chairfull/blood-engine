@@ -102,3 +102,317 @@ pub fn ui_glyph_table() -> Vec<str> {
     t.push("0,3 1,4 3,2 4,3") // 126 ~
     t
 }
+
+// ---- SDF glyph atlas -----------------------------------------
+//
+// CPU-rasterised signed-distance atlas from the stroke table
+// above (no external font files): each glyph's segments are
+// distance-evaluated per texel, ink = distance - half_width,
+// encoded one byte (128 = edge, 0 = spread outside, 255 =
+// spread inside). Augments the segment-quad path in ui.blood:
+// one quad per glyph + one texture fetch replaces one quad per
+// stroke when a surface wants it (GPU wiring owed, docs/UI.md).
+//
+// Glyph space: table grid x 0..4, y -2..6 (descenders), tile
+// covers x -1..5, y -3..7 (1 unit padding = default spread).
+// Tile row 0 is glyph y=7 (top); sample v grows downward.
+// Advance stays monospace 5 units, cap height 6 (ui.blood).
+
+pub const SDF_GLYPH_COUNT: u64 = 95 // ASCII 32..126
+pub const SDF_ATLAS_COLS: u64 = 16
+pub const SDF_ATLAS_ROWS: u64 = 6
+pub const SDF_TILE_W: u64 = 24 // 6 units * 4 px
+pub const SDF_TILE_H: u64 = 40 // 10 units * 4 px
+pub const SDF_SPREAD: f64 = 1.0 // glyph units, byte range
+pub const SDF_HALF_WIDTH: f64 = 0.35 // stroke half-width
+
+pub struct SdfAtlas {
+    width: u64
+    height: u64
+    pixels: Vec<u8> // row-major, SDF_ATLAS_COLS x ROWS tiles
+}
+
+// Parse one table entry into flat segments [x0,y0,x1,y1,...].
+fn sdf_segments(entry: str) -> Vec<f64> {
+    let segs = Vec.new<f64>()
+    let px: f64 = 0.0
+    let py: f64 = 0.0
+    let have_prev = false
+    let i: u64 = 0
+    while i < entry.len() {
+        let b = entry.byte(i)
+        if b == 59u8 { // ';' new stroke
+            have_prev = false
+            i = i + 1u64
+        } else if b == 32u8 {
+            i = i + 1u64
+        } else {
+            // Number: optional '-', digits, optional fraction.
+            let vals = Vec.new<f64>()
+            for _k in 0..2u64 {
+                let neg = false
+                if i < entry.len() && entry.byte(i) == 45u8 {
+                    neg = true
+                    i = i + 1u64
+                }
+                let v: f64 = 0.0
+                let frac: f64 = 0.0
+                let scale: f64 = 0.1
+                let dot = false
+                while i < entry.len() {
+                    let c = entry.byte(i)
+                    if c >= 48u8 && c <= 57u8 {
+                        if dot {
+                            frac = frac
+                                + (c - 48u8).to_f64() * scale
+                            scale = scale * 0.1
+                        } else {
+                            v = v * 10.0 + (c - 48u8).to_f64()
+                        }
+                        i = i + 1u64
+                    } else if c == 46u8 {
+                        dot = true
+                        i = i + 1u64
+                    } else { break }
+                }
+                vals.push(if neg { -(v + frac) }
+                    else { v + frac })
+                if i < entry.len() && entry.byte(i) == 44u8 {
+                    i = i + 1u64 // ','
+                }
+            }
+            if have_prev {
+                segs.push(px); segs.push(py)
+                segs.push(vals[0u64]); segs.push(vals[1u64])
+            }
+            px = vals[0u64]; py = vals[1u64]
+            have_prev = true
+        }
+    }
+    segs
+}
+
+// Exact distance from point to segment (round caps: a dot
+// segment is a disc, matching the shader path).
+pub fn sdf_seg_dist(px: f64, py: f64, x0: f64, y0: f64,
+    x1: f64, y1: f64) -> f64 {
+    let dx = x1 - x0
+    let dy = y1 - y0
+    let len2 = dx * dx + dy * dy
+    let t = if len2 <= 0.0 { 0.0 } else {
+        clampf(((px - x0) * dx + (py - y0) * dy) / len2,
+            0.0, 1.0)
+    }
+    let ex = px - (x0 + dx * t)
+    let ey = py - (y0 + dy * t)
+    (ex * ex + ey * ey).sqrt()
+}
+
+// Signed distance to glyph ink in glyph units (<0 inside).
+// Empty glyph (space): +spread everywhere. Code outside
+// 32..126 measures as '?' like ui_emit_text.
+pub fn sdf_glyph_dist(code: u64, gx: f64, gy: f64) -> f64 {
+    let table = ui_glyph_table()
+    let idx = if code >= 32u64 && code <= 126u64 {
+        code - 32u64 } else { 63u64 - 32u64 }
+    let segs = sdf_segments(table[idx])
+    if segs.is_empty() { return SDF_SPREAD }
+    let best: f64 = 1000000.0
+    let s: u64 = 0
+    while s + 3u64 < segs.len() {
+        let d = sdf_seg_dist(gx, gy, segs[s], segs[s + 1u64],
+            segs[s + 2u64], segs[s + 3u64])
+        if d < best { best = d }
+        s = s + 4u64
+    }
+    best - SDF_HALF_WIDTH
+}
+
+pub fn sdf_atlas_build() -> SdfAtlas {
+    let width = SDF_ATLAS_COLS * SDF_TILE_W
+    let height = SDF_ATLAS_ROWS * SDF_TILE_H
+    let pixels = Vec.filled<u8>(width * height, 0u8)
+    let table = ui_glyph_table()
+    for g in 0..SDF_GLYPH_COUNT {
+        let segs = sdf_segments(table[g])
+        let ox = (g % SDF_ATLAS_COLS) * SDF_TILE_W
+        let oy = (g / SDF_ATLAS_COLS) * SDF_TILE_H
+        for ty in 0..SDF_TILE_H {
+            // Texel centre -> glyph space (y flipped: top=7).
+            let gy = 7.0 - (ty.to_f64() + 0.5)
+                / SDF_TILE_H.to_f64() * 10.0
+            for tx in 0..SDF_TILE_W {
+                let gx = -1.0 + (tx.to_f64() + 0.5)
+                    / SDF_TILE_W.to_f64() * 6.0
+                let dist = if segs.is_empty() {
+                    SDF_SPREAD
+                } else {
+                    let best: f64 = 1000000.0
+                    let s: u64 = 0
+                    while s + 3u64 < segs.len() {
+                        let d = sdf_seg_dist(gx, gy, segs[s],
+                            segs[s + 1u64], segs[s + 2u64],
+                            segs[s + 3u64])
+                        if d < best { best = d }
+                        s = s + 4u64
+                    }
+                    best - SDF_HALF_WIDTH
+                }
+                let enc = clampf(
+                    0.5 - dist / (2.0 * SDF_SPREAD), 0.0, 1.0)
+                pixels[(oy + ty) * width + ox + tx]
+                    = (enc * 255.0 + 0.5).floor().to_u8()
+            }
+        }
+    }
+    SdfAtlas { width: width, height: height, pixels: pixels }
+}
+
+// Atlas UV rect for a glyph code: (u0, v0, u1, v1), v down.
+pub fn sdf_atlas_uv(code: u64) -> (f64, f64, f64, f64) {
+    let idx = if code >= 32u64 && code <= 126u64 {
+        code - 32u64 } else { 63u64 - 32u64 }
+    let col = (idx % SDF_ATLAS_COLS).to_f64()
+    let row = (idx / SDF_ATLAS_COLS).to_f64()
+    (col / SDF_ATLAS_COLS.to_f64(),
+        row / SDF_ATLAS_ROWS.to_f64(),
+        (col + 1.0) / SDF_ATLAS_COLS.to_f64(),
+        (row + 1.0) / SDF_ATLAS_ROWS.to_f64())
+}
+
+// Bilinear signed-distance sample. u,v in 0..1 across the
+// glyph tile (u: glyph x -1..5, v: glyph y 7..-3 downward).
+// Returns glyph units, <0 inside ink.
+pub fn sdf_atlas_sample(atlas: SdfAtlas, code: u64,
+    u: f64, v: f64) -> f64 {
+    let idx = if code >= 32u64 && code <= 126u64 {
+        code - 32u64 } else { 63u64 - 32u64 }
+    let ox = ((idx % SDF_ATLAS_COLS) * SDF_TILE_W).to_f64()
+    let oy = ((idx / SDF_ATLAS_COLS) * SDF_TILE_H).to_f64()
+    let fx = clampf(u, 0.0, 1.0) * SDF_TILE_W.to_f64() - 0.5
+    let fy = clampf(v, 0.0, 1.0) * SDF_TILE_H.to_f64() - 0.5
+    let x0 = fx.floor()
+    let y0 = fy.floor()
+    let tx = fx - x0
+    let ty = fy - y0
+    let total: f64 = 0.0
+    for dy in 0..2u64 {
+        for dx in 0..2u64 {
+            let cx = clampf(x0 + dx.to_f64(), 0.0,
+                (SDF_TILE_W - 1u64).to_f64())
+            let cy = clampf(y0 + dy.to_f64(), 0.0,
+                (SDF_TILE_H - 1u64).to_f64())
+            let w = (if dx == 0u64 { 1.0 - tx } else { tx })
+                * (if dy == 0u64 { 1.0 - ty } else { ty })
+            let byte = atlas.pixels[
+                (oy + cy).to_u64() * atlas.width
+                + (ox + cx).to_u64()]
+            total = total + w * byte.to_f64() / 255.0
+        }
+    }
+    (0.5 - total) * 2.0 * SDF_SPREAD
+}
+
+// Coverage alpha at a sample point; aa = AA width in glyph
+// units (fragment fwidth equivalent, ~1 output pixel).
+pub fn sdf_atlas_coverage(atlas: SdfAtlas, code: u64,
+    u: f64, v: f64, aa: f64) -> f64 {
+    let d = sdf_atlas_sample(atlas, code, u, v)
+    let w = if aa > 0.001 { aa } else { 0.001 }
+    clampf(0.5 - d / w, 0.0, 1.0)
+}
+
+// Ink area (glyph units^2) of a glyph rendered at cap-height
+// `px` output pixels, integrating coverage over the tile.
+// Scale-stable area = crisp scaling (no thinning/bloating).
+fn sdf_ink_area(atlas: SdfAtlas, code: u64, px: u64) -> f64 {
+    // Tile is 10 units tall for 6-unit cap height.
+    let rows = px * 10u64 / 6u64
+    let cols = px * 6u64 / 6u64
+    let aa = 6.0 / px.to_f64() // one output pixel, glyph units
+    let sum: f64 = 0.0
+    for r in 0..rows {
+        for c in 0..cols {
+            sum = sum + sdf_atlas_coverage(atlas, code,
+                (c.to_f64() + 0.5) / cols.to_f64(),
+                (r.to_f64() + 0.5) / rows.to_f64(), aa)
+        }
+    }
+    sum * 60.0 / (rows * cols).to_f64() // tile area 6x10
+}
+
+pub fn sdf_self_test() -> (u64, u64, str) {
+    let passed: u64 = 0
+    let failed: u64 = 0
+    let log = ""
+    let atlas = sdf_atlas_build()
+    // Shape: 16x6 tiles of 24x40; space empty, 'H' has ink,
+    // unknown code falls back to '?'.
+    let space_max: u64 = 0
+    for ty in 0..SDF_TILE_H {
+        for tx in 0..SDF_TILE_W {
+            let b = atlas.pixels[ty * atlas.width + tx]
+                .to_u64()
+            if b > space_max { space_max = b }
+        }
+    }
+    let (qu0, qv0, qu1, qv1) = sdf_atlas_uv(63u64)
+    let (xu0, xv0, xu1, xv1) = sdf_atlas_uv(7u64)
+    if atlas.width == 384u64 && atlas.height == 240u64
+        && atlas.pixels.len() == 384u64 * 240u64
+        && space_max == 0u64
+        && qu0 == xu0 && qv0 == xv0 && qu1 == xu1
+        && qv1 == xv1 {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+    // Sample vs analytic distance: 'H' left stem x=0 at y=5
+    // is ink centre (dist=-half_width); tile corner is out.
+    // u=(gx+1)/6, v=(7-gy)/10.
+    let centre = sdf_atlas_sample(atlas, 72u64,
+        1.0 / 6.0, 2.0 / 10.0)
+    let corner = sdf_atlas_sample(atlas, 72u64, 0.0, 0.0)
+    let analytic = sdf_glyph_dist(72u64, 0.0, 5.0)
+    if centre < -0.2 && corner > 0.5
+        && (centre - analytic).abs() < 0.15 {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+    log = "${log}H centre=${centre} corner=${corner} "
+    // Edge crossing: scan x across the stem at y=5; coverage
+    // falls monotonically through 0.5 near x=half_width.
+    let cross_x: f64 = -1.0
+    let prev: f64 = 1.0
+    let mono = true
+    for k in 0..21u64 {
+        let gx = k.to_f64() * 0.05
+        let cov = sdf_atlas_coverage(atlas, 72u64,
+            (gx + 1.0) / 6.0, 2.0 / 10.0, 0.05)
+        if cov > prev + 0.02 { mono = false }
+        if cross_x < 0.0 && cov < 0.5 { cross_x = gx }
+        prev = cov
+    }
+    if mono && cross_x > 0.15 && cross_x < 0.6 {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+    log = "${log}cross=${cross_x} "
+    // Crispness: ink area of 'A'/'H' stable from 12px to
+    // 192px cap height (SDF property; a bitmap would drift).
+    let a12 = sdf_ink_area(atlas, 65u64, 12u64)
+    let a48 = sdf_ink_area(atlas, 65u64, 48u64)
+    let a192 = sdf_ink_area(atlas, 65u64, 192u64)
+    let h12 = sdf_ink_area(atlas, 72u64, 12u64)
+    let h192 = sdf_ink_area(atlas, 72u64, 192u64)
+    if a48 > 1.0
+        && (a12 - a192).abs() / a192 < 0.12
+        && (a48 - a192).abs() / a192 < 0.06
+        && (h12 - h192).abs() / h192 < 0.12 {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+    log = "${log}A area 12=${a12} 48=${a48} 192=${a192} H 12=${h12} 192=${h192} "
+    (passed, failed, log)
+}
+
+test "sdf atlas sample scaling crispness" {
+    let (passed, failed, _log) = sdf_self_test()
+    assert failed == 0u64
+    assert passed >= 4u64
+}

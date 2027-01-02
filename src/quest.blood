@@ -1930,3 +1930,276 @@ test "quest tracker lines and ui tree" {
         "", v3(0.0, 0.0, 0.0), 0u64))
     assert quest_tracker_lines(w)[0u64] == "[x] Fetch"
 }
+
+// ---- Integration probes + playable loop (B2) ----------------
+// Civilian report and reaction delay live in
+// src/stealth.blood; these named probes prove them
+// composed with npc memory/dialogue and the quest bus,
+// from owned files only.
+
+fn loop_count_events(w: QuestWorld, kind: u64) -> u64 {
+    let n: u64 = 0
+    for ev in w.events {
+        if ev.kind == kind { n = n + 1u64 }
+    }
+    n
+}
+
+// Probe: a civilian witness flees and reports after the
+// run to a guard (~8 s) -- never instant; the report
+// lands in guard memory + alert + dialogue, once.
+test "civilian report" {
+    let grid = nav_grid_new(100u64, 100u64, 4.0, -200.0,
+        -200.0)
+    let npcs = npc_world_new(move grid, 6u64, 42u64,
+        v3(0.0, 0.0, 0.0))
+    let guard_idx: u64 = 4
+    assert npcs.npcs[guard_idx].kind == NPC_KIND_GUARD
+    let quests = quest_world_new()
+    quests.player_actor = 1u64
+    let stealth = stealth_world_new()
+    let civ = stealth_observer(10u64, v3(0.0, 0.0, 0.0),
+        v3(0.0, 0.0, 1.0))
+    civ.npc_idx = 0u64
+    let observers = Vec.new<StealthObserver>()
+    observers.push(civ)
+    let thief = stealth_target(1u64, v3(0.0, 0.0, 7.0))
+    thief.conspicuous = true
+    let witnesses = stealth_commit_crime(mut stealth,
+        mut quests, mut npcs, observers, thief,
+        CRIME_STEAL, "parcel", "town-pad")
+    assert witnesses == 1u64
+    assert stealth.flee_events == 1u64
+    assert stealth_pending_reports(stealth) == 1u64
+    // Not instant: guard knows nothing yet.
+    assert npc_memory_salience(npcs, guard_idx,
+        MEM_REPORTED_CRIME) == 0.0
+    assert loop_count_events(quests, EV_CRIME_REPORTED)
+        == 0u64
+    assert loop_count_events(quests, EV_CIVILIAN_FLEE)
+        == 1u64
+    // Thief gone; the report still files on schedule.
+    let far = Vec.new<StealthTarget>()
+    far.push(stealth_target(1u64, v3(0.0, 0.0, 500.0)))
+    for _i in 0..540u64 {
+        stealth_step(mut stealth, mut quests, mut npcs,
+            observers, far, sim_step_dt())
+    }
+    assert stealth.reports_filed == 1u64
+    assert stealth_pending_reports(stealth) == 0u64
+    assert loop_count_events(quests, EV_CRIME_REPORTED)
+        == 1u64
+    assert npc_memory_salience(npcs, guard_idx,
+        MEM_REPORTED_CRIME) > 0.7
+    assert npcs.npcs[guard_idx].alert >= 70.0
+    assert npc_dialogue_line(npcs, guard_idx)
+        .contains("reported")
+}
+
+// Probe: reaction delay is a fairness window -- a brief
+// glimpse and a discrete noise move no meter until the
+// delay passes; sustained exposure still alerts.
+test "reaction delay" {
+    let grid = nav_grid_new(100u64, 100u64, 4.0, -200.0,
+        -200.0)
+    let npcs = npc_world_new(move grid, 6u64, 42u64,
+        v3(0.0, 0.0, 0.0))
+    let quests = quest_world_new()
+    quests.player_actor = 1u64
+    let stealth = stealth_world_new()
+    let guard_obs = stealth_observer(10u64, v3(0.0, 0.0, 0.0),
+        v3(0.0, 0.0, 1.0))
+    guard_obs.npc_idx = 4u64
+    guard_obs.guarding = true
+    guard_obs.range = 48.0
+    guard_obs.acuity = 1.25
+    let observers = Vec.new<StealthObserver>()
+    observers.push(guard_obs)
+    let runner = stealth_target(1u64, v3(0.0, 0.0, 8.0))
+    runner.speed = 7.0
+    runner.conspicuous = true
+    let targets = Vec.new<StealthTarget>()
+    targets.push(runner)
+    for _i in 0..12u64 {
+        stealth_step(mut stealth, mut quests, mut npcs,
+            observers, targets, sim_step_dt())
+    }
+    let glimpse = stealth_sense(stealth, 10u64, 1u64)
+    assert glimpse.seen
+    assert glimpse.meter == 0.0
+    assert glimpse.state == STEALTH_UNAWARE
+    for _i in 0..240u64 {
+        stealth_step(mut stealth, mut quests, mut npcs,
+            observers, targets, sim_step_dt())
+    }
+    let sustained = stealth_sense(stealth, 10u64, 1u64)
+    assert sustained.state == STEALTH_ALERTED
+    // Discrete noise: queued behind the same delay.
+    let stealth2 = stealth_world_new()
+    let quests2 = quest_world_new()
+    let hearers = stealth_emit_noise(mut stealth2,
+        mut quests2, mut npcs, observers, 1u64,
+        NOISE_DOOR_SLAM, v3(0.0, 0.0, -6.0), 0.0)
+    assert hearers == 1u64
+    assert stealth_sense(stealth2, 10u64, 1u64).meter == 0.0
+    let behind = Vec.new<StealthTarget>()
+    behind.push(stealth_target(1u64, v3(0.0, 0.0, -6.0)))
+    for _i in 0..90u64 {
+        stealth_step(mut stealth2, mut quests2, mut npcs,
+            observers, behind, sim_step_dt())
+    }
+    let heard = stealth_sense(stealth2, 10u64, 1u64)
+    assert heard.has_heard
+    assert heard.state >= STEALTH_CURIOUS
+    assert heard.state < STEALTH_ALERTED
+}
+
+// ---- 10-minute playable loop harness ------------------------
+// Headless simulated loop proving the systems compose:
+// spawn town/demo -> talk (npc + household) -> quest
+// step -> gossip spread -> 10 simulated minutes of
+// quest/npc/rota stepping -> sleep/dawn refresh ->
+// save/load with opinion recompute. Named test below;
+// docs/INTEGRATION.md.
+pub fn playable_loop_replay() -> (u64, u64, str) {
+    let passed: u64 = 0
+    let failed: u64 = 0
+    let log = ""
+    // Spawn: demo households, npc town, quest document.
+    let hh = hh_demo_world()
+    let stamp = stamp_doc_parse(move std.bytes.of_str(
+        "seed 1\nsize 400\nwater -10\npad 5 20 0 0 4 -40 -40 40 -40 40 40 -40 40\n"))
+    let tile = terrain_bake(stamp, 65u64)
+    let player = play_spawn(stamp)
+    let grid = nav_grid_new(100u64, 100u64, 4.0, -200.0,
+        -200.0)
+    let npcs = npc_world_new(move grid, 12u64, 42u64,
+        v3(0.0, 0.0, 0.0))
+    let anchors = Vec.new<Anchor>()
+    anchors.push(Anchor { name: "pad", pos: v3(0.0, 0.0, 0.0) })
+    anchors.push(Anchor { name: "sign",
+        pos: v3(0.0, 2.3, 16.0) })
+    let doc_text = "area town-pad box -20 -3 -20 20 15 20 anchor pad layer 1 mask 3 place town-pad\nitem parcel -11 0.5 10 anchor pad radius 3\nquest fetch autostart title \"Fetch\"\nstage reach objective \"Reach the pad\" when area_entered actor=player place=town-pad do bark \"Pad.\"\nstage take objective \"Take the parcel\" when item_taken actor=player item=parcel do set fetch-done 1\n"
+    let quests = quest_doc_parse(doc_text, anchors.clone())
+    quests.player_actor = 1u64
+    quests.witnesses.push(Witness { owner: 2u64,
+        pos: v3(-8.0, 0.0, 12.0), radius: 30.0 })
+    quest_check(mut passed, mut failed, mut log,
+        "spawn town/demo houses=${hh.households.len()} npcs=${npcs.npcs.len()} quests=${quests.quests.len()}",
+        hh.households.len() == 3u64
+            && npcs.npcs.len() == 12u64
+            && quests.quests.len() == 1u64
+            && quests.errors.is_empty())
+    // Talk: npc E-talk + household meet/talk/knock.
+    let talked = npc_interact(mut npcs, 0u64)
+    let suitor = hh.persons.len() - 1u64
+    let meet = hh_court_act(mut hh, suitor, 3u64,
+        HH_ACT_MEET, 0.0)
+    let court_talk = hh_court_act(mut hh, suitor, 3u64,
+        HH_ACT_TALK, 0.0)
+    let knock = hh_knock(mut hh, suitor, 1u64)
+    quest_check(mut passed, mut failed, mut log,
+        "talk npc bark=${npcs.bark} approval=${court_talk.approval} knock=${knock}",
+        talked && npcs.barks >= 1u64 && meet.ok
+            && court_talk.ok && knock == HH_WAIT)
+    // Quest step: enter pad, take parcel witnessed.
+    let actors = Vec.new<QuestActor>()
+    actors.push(QuestActor { id: 1u64, pos: v3(0.0, 0.0, 10.0),
+        layer: LAYER_PLAYER, mask: 3u64 })
+    quest_area_step(mut quests, actors)
+    let stage1 = quest_state(quests, "fetch").stage
+    quest_publish(mut quests, event_new(EV_ITEM_TAKEN, 1u64,
+        "parcel", "town-pad", v3(-11.0, 0.5, 10.0),
+        quests.tick))
+    let witness_mem = memory_query(quests, 2u64,
+        EV_ITEM_TAKEN, 1u64, "parcel")
+    quest_check(mut passed, mut failed, mut log,
+        "quest step stage=${stage1} witness-mem=${witness_mem}",
+        stage1 == 1u64
+            && quest_state(quests, "fetch").done
+            && quest_flag(quests, "fetch-done") == 1.0
+            && witness_mem > 0.25
+            && quests.chronicle.len() >= 1u64)
+    // Gossip spread: 2 tells 3, then 3 tells 4 (mutated).
+    let contacts = Vec.new<Witness>()
+    contacts.push(Witness { owner: 2u64,
+        pos: v3(0.0, 0.0, 0.0), radius: 4.0 })
+    contacts.push(Witness { owner: 3u64,
+        pos: v3(2.0, 0.0, 0.0), radius: 4.0 })
+    contacts.push(Witness { owner: 4u64,
+        pos: v3(100.0, 0.0, 0.0), radius: 4.0 })
+    quests.tick = quests.tick + GOSSIP_FIRST_DELAY + 1u64
+    let told1 = memory_gossip_step(mut quests,
+        contacts.clone())
+    contacts[0u64].pos = v3(-100.0, 0.0, 0.0)
+    contacts[2u64].pos = v3(3.0, 0.0, 0.0)
+    quests.tick = quests.tick + GOSSIP_RETELL_DELAY + 1u64
+    let told2 = memory_gossip_step(mut quests,
+        contacts.clone())
+    let heard4 = memory_query(quests, 4u64, EV_ITEM_TAKEN,
+        1u64, "")
+    quest_check(mut passed, mut failed, mut log,
+        "gossip spread told=${told1}+${told2} heard4=${heard4} opinion3=${memory_opinion(quests, 3u64, 1u64)}",
+        told1 >= 1u64 && told2 >= 1u64 && heard4 > 0.1
+            && memory_opinion(quests, 3u64, 1u64) < 0.0)
+    // Ten simulated minutes: quest clock 36000 ticks,
+    // npc + rota stepped every simulated second.
+    let tick0 = quests.tick
+    for _minute in 0..10u64 {
+        for _second in 0..60u64 {
+            for _tick in 0..60u64 { quest_tick(mut quests) }
+            npc_world_step(mut npcs, tile)
+            hh_rota_step(mut hh, 1.0 / 60.0)
+        }
+        hh_step(mut hh, 1.0)
+    }
+    quest_check(mut passed, mut failed, mut log,
+        "10min sim quest-ticks=${quests.tick - tick0} npc-ticks=${npcs.ticks} arrivals=${npcs.arrivals}",
+        quests.tick - tick0 == 36000u64
+            && npcs.ticks == 600u64)
+    // Sleep -> dawn: reckoning + visible door/table.
+    hh.hour = 22.0
+    let morning = hh_sleep_reckon(mut hh)
+    let rows = hh_dawn_refresh(mut hh)
+    quest_check(mut passed, mut failed, mut log,
+        "sleep/dawn ${morning.line} | ${rows[0u64].line}",
+        morning.day == 2u64 && rows.len() == 3u64
+            && rows[0u64].lamp_lit && rows[0u64].bar
+            && !rows[0u64].threshold_clear)
+    // Save/load: quest, chronicle and recomputed opinion
+    // survive; household state is not in the save yet
+    // (wiring owed, docs/INTEGRATION.md).
+    npc_memory_record(mut npcs, 0u64, MEM_WITNESSED_CRIME,
+        0u64, 0.9)
+    let doc = save_capture(player, npcs, quests)
+    let text = save_serialize(doc)
+    let parsed = save_parse(text.clone())
+    let player2 = play_spawn(stamp)
+    let grid2 = nav_grid_new(100u64, 100u64, 4.0, -200.0,
+        -200.0)
+    let npcs2 = npc_world_new(move grid2, 12u64, 99u64,
+        v3(0.0, 0.0, 0.0))
+    let quests2 = quest_doc_parse(doc_text, anchors.clone())
+    quests2.player_actor = 1u64
+    let (persons_applied, quests_applied) = save_apply(
+        parsed, mut player2, mut npcs2, mut quests2)
+    let opinion = memory_opinion(quests2, 0u64, 0u64)
+    quest_check(mut passed, mut failed, mut log,
+        "save/load persons=${persons_applied} quests=${quests_applied} opinion0=${opinion} chronicle=${quests2.chronicle.len()}",
+        parsed.checksum_ok && persons_applied == 12u64
+            && quests_applied == 1u64
+            && quest_state(quests2, "fetch").done
+            && quest_flag(quests2, "fetch-done") == 1.0
+            && quests2.chronicle.len()
+                == quests.chronicle.len()
+            && opinion < 0.0
+            && save_serialize(save_parse(text.clone()))
+                == text)
+    (passed, failed, log)
+}
+
+test "playable loop 10-minute town talk quest gossip sleep save" {
+    let (passed, failed, _log) = playable_loop_replay()
+    assert failed == 0u64
+    assert passed >= 7u64
+}

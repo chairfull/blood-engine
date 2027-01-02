@@ -68,6 +68,10 @@ pub const MEM_REPORTED_CRIME: u64 = 10
 pub const MEM_SAW_SURRENDER: u64 = 11
 pub const MEM_SAW_DOWNED: u64 = 12
 pub const NPC_MEM_CAP: u64 = 16
+// Talk relationship gain at most once per game hour
+// (3600 ticks): repeat E-talk still cycles lines, but
+// approval cannot be farmed by talk-spam (probe below).
+pub const NPC_TALK_REL_COOLDOWN: u64 = 3600
 
 pub fn npc_kind_name(kind: u64) -> str {
     match kind {
@@ -691,10 +695,23 @@ pub fn npc_interact(mut w: NpcWorld, idx: u64) -> bool {
     let line = npc_dialogue_line(w, idx)
     npc_bark(mut w, idx, line)
     let npc = w.npcs[idx].clone()
+    // Relationship gain only when the last talk is at
+    // least a game hour old (read before the record
+    // refreshes its tick, so spam slides the window).
+    let rel_due = true
+    for i in 0..npc.mem_kind.len() {
+        if npc.mem_kind[i] == MEM_TALKED
+            && npc.mem_who[i] == 0u64
+            && (npc.mem_tick[i] > w.ticks
+                || w.ticks - npc.mem_tick[i]
+                    < NPC_TALK_REL_COOLDOWN) {
+            rel_due = false
+        }
+    }
     npc.dialogue_stage = npc.dialogue_stage + 1u64
     w.npcs[idx] = npc
     npc_memory_record(mut w, idx, MEM_TALKED, 0u64, 0.8)
-    npc_rel_adjust(mut w, idx, 3.0)
+    if rel_due { npc_rel_adjust(mut w, idx, 3.0) }
     true
 }
 
@@ -1470,4 +1487,31 @@ test "npc depth kinds memory rel dialogue" {
     let (passed, failed, _log) = npc_depth_self_test()
     assert failed == 0u64
     assert passed >= 5u64
+}
+
+// Probe: 20 E-talks in one tick gain relationship once;
+// lines still cycle; gain returns after the cooldown.
+// Household courting talk is separately capped once/day
+// (hh_court_act, HH_ACT_TALK).
+test "talk-spam" {
+    let grid = nav_grid_new(100u64, 100u64, 4.0, -200.0,
+        -200.0)
+    let w = npc_world_new(move grid, 2u64, 42u64,
+        v3(0.0, 0.0, 0.0))
+    let rel0 = w.npcs[0u64].rel_player
+    let mate0 = w.npcs[1u64].rel_player
+    for _i in 0..20u64 {
+        assert npc_interact(mut w, 0u64)
+    }
+    assert w.npcs[0u64].rel_player == rel0 + 3.0
+    assert w.npcs[1u64].rel_player == mate0 + 0.75
+    assert w.npcs[0u64].dialogue_stage == 20u64
+    // Still inside the window: no further gain.
+    w.ticks = w.ticks + NPC_TALK_REL_COOLDOWN - 1u64
+    assert npc_interact(mut w, 0u64)
+    assert w.npcs[0u64].rel_player == rel0 + 3.0
+    // A quiet game hour later, talking counts again.
+    w.ticks = w.ticks + NPC_TALK_REL_COOLDOWN + 1u64
+    assert npc_interact(mut w, 0u64)
+    assert w.npcs[0u64].rel_player == rel0 + 6.0
 }

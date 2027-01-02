@@ -1,21 +1,39 @@
-// Save v1: versioned world/person/quest document.
+// Save v2: versioned world/person/quest document + slots.
 //
 // Text document (diffable, agent-readable like stamps/quests),
-// all floats quantised to milli-units so serialise -> parse ->
-// serialise is byte-identical and the FNV-1a checksum in the
-// document verifies the body. Version line first; unknown
-// lines are ignored on load (forward-compatible within v1),
-// a checksum mismatch or wrong magic/version refuses the load
-// rather than half-applying. Names/ids must be single tokens
-// (quest ids and flag names already are).
+// floats quantised (milli; actor-memory fields micro) so
+// serialise -> parse -> serialise is byte-identical and the
+// FNV-1a checksum verifies the body. Unknown lines are ignored
+// (forward-compatible within a version); wrong magic, a version
+// outside 1..2, truncation, checksum mismatch or structural
+// corruption refuse the load (doc.error says which) rather than
+// half-applying. Names/ids are single tokens.
 //
-//   cannibal-save 1
+// v2 adds, over v1: metadata (saved_unix/playtime/location/
+// label), quest clock + player_actor, actor memories (the
+// opinion/gossip source, QuestWorld.memories -- v1 dropped
+// them, so opinions reset to 0 on load), and each person's
+// opinion-at-capture. Opinions are derived, never trusted from
+// the file: save_apply restores memories + quest tick, then
+// save_recompute_opinions re-derives opinion and shifts
+// rel_player by (recomputed - at-capture), preserving direct
+// rel adjustments (stealth/combat) deterministically. v1 files
+// migrate on parse (defaults, migrated_from=1; no memories, so
+// no recompute shift). Slots: SAVE_SLOT_COUNT manual +
+// SAVE_AUTOSAVE_COUNT ring under a caller dir; write verifies
+// by read-back. See docs/SAVE.md.
+//
+//   cannibal-save 2
+//   meta saved_unix playtime_sec location label
+//   qstate quest_tick player_actor gossip_told next_event_id
 //   tick <u64>            hour <milli>
 //   player x y z yaw pitch dist ticks third   (milli)
 //   person idx name kind x y z yaw hunger energy social
 //          state rel_player rel_group alert stage
-//          home_x home_z post_x post_z          (milli)
+//          home_x home_z post_x post_z opinion  (milli)
 //   memory person kind who tick salience_milli
+//   amem owner who kind tick event_id event_tick source hops
+//        next_tell sal decay conf valence (micro) x y z name place
 //   event ... (chronicle line, src/memory.blood)
 //   quest id stage count active done transitions
 //   flag name value_milli
@@ -27,8 +45,22 @@
 //   end
 namespace atrium
 
-pub const SAVE_VERSION: u64 = 1
+pub const SAVE_VERSION: u64 = 2
+pub const SAVE_MIN_VERSION: u64 = 1
 pub const SAVE_PATH: str = "save.cannibal"
+pub const SAVE_DIR: str = "saves"
+pub const SAVE_SLOT_COUNT: u64 = 8
+pub const SAVE_AUTOSAVE_COUNT: u64 = 3
+// doc.error / slot API result codes.
+pub const SAVE_OK: u64 = 0
+pub const SAVE_ERR_MAGIC: u64 = 1
+pub const SAVE_ERR_VERSION: u64 = 2
+pub const SAVE_ERR_CHECKSUM: u64 = 3
+pub const SAVE_ERR_TRUNCATED: u64 = 4
+pub const SAVE_ERR_STRUCTURE: u64 = 5
+pub const SAVE_ERR_IO: u64 = 6
+pub const SAVE_ERR_SLOT: u64 = 7
+pub const SAVE_ERR_EMPTY: u64 = 8
 
 pub struct SavePerson {
     idx: u64
@@ -46,6 +78,7 @@ pub struct SavePerson {
     dialogue_stage: u64
     home: V3
     post: V3
+    opinion: f64 // derived opinion at capture (v2; 0 in v1)
 }
 
 pub struct SaveMemory {
@@ -105,6 +138,18 @@ pub struct SaveDoc {
     hotbars: Vec<SaveHotbar>
     ground: Vec<SaveGround>
     checksum_ok: bool
+    // v2 metadata + quest clock (defaults after v1 migration).
+    saved_unix: u64    // wall time, caller-supplied; 0 unknown
+    playtime_sec: u64
+    location: str      // single token, "-" unknown
+    label: str         // single token, "-" none
+    quest_tick: u64
+    player_actor: u64  // PAWN_NONE unknown (v1)
+    gossip_told: u64
+    next_event_id: u64
+    actor_memories: Vec<Memory> // opinion/gossip source
+    migrated_from: u64 // 0 native, else source version
+    error: u64         // SAVE_OK or SAVE_ERR_*
 }
 
 pub fn save_doc_empty() -> SaveDoc {
@@ -123,7 +168,23 @@ pub fn save_doc_empty() -> SaveDoc {
         hotbars: Vec.new<SaveHotbar>(),
         ground: Vec.new<SaveGround>(),
         checksum_ok: false,
+        saved_unix: 0u64, playtime_sec: 0u64,
+        location: "-", label: "-",
+        quest_tick: 0u64, player_actor: PAWN_NONE,
+        gossip_told: 0u64, next_event_id: 0u64,
+        actor_memories: Vec.new<Memory>(),
+        migrated_from: 0u64, error: SAVE_OK,
     }
+}
+
+// Caller metadata for slot listing (time/playtime/location).
+// Location/label are tokenised on serialise.
+pub fn save_set_metadata(mut doc: SaveDoc, saved_unix: u64,
+    playtime_sec: u64, location: str, label: str) {
+    doc.saved_unix = saved_unix
+    doc.playtime_sec = playtime_sec
+    doc.location = location.clone()
+    doc.label = label.clone()
 }
 
 fn milli(v: f64) -> i64 {
@@ -132,6 +193,36 @@ fn milli(v: f64) -> i64 {
     else { (scaled - 0.5).ceil().to_i64() }
 }
 fn unmilli(v: i64) -> f64 { v.to_f64() / 1000.0 }
+
+// Actor-memory fields need finer grain (decay ~0.002/s) or
+// recomputed opinion drifts from at-capture opinion.
+fn micro(v: f64) -> i64 {
+    let scaled = v * 1000000.0
+    if scaled >= 0.0 { (scaled + 0.5).floor().to_i64() }
+    else { (scaled - 0.5).ceil().to_i64() }
+}
+fn unmicro(v: i64) -> f64 { v.to_f64() / 1000000.0 }
+
+// Single-token form: "" -> "-", unsafe bytes -> "_".
+pub fn save_token(s: str) -> str {
+    if s == "" { return "-" }
+    let bytes = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 48u8 && b <= 57u8)
+            || (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+            || b == 45u8 || b == 95u8 || b == 46u8
+        bytes.push_byte(if ok { b } else { 95u8 })
+    }
+    match try bytes.to_str() {
+        Result.Ok(t) => t,
+        Result.Err(_) => "-",
+    }
+}
+fn save_untoken(s: str) -> str {
+    if s == "-" { "" } else { s.clone() }
+}
 
 @overflow(wrap)
 pub fn save_hash_bytes(data: Vec<u8>) -> u64 {
@@ -172,6 +263,14 @@ pub fn save_capture(player: Player, world: NpcWorld,
     doc.player_dist = player.dist
     doc.player_ticks = player.ticks
     doc.player_third = player.third_person
+    doc.quest_tick = if quests.tick > world.ticks {
+        quests.tick } else { world.ticks }
+    doc.player_actor = quests.player_actor
+    doc.gossip_told = quests.gossip_told
+    doc.next_event_id = quests.next_event_id
+    for m in quests.memories {
+        doc.actor_memories.push(m.clone())
+    }
     for i in 0..world.npcs.len() {
         let npc = world.npcs[i]
         doc.persons.push(SavePerson {
@@ -182,6 +281,11 @@ pub fn save_capture(player: Player, world: NpcWorld,
             rel_group: npc.rel_group, alert: npc.alert,
             dialogue_stage: npc.dialogue_stage,
             home: npc.home, post: npc.post,
+            opinion: if npc.pawn_id != PAWN_NONE
+                && quests.player_actor != PAWN_NONE {
+                memory_opinion(quests, npc.pawn_id,
+                    quests.player_actor)
+            } else { 0.0 },
         })
         for m in 0..npc.mem_kind.len() {
             doc.memories.push(SaveMemory {
@@ -287,14 +391,19 @@ pub fn save_apply_inv(doc: SaveDoc, mut inv: InvWorld) -> u64 {
 }
 
 pub fn save_serialize(doc: SaveDoc) -> str {
-    let body = "cannibal-save ${doc.version}\n"
+    let body = "cannibal-save ${SAVE_VERSION}\n"
+    body = "${body}meta ${doc.saved_unix} ${doc.playtime_sec} ${save_token(doc.location)} ${save_token(doc.label)}\n"
+    body = "${body}qstate ${doc.quest_tick} ${doc.player_actor} ${doc.gossip_told} ${doc.next_event_id}\n"
     body = "${body}tick ${doc.tick}\nhour ${milli(doc.hour)}\n"
     body = "${body}player ${milli(doc.player_pos.x)} ${milli(doc.player_pos.y)} ${milli(doc.player_pos.z)} ${milli(doc.player_yaw)} ${milli(doc.player_pitch)} ${milli(doc.player_dist)} ${doc.player_ticks} ${if doc.player_third { 1u64 } else { 0u64 }}\n"
     for p in doc.persons {
-        body = "${body}person ${p.idx} ${p.name_idx} ${p.kind} ${milli(p.pos.x)} ${milli(p.pos.y)} ${milli(p.pos.z)} ${milli(p.yaw)} ${milli(p.hunger)} ${milli(p.energy)} ${milli(p.social)} ${p.state} ${milli(p.rel_player)} ${milli(p.rel_group)} ${milli(p.alert)} ${p.dialogue_stage} ${milli(p.home.x)} ${milli(p.home.z)} ${milli(p.post.x)} ${milli(p.post.z)}\n"
+        body = "${body}person ${p.idx} ${p.name_idx} ${p.kind} ${milli(p.pos.x)} ${milli(p.pos.y)} ${milli(p.pos.z)} ${milli(p.yaw)} ${milli(p.hunger)} ${milli(p.energy)} ${milli(p.social)} ${p.state} ${milli(p.rel_player)} ${milli(p.rel_group)} ${milli(p.alert)} ${p.dialogue_stage} ${milli(p.home.x)} ${milli(p.home.z)} ${milli(p.post.x)} ${milli(p.post.z)} ${milli(p.opinion)}\n"
     }
     for m in doc.memories {
         body = "${body}memory ${m.person} ${m.kind} ${m.who} ${m.tick} ${milli(m.salience)}\n"
+    }
+    for m in doc.actor_memories {
+        body = "${body}amem ${m.owner} ${m.who} ${m.kind} ${m.tick} ${m.event_id} ${m.event_tick} ${m.source} ${m.hops} ${m.next_tell} ${micro(m.salience)} ${micro(m.decay)} ${micro(m.confidence)} ${micro(m.valence)} ${milli(m.pos.x)} ${milli(m.pos.y)} ${milli(m.pos.z)} ${save_token(m.name)} ${save_token(m.place)}\n"
     }
     for e in doc.chronicle {
         body = "${body}${chronicle_line(e)}\n"
@@ -337,25 +446,70 @@ pub fn save_parse_i64(s: str) -> i64 {
     if neg { -value } else { value }
 }
 
-// Parse; checksum_ok false on magic/version/checksum failure
-// (caller must refuse). Unknown lines ignored.
+// Parse; checksum_ok false + doc.error set on any refusal
+// (caller must refuse). Unknown lines ignored. Valid v1
+// migrates to v2 in place (migrated_from=1).
 pub fn save_parse(text: str) -> SaveDoc {
     let doc = save_doc_empty()
     doc.version = 0u64
     let body = ""
     let seen_checksum = ""
+    let seen_magic = false
+    let seen_end = false
+    let dup_checksum = false
+    let after_end = false
     for line in split_lines(text) {
         let words = split_words(line)
         if words.is_empty() { continue }
+        if seen_end { after_end = true; continue }
         if words[0u64] == "checksum" && words.len() > 1u64 {
+            if seen_checksum != "" { dup_checksum = true }
             seen_checksum = words[1u64].clone()
             continue
         }
-        if words[0u64] == "end" { continue }
+        if words[0u64] == "end" { seen_end = true; continue }
         body = "${body}${line}\n"
         if words[0u64] == "cannibal-save"
             && words.len() > 1u64 {
+            seen_magic = true
             doc.version = parse_u64(words[1u64])
+        } else if words[0u64] == "meta"
+            && words.len() > 4u64 {
+            doc.saved_unix = parse_u64(words[1u64])
+            doc.playtime_sec = parse_u64(words[2u64])
+            doc.location = words[3u64].clone()
+            doc.label = words[4u64].clone()
+        } else if words[0u64] == "qstate"
+            && words.len() > 4u64 {
+            doc.quest_tick = parse_u64(words[1u64])
+            doc.player_actor = parse_u64(words[2u64])
+            doc.gossip_told = parse_u64(words[3u64])
+            doc.next_event_id = parse_u64(words[4u64])
+        } else if words[0u64] == "amem"
+            && words.len() > 18u64 {
+            doc.actor_memories.push(Memory {
+                owner: parse_u64(words[1u64]),
+                who: parse_u64(words[2u64]),
+                kind: parse_u64(words[3u64]),
+                name: save_untoken(words[17u64]),
+                place: save_untoken(words[18u64]),
+                pos: v3(unmilli(save_parse_i64(words[14u64])),
+                    unmilli(save_parse_i64(words[15u64])),
+                    unmilli(save_parse_i64(words[16u64]))),
+                tick: parse_u64(words[4u64]),
+                salience: unmicro(
+                    save_parse_i64(words[10u64])),
+                decay: unmicro(save_parse_i64(words[11u64])),
+                event_id: parse_u64(words[5u64]),
+                event_tick: parse_u64(words[6u64]),
+                source: parse_u64(words[7u64]),
+                hops: parse_u64(words[8u64]),
+                confidence: unmicro(
+                    save_parse_i64(words[12u64])),
+                valence: unmicro(
+                    save_parse_i64(words[13u64])),
+                next_tell: parse_u64(words[9u64]),
+            })
         } else if words[0u64] == "tick" && words.len() > 1u64 {
             doc.tick = parse_u64(words[1u64])
         } else if words[0u64] == "hour" && words.len() > 1u64 {
@@ -400,6 +554,9 @@ pub fn save_parse(text: str) -> SaveDoc {
                     if words.len() > 19u64 {
                         unmilli(save_parse_i64(words[19u64]))
                     } else { 0.0 }),
+                opinion: if words.len() > 20u64 {
+                    unmilli(save_parse_i64(words[20u64]))
+                } else { 0.0 },
             })
         } else if words[0u64] == "memory"
             && words.len() > 5u64 {
@@ -457,10 +614,76 @@ pub fn save_parse(text: str) -> SaveDoc {
             })
         }
     }
-    doc.checksum_ok = doc.version == SAVE_VERSION
-        && seen_checksum != ""
-        && seen_checksum == save_hex(save_hash_str(body))
+    // Refusal order: magic, version, truncation, checksum,
+    // structure. Checksum covers the body as written, so it
+    // verifies before migration rewrites anything.
+    doc.error = if !seen_magic { SAVE_ERR_MAGIC }
+        else if doc.version < SAVE_MIN_VERSION
+            || doc.version > SAVE_VERSION {
+            SAVE_ERR_VERSION }
+        else if seen_checksum == "" || !seen_end {
+            SAVE_ERR_TRUNCATED }
+        else if dup_checksum || after_end {
+            SAVE_ERR_STRUCTURE }
+        else if seen_checksum
+            != save_hex(save_hash_str(body)) {
+            SAVE_ERR_CHECKSUM }
+        else { save_validate(doc) }
+    doc.checksum_ok = doc.error == SAVE_OK
+    if doc.checksum_ok && doc.version < SAVE_VERSION {
+        save_migrate(mut doc)
+    }
     doc
+}
+
+// Structural corruption a valid checksum cannot rule out
+// (buggy writer): ranges, caps, duplicate person idx.
+pub fn save_validate(doc: SaveDoc) -> u64 {
+    if doc.hour < 0.0 || doc.hour > 24.0
+        || doc.hour != doc.hour { return SAVE_ERR_STRUCTURE }
+    if doc.persons.len() > 100000u64
+        || doc.actor_memories.len() > 200000u64 {
+        return SAVE_ERR_STRUCTURE
+    }
+    let px = doc.player_pos.x
+    let pz = doc.player_pos.z
+    if px != px || pz != pz || px.abs() > 10000000.0
+        || pz.abs() > 10000000.0 {
+        return SAVE_ERR_STRUCTURE
+    }
+    for i in 0..doc.persons.len() {
+        if doc.persons[i].idx > 100000u64 {
+            return SAVE_ERR_STRUCTURE
+        }
+        for j in i + 1u64..doc.persons.len() {
+            if doc.persons[j].idx == doc.persons[i].idx {
+                return SAVE_ERR_STRUCTURE
+            }
+        }
+    }
+    for m in doc.actor_memories {
+        if m.salience < 0.0 || m.salience > 1.0
+            || m.confidence < 0.0 || m.confidence > 1.0
+            || m.valence < -1.0 || m.valence > 1.0
+            || m.decay < 0.0 || m.decay > 1.0
+            || m.hops > 64u64 {
+            return SAVE_ERR_STRUCTURE
+        }
+    }
+    SAVE_OK
+}
+
+// v1 -> v2: metadata/clock defaults; no actor memories were
+// stored, so opinions cannot be recomputed for migrated saves
+// (rel scalars stand). Idempotent on native v2.
+pub fn save_migrate(mut doc: SaveDoc) {
+    if doc.version >= SAVE_VERSION { return }
+    doc.migrated_from = doc.version
+    doc.version = SAVE_VERSION
+    doc.quest_tick = doc.tick
+    doc.player_actor = PAWN_NONE
+    if doc.location == "" { doc.location = "-" }
+    if doc.label == "" { doc.label = "-" }
 }
 
 // Apply to live state. Persons matched by index (same spawn
@@ -482,6 +705,27 @@ pub fn save_apply(doc: SaveDoc, mut player: Player,
     player.vy = 0.0
     world.ticks = doc.tick
     world.hour = doc.hour
+    // Quest clock drives memory decay/opinion; v1 had none
+    // stored, migrated quest_tick = world tick.
+    quests.tick = doc.quest_tick
+    quests.hour = doc.hour
+    if doc.player_actor != PAWN_NONE {
+        quests.player_actor = doc.player_actor
+    }
+    quests.gossip_told = doc.gossip_told
+    if doc.next_event_id > quests.next_event_id {
+        quests.next_event_id = doc.next_event_id
+    }
+    // Actor memories replace (not merge): they are the opinion
+    // source and must match the saved moment exactly.
+    quests.memories = Vec.new<Memory>()
+    for m in doc.actor_memories {
+        quests.memories.push(m.clone())
+    }
+    // NPC-side memories (witnessed crime etc.) are a second
+    // opinion source; merge, deduped by deterministic id.
+    let _merged = memory_merge_npc_save(mut quests,
+        doc.memories.clone(), doc.quest_tick)
     let persons_applied: u64 = 0
     for p in doc.persons {
         if p.idx >= world.npcs.len() { continue }
@@ -556,7 +800,46 @@ pub fn save_apply(doc: SaveDoc, mut player: Player,
             }
         }
     }
+    let _recomputed = save_recompute_opinions(doc,
+        mut world, quests)
     (persons_applied, quests_applied)
+}
+
+// Opinion recompute hook (call after load; save_apply already
+// does). Opinions are derived from restored actor memories at
+// the restored quest tick -- never trusted from the file.
+// rel_player shifts by (recomputed - opinion-at-capture) from
+// the saved base, so direct rel adjustments survive and repeat
+// calls are idempotent. NPCs with no memory of the player, and
+// migrated v1 saves, keep their saved rel. Returns NPCs shifted.
+pub fn save_recompute_opinions(doc: SaveDoc,
+    mut world: NpcWorld, quests: QuestWorld) -> u64 {
+    if doc.migrated_from != 0u64
+        || quests.player_actor == PAWN_NONE {
+        return 0u64
+    }
+    let shifted: u64 = 0
+    for p in doc.persons {
+        if p.idx >= world.npcs.len() { continue }
+        let npc = world.npcs[p.idx].clone()
+        if npc.pawn_id == PAWN_NONE { continue }
+        let knows = false
+        for m in quests.memories {
+            if m.owner == npc.pawn_id
+                && m.who == quests.player_actor {
+                knows = true
+                break
+            }
+        }
+        if !knows { continue }
+        let now = memory_opinion(quests, npc.pawn_id,
+            quests.player_actor)
+        npc.rel_player = clampf(
+            p.rel_player + (now - p.opinion), -100.0, 100.0)
+        world.npcs[p.idx] = npc
+        shifted = shifted + 1u64
+    }
+    shifted
 }
 
 pub fn save_self_test() -> (u64, u64, str) {
@@ -687,4 +970,410 @@ test "save roundtrip hash apply tamper" {
     let (passed, failed, _log) = save_self_test()
     assert failed == 0u64
     assert passed >= 4u64
+}
+
+// ---- Slots + autosave ring -----------------------------------
+//
+// Manual slots 0..SAVE_SLOT_COUNT, autosaves
+// 0..SAVE_AUTOSAVE_COUNT, files <dir>/slot-<n>.cannibal and
+// <dir>/autosave-<n>.cannibal. Write is atomic (Fs) plus
+// read-back verify: a slot that does not re-parse with a valid
+// checksum reports SAVE_ERR_CHECKSUM, never silent success.
+// List probes the known paths in fixed order (deterministic,
+// no directory-order dependence) and parses metadata; corrupt
+// slots list with ok=false + error, they are never hidden.
+
+pub struct SaveSlotInfo {
+    slot: u64
+    autosave: bool
+    exists: bool
+    ok: bool
+    error: u64
+    version: u64
+    saved_unix: u64
+    playtime_sec: u64
+    location: str
+    label: str
+    tick: u64
+    persons: u64
+}
+
+fn save_dir_ok(dir: str) -> bool {
+    if dir == "" { return false }
+    // No parent traversal in a caller-supplied save dir.
+    !dir.contains("..")
+}
+
+pub fn save_slot_path(dir: str, slot: u64,
+    autosave: bool) -> str {
+    if !save_dir_ok(dir) { return "" }
+    if autosave {
+        if slot >= SAVE_AUTOSAVE_COUNT { return "" }
+        "${dir}/autosave-${slot}.cannibal"
+    } else {
+        if slot >= SAVE_SLOT_COUNT { return "" }
+        "${dir}/slot-${slot}.cannibal"
+    }
+}
+
+fn save_bytes_of(text: str) -> Vec<u8> {
+    let bytes = Vec.new<u8>()
+    for k in 0..text.len() { bytes.push(text.byte(k)) }
+    bytes
+}
+
+fn save_text_of(raw: Vec<u8>) -> str {
+    let bytes = std.bytes.Bytes.with_capacity(raw.len())
+    for k in 0..raw.len() { bytes.push_byte(raw[k]) }
+    match try bytes.to_str() {
+        Result.Ok(t) => t,
+        Result.Err(_) => "",
+    }
+}
+
+pub fn save_slot_write(dir: str, slot: u64, autosave: bool,
+    doc: SaveDoc) -> u64 needs { std.sys.Fs } {
+    let path = save_slot_path(dir, slot, autosave)
+    if path == "" { return SAVE_ERR_SLOT }
+    let text = save_serialize(doc)
+    let wrote = try {
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.write_atomic(path,
+            save_bytes_of(text).view_of())?
+        SAVE_OK
+    } catch { _e => SAVE_ERR_IO }
+    if wrote != SAVE_OK { return wrote }
+    // Read-back verify (slot integrity): what landed must
+    // re-parse clean and hash-identical to what we wrote.
+    let (back, err) = save_slot_read(dir, slot, autosave)
+    if err != SAVE_OK { return err }
+    if save_hash_str(save_serialize(back))
+        != save_hash_str(text) {
+        return SAVE_ERR_CHECKSUM
+    }
+    SAVE_OK
+}
+
+pub fn save_slot_read(dir: str, slot: u64, autosave: bool)
+    -> (SaveDoc, u64) needs { std.sys.Fs } {
+    let path = save_slot_path(dir, slot, autosave)
+    if path == "" {
+        return (save_doc_empty(), SAVE_ERR_SLOT)
+    }
+    let raw = try {
+        std.sys.Fs.read(path)?
+    } catch { _e => Vec.new<u8>() }
+    if raw.is_empty() {
+        // Missing and empty both refuse as EMPTY; a present
+        // but unreadable file also lands here (never applied).
+        return (save_doc_empty(), SAVE_ERR_EMPTY)
+    }
+    let doc = save_parse(save_text_of(raw))
+    if !doc.checksum_ok {
+        let err = doc.error
+        return (doc, err)
+    }
+    (doc, SAVE_OK)
+}
+
+pub fn save_slot_delete(dir: str, slot: u64, autosave: bool)
+    -> u64 needs { std.sys.Fs } {
+    let path = save_slot_path(dir, slot, autosave)
+    if path == "" { return SAVE_ERR_SLOT }
+    let present = try {
+        std.sys.Fs.exists(path)?
+    } catch { _e => false }
+    if !present { return SAVE_ERR_EMPTY }
+    try {
+        std.sys.Fs.remove(path)?
+        SAVE_OK
+    } catch { _e => SAVE_ERR_IO }
+}
+
+fn save_slot_info(dir: str, slot: u64, autosave: bool)
+    -> SaveSlotInfo needs { std.sys.Fs } {
+    let info = SaveSlotInfo {
+        slot: slot, autosave: autosave, exists: false,
+        ok: false, error: SAVE_ERR_EMPTY, version: 0u64,
+        saved_unix: 0u64, playtime_sec: 0u64,
+        location: "-", label: "-", tick: 0u64,
+        persons: 0u64 }
+    let (doc, err) = save_slot_read(dir, slot, autosave)
+    if err == SAVE_ERR_EMPTY || err == SAVE_ERR_SLOT {
+        info.error = err
+        return info
+    }
+    info.exists = true
+    info.error = err
+    info.ok = err == SAVE_OK
+    info.version = doc.version
+    info.saved_unix = doc.saved_unix
+    info.playtime_sec = doc.playtime_sec
+    info.location = doc.location.clone()
+    info.label = doc.label.clone()
+    info.tick = doc.tick
+    info.persons = doc.persons.len()
+    info
+}
+
+// Manual slots then autosaves, fixed order.
+pub fn save_slots_list(dir: str) -> Vec<SaveSlotInfo>
+    needs { std.sys.Fs } {
+    let out = Vec.new<SaveSlotInfo>()
+    for slot in 0..SAVE_SLOT_COUNT {
+        out.push(save_slot_info(dir, slot, false))
+    }
+    for slot in 0..SAVE_AUTOSAVE_COUNT {
+        out.push(save_slot_info(dir, slot, true))
+    }
+    out
+}
+
+// Newest usable slot for Continue: (found, autosave, slot).
+// Recency = saved_unix, falling back to tick when unset.
+pub fn save_latest(dir: str) -> (bool, bool, u64)
+    needs { std.sys.Fs } {
+    let found = false
+    let best_auto = false
+    let best_slot: u64 = 0
+    let best_key: u64 = 0
+    for info in save_slots_list(dir) {
+        if !info.ok { continue }
+        let key = if info.saved_unix > 0u64 {
+            info.saved_unix } else { info.tick }
+        if !found || key > best_key {
+            found = true
+            best_auto = info.autosave
+            best_slot = info.slot
+            best_key = key
+        }
+    }
+    (found, best_auto, best_slot)
+}
+
+// Autosave ring: overwrite the oldest autosave (missing or
+// corrupt first, ties to the lowest index). Returns
+// (slot written, error).
+pub fn save_autosave_write(dir: str, doc: SaveDoc)
+    -> (u64, u64) needs { std.sys.Fs } {
+    let pick: u64 = 0
+    let pick_key: u64 = 0
+    let have_pick = false
+    for slot in 0..SAVE_AUTOSAVE_COUNT {
+        let info = save_slot_info(dir, slot, true)
+        if !info.exists || !info.ok {
+            pick = slot
+            have_pick = true
+            break
+        }
+        let key = if info.saved_unix > 0u64 {
+            info.saved_unix } else { info.tick }
+        if !have_pick || key < pick_key {
+            pick = slot
+            pick_key = key
+            have_pick = true
+        }
+    }
+    (pick, save_slot_write(dir, pick, true, doc))
+}
+
+pub fn save_opinion_self_test() -> (u64, u64, str) {
+    let passed: u64 = 0
+    let failed: u64 = 0
+    let log = ""
+    let stamp = stamp_doc_parse(move std.bytes.of_str(
+        "seed 1\nsize 400\nwater -10\npad 5 20 0 0 4 -40 -40 40 -40 40 40 -40 40\n"))
+    let player = play_spawn(stamp)
+    let grid = nav_grid_new(100u64, 100u64, 4.0, -200.0,
+        -200.0)
+    let world = npc_world_new(move grid, 4u64, 42u64,
+        v3(0.0, 0.0, 0.0))
+    world.npcs[0u64].pawn_id = 10u64
+    world.npcs[0u64].rel_player = 50.0
+    let quests = quest_world_new()
+    quests.tick = 6000u64
+    quests.player_actor = 1u64
+    quests.memories.push(Memory {
+        owner: 10u64, who: 1u64, kind: EV_HELP,
+        name: "cart", place: "pad", pos: v3(1.0, 0.0, 2.0),
+        tick: 6000u64, salience: 0.9, decay: 0.006,
+        event_id: 7u64, event_tick: 5900u64,
+        source: PAWN_NONE, hops: 0u64, confidence: 1.0,
+        valence: 0.7, next_tell: 6300u64 })
+    let opinion_before = memory_opinion(quests, 10u64, 1u64)
+    let doc = save_capture(player, world, quests)
+    save_set_metadata(mut doc, 1700000000u64, 3723u64,
+        "pad south", "before boss")
+    let text = save_serialize(doc)
+    let parsed = save_parse(text)
+    // Fresh live state with wrong clock + junk memory: load
+    // must restore both, opinion must match pre-save, and the
+    // direct rel adjustment (50) must survive recompute.
+    let player2 = play_spawn(stamp)
+    let grid2 = nav_grid_new(100u64, 100u64, 4.0, -200.0,
+        -200.0)
+    let world2 = npc_world_new(move grid2, 4u64, 99u64,
+        v3(0.0, 0.0, 0.0))
+    world2.npcs[0u64].pawn_id = 10u64
+    let quests2 = quest_world_new()
+    quests2.tick = 999999u64
+    quests2.memories.push(Memory {
+        owner: 10u64, who: 1u64, kind: EV_HELP,
+        name: "junk", place: "", pos: v3(0.0, 0.0, 0.0),
+        tick: 999999u64, salience: 1.0, decay: 0.0,
+        event_id: 1u64, event_tick: 1u64,
+        source: PAWN_NONE, hops: 0u64, confidence: 1.0,
+        valence: -1.0, next_tell: 0u64 })
+    let _applied = save_apply(parsed, mut player2,
+        mut world2, mut quests2)
+    let opinion_after = memory_opinion(quests2, 10u64, 1u64)
+    if parsed.checksum_ok && parsed.version == SAVE_VERSION
+        && parsed.saved_unix == 1700000000u64
+        && parsed.playtime_sec == 3723u64
+        && parsed.location == "pad_south"
+        && parsed.label == "before_boss"
+        && quests2.tick == 6000u64
+        && quests2.player_actor == 1u64
+        && quests2.memories.len() == 1u64
+        && (opinion_after - opinion_before).abs() < 0.01
+        && (world2.npcs[0u64].rel_player - 50.0).abs() < 0.01 {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+    log = "${log}opinion ${opinion_before}->${opinion_after} rel=${world2.npcs[0u64].rel_player} "
+    // Recompute is idempotent, and deterministic under decay:
+    // advancing the quest clock then recomputing twice lands
+    // on the same rel, below the at-save value.
+    let _r1 = save_recompute_opinions(parsed, mut world2,
+        quests2)
+    let rel_once = world2.npcs[0u64].rel_player
+    quests2.tick = 6000u64 + 3600u64
+    let _r2 = save_recompute_opinions(parsed, mut world2,
+        quests2)
+    let rel_decayed = world2.npcs[0u64].rel_player
+    let _r3 = save_recompute_opinions(parsed, mut world2,
+        quests2)
+    if (rel_once - 50.0).abs() < 0.01
+        && rel_decayed < rel_once - 1.0
+        && world2.npcs[0u64].rel_player == rel_decayed {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+    log = "${log}rel-decayed=${rel_decayed} "
+    // Migration: hand-built valid v1 migrates, re-serialises
+    // as v2, and re-parses clean.
+    let v1_body = "cannibal-save 1\ntick 42\nhour 9250\nplayer 1000 0 2000 0 0 0 7 1\n"
+    let v1 = "${v1_body}checksum ${save_hex(save_hash_str(v1_body))}\nend\n"
+    let migrated = save_parse(v1)
+    let v2_text = save_serialize(migrated)
+    let reparsed = save_parse(v2_text)
+    if migrated.checksum_ok && migrated.migrated_from == 1u64
+        && migrated.version == SAVE_VERSION
+        && migrated.quest_tick == 42u64
+        && migrated.tick == 42u64
+        && v2_text.starts_with("cannibal-save 2\n")
+        && reparsed.checksum_ok
+        && reparsed.migrated_from == 0u64 {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+    // Corruption matrix: each refusal carries its code.
+    let flipped = save_parse(text.replace(
+        "tick ${doc.tick}", "tick ${doc.tick + 1u64}"))
+    let truncated = save_parse(text.replace("end\n", ""))
+    let future_body = "cannibal-save 99\ntick 1\nhour 9000\n"
+    let future = save_parse(
+        "${future_body}checksum ${save_hex(save_hash_str(future_body))}\nend\n")
+    let bad_hour_body = "cannibal-save 2\ntick 1\nhour 99999\n"
+    let bad_hour = save_parse(
+        "${bad_hour_body}checksum ${save_hex(save_hash_str(bad_hour_body))}\nend\n")
+    let no_magic = save_parse("tick 1\nend\n")
+    if !flipped.checksum_ok
+        && flipped.error == SAVE_ERR_CHECKSUM
+        && !truncated.checksum_ok
+        && truncated.error == SAVE_ERR_TRUNCATED
+        && !future.checksum_ok
+        && future.error == SAVE_ERR_VERSION
+        && !bad_hour.checksum_ok
+        && bad_hour.error == SAVE_ERR_STRUCTURE
+        && !no_magic.checksum_ok
+        && no_magic.error == SAVE_ERR_MAGIC {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+    log = "${log}errs flip=${flipped.error} trunc=${truncated.error} future=${future.error} hour=${bad_hour.error} magic=${no_magic.error} "
+    (passed, failed, log)
+}
+
+test "save opinion recompute migration corruption" {
+    let (passed, failed, _log) = save_opinion_self_test()
+    assert failed == 0u64
+    assert passed >= 4u64
+}
+
+pub fn save_slots_self_test() -> (u64, u64)
+    needs { std.sys.Fs } {
+    let passed: u64 = 0
+    let failed: u64 = 0
+    let dir = "saves-test"
+    let doc = save_doc_empty()
+    doc.tick = 100u64
+    save_set_metadata(mut doc, 1000u64, 60u64, "pad", "one")
+    let w1 = save_slot_write(dir, 0u64, false, doc)
+    let (back, rerr) = save_slot_read(dir, 0u64, false)
+    let bad_slot = save_slot_write(dir, 99u64, false, doc)
+    let list1 = save_slots_list(dir)
+    if w1 == SAVE_OK && rerr == SAVE_OK
+        && back.tick == 100u64 && back.label == "one"
+        && bad_slot == SAVE_ERR_SLOT
+        && list1.len() == SAVE_SLOT_COUNT
+            + SAVE_AUTOSAVE_COUNT
+        && list1[0u64].ok && list1[0u64].exists
+        && list1[0u64].location == "pad"
+        && !list1[1u64].exists {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+    // Ring: 4 autosaves over 3 slots overwrites oldest (0).
+    let ring = Vec.new<u64>()
+    for k in 0..4u64 {
+        let d = save_doc_empty()
+        d.tick = 200u64 + k
+        save_set_metadata(mut d, 2000u64 + k * 10u64,
+            k, "pad", "auto")
+        let (slot, err) = save_autosave_write(dir, d)
+        if err != SAVE_OK { failed = failed + 1u64 }
+        ring.push(slot)
+    }
+    let (found, latest_auto, latest_slot) = save_latest(dir)
+    if ring[0u64] == 0u64 && ring[1u64] == 1u64
+        && ring[2u64] == 2u64 && ring[3u64] == 0u64
+        && found && latest_auto && latest_slot == 0u64 {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+    // Corrupt slot lists as corrupt; ring reuses it first;
+    // delete then re-delete reports EMPTY.
+    let _cw = try {
+        std.sys.Fs.write_atomic(
+            save_slot_path(dir, 1u64, true),
+            save_bytes_of("garbage\n").view_of())?
+        SAVE_OK
+    } catch { _e => SAVE_ERR_IO }
+    let list2 = save_slots_list(dir)
+    let auto1 = list2[SAVE_SLOT_COUNT + 1u64]
+    let d2 = save_doc_empty()
+    save_set_metadata(mut d2, 3000u64, 9u64, "pad", "auto")
+    let (reuse, reuse_err) = save_autosave_write(dir, d2)
+    let del1 = save_slot_delete(dir, 0u64, false)
+    let del2 = save_slot_delete(dir, 0u64, false)
+    if auto1.exists && !auto1.ok
+        && auto1.error != SAVE_OK
+        && reuse == 1u64 && reuse_err == SAVE_OK
+        && del1 == SAVE_OK && del2 == SAVE_ERR_EMPTY {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+    (passed, failed)
+}
+
+test "save slots autosave ring integrity" {
+    provide { std.sys.MemFs } {
+        let (passed, failed) = save_slots_self_test()
+        assert failed == 0u64
+        assert passed >= 3u64
+    }
 }

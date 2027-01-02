@@ -1584,8 +1584,11 @@ pub fn hh_sleep_reckon(mut w: HhWorld) -> HhMorning {
         hh_emit(mut w, HH_EV_WOKE, HH_NONE, HH_NONE, hi,
             w.day.to_f64())
     }
-    // 8. New rota + summary.
+    // 8. New rota + summary. Dawn refresh makes the
+    // visible door/table state match the new day before
+    // anyone reads it (idempotent, no events).
     hh_rota_assign_day(mut w)
+    let _dawn = hh_dawn_refresh(mut w)
     let approval_after: f64 = 0.0
     for c in w.courts { approval_after = approval_after
         + c.approval }
@@ -1597,6 +1600,91 @@ pub fn hh_sleep_reckon(mut w: HhWorld) -> HhMorning {
         guests_left: guests_left, approval_delta: delta,
         events_from: events_from, events_to: w.events.len(),
         line: line }
+}
+
+// ---- dawn door/table refresh --------------------------------
+// Visible state at dawn, as data: one row per household
+// for HUD/table rendering, derived from the same grammar
+// the door tris draw (hh_door_face), so table and door
+// can never disagree. hh_dawn_refresh clears stale
+// transients (yesterday's admission, expired wreath),
+// ensures today's rota exists, and returns the table.
+// It never eats, decays or locks/unlocks, and emits
+// nothing once today's rota exists: calling it again
+// at the same dawn changes nothing
+// (sleep idempotence probe). hh_sleep_reckon calls it
+// as its last step; hosts may call it on load/wake.
+
+pub struct HhDawnRow {
+    household: u64
+    day: u64
+    bands: u64
+    members: u64
+    awake: u64
+    food: f64
+    lamp_lit: bool
+    bar: bool
+    threshold_clear: bool
+    wreath: u64
+    jobs_open: u64
+    line: str
+}
+
+pub fn hh_dawn_table(w: HhWorld) -> Vec<HhDawnRow> {
+    let rows = Vec.new<HhDawnRow>()
+    for hi in 0..w.households.len() {
+        let face = hh_door_face(w, w.households[hi].door)
+        let members = hh_members(w, hi).len()
+        let awake: u64 = 0
+        for p in w.persons {
+            if p.household == hi && p.home_now && p.awake {
+                awake = awake + 1u64
+            }
+        }
+        let jobs_open: u64 = 0
+        for job in w.jobs {
+            if job.household == hi && job.day == w.day
+                && job.state != HH_JOB_DONE
+                && job.state != HH_JOB_MISSED {
+                jobs_open = jobs_open + 1u64
+            }
+        }
+        let food = w.households[hi].food
+        let rota = if face.threshold_clear { "clear" }
+            else { "snow" }
+        let door = if face.bar { "locked" } else { "open" }
+        let lamp = if face.lamp_lit { "lit" } else { "dark" }
+        rows.push(HhDawnRow {
+            household: hi, day: w.day, bands: face.bands,
+            members: members, awake: awake, food: food,
+            lamp_lit: face.lamp_lit, bar: face.bar,
+            threshold_clear: face.threshold_clear,
+            wreath: face.wreath, jobs_open: jobs_open,
+            line: "house ${hi} day ${w.day} food ${food} awake ${awake}/${members} rota ${rota} door ${door} lamp ${lamp}" })
+    }
+    rows
+}
+
+pub fn hh_dawn_refresh(mut w: HhWorld) -> Vec<HhDawnRow> {
+    for di in 0..w.doors.len() {
+        let door = w.doors[di].clone()
+        if door.admitted != HH_NONE
+            && door.admitted_until_day < w.day {
+            door.admitted = HH_NONE
+            door.open_frac = 0.0
+            w.doors[di] = door
+        }
+    }
+    for hi in 0..w.households.len() {
+        let h = w.households[hi].clone()
+        if h.wreath != HH_WREATH_NONE
+            && h.wreath_until_day < w.day {
+            h.wreath = HH_WREATH_NONE
+            w.households[hi] = h
+        }
+    }
+    hh_rota_assign_day(mut w)
+    hh_dawn_table(w)
 }
 
 // ---- demo world + self test ---------------------------------
@@ -2040,4 +2128,111 @@ test "family veto after betrothal blocks marriage" {
     assert hh_family_set_veto(mut w, elder, suitor, 1u64,
         false)
     assert hh_court_marry(mut w, suitor, 3u64).ok
+}
+
+// Probe: head/elder veto blocks proposal and marriage at
+// any approval; nobody else can set or lift it; lifting
+// restores the path. Deeds never bypass it.
+test "family veto" {
+    let w = hh_demo_world()
+    let suitor = w.persons.len() - 1u64
+    assert hh_court_act(mut w, suitor, 3u64, HH_ACT_MEET,
+        0.0).ok
+    let ci = hh_court_idx(w, suitor, 1u64)
+    let c = w.courts[ci].clone()
+    c.approval = 95.0
+    c.tasks = 3u64
+    c.gifts = 2u64
+    c.days_seen = 5u64
+    c.stage = HH_COURT_COURTING
+    w.courts[ci] = c
+    // Spouse (3) and child (4) cannot veto; elder (5) can.
+    assert !hh_family_set_veto(mut w, 3u64, suitor, 1u64,
+        true)
+    assert !hh_family_set_veto(mut w, 4u64, suitor, 1u64,
+        true)
+    assert hh_family_set_veto(mut w, 5u64, suitor, 1u64,
+        true)
+    assert hh_family_vetoed(w, suitor, 1u64)
+    let blocked = hh_court_act(mut w, suitor, 3u64,
+        HH_ACT_PROPOSE, 0.0)
+    assert !blocked.ok
+    assert blocked.reason == HH_REFUSE_FAMILY_VETO
+    // More deeds/talk do not wear the veto down.
+    hh_sleep_reckon(mut w)
+    w.hour = 10.0
+    let _t = hh_court_act(mut w, suitor, 3u64,
+        HH_ACT_TALK, 0.0)
+    let still = hh_court_act(mut w, suitor, 3u64,
+        HH_ACT_PROPOSE, 0.0)
+    assert !still.ok
+    assert still.reason == HH_REFUSE_FAMILY_VETO
+    // Only the same authority lifts it.
+    assert !hh_family_set_veto(mut w, 3u64, suitor, 1u64,
+        false)
+    assert hh_family_set_veto(mut w, 5u64, suitor, 1u64,
+        false)
+    assert hh_court_act(mut w, suitor, 3u64,
+        HH_ACT_PROPOSE, 0.0).ok
+}
+
+// Probe: dawn refresh after one sleep is idempotent --
+// repeated refresh never re-eats, re-decays, duplicates
+// rota or appends events; the table is byte-identical.
+test "sleep idempotence" {
+    let w = hh_demo_world()
+    let morning = hh_sleep_reckon(mut w)
+    assert morning.day == 2u64 && w.hour == 7.0
+    let rows1 = hh_dawn_refresh(mut w)
+    let food1 = w.households[0u64].food
+    let jobs1 = w.jobs.len()
+    let events1 = w.events.len()
+    let day1 = w.day
+    for _i in 0..3u64 {
+        let rows = hh_dawn_refresh(mut w)
+        assert rows.len() == rows1.len()
+        for r in 0..rows.len() {
+            assert rows[r].line == rows1[r].line
+            assert rows[r].food == rows1[r].food
+            assert rows[r].jobs_open == rows1[r].jobs_open
+        }
+    }
+    assert w.households[0u64].food == food1
+    assert w.jobs.len() == jobs1
+    assert w.events.len() == events1
+    assert w.day == day1
+}
+
+// Dawn door/table: yesterday's cleared threshold re-snows,
+// lamp relights (awake), bar shows the night lock, food
+// and awake counts land in the HUD-facing row + line.
+test "household dawn door table refresh" {
+    let w = hh_demo_world()
+    for _i in 0..3600u64 { hh_rota_step(mut w, 1.0 / 60.0) }
+    assert hh_door_face(w, 0u64).threshold_clear
+    let before = hh_dawn_table(w)
+    assert before[0u64].threshold_clear
+    let food0 = w.households[0u64].food
+    hh_sleep_reckon(mut w)
+    let rows = hh_dawn_refresh(mut w)
+    assert rows.len() == 3u64
+    assert rows[0u64].day == 2u64
+    assert !rows[0u64].threshold_clear
+    assert rows[0u64].lamp_lit
+    assert rows[0u64].bar
+    assert rows[0u64].jobs_open == 1u64
+    assert rows[0u64].awake == rows[0u64].members
+    assert rows[0u64].food == food0 - 2.0
+    assert rows[0u64].line.contains("day 2")
+    assert rows[0u64].line.contains("rota snow")
+    assert rows[0u64].line.contains("door locked")
+    // Table and door grammar agree, row by row.
+    for r in rows {
+        let face = hh_door_face(w, r.household)
+        assert r.bands == face.bands
+        assert r.lamp_lit == face.lamp_lit
+        assert r.bar == face.bar
+        assert r.threshold_clear == face.threshold_clear
+        assert r.wreath == face.wreath
+    }
 }

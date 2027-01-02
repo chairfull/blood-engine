@@ -2755,16 +2755,31 @@ pub fn inv_ground_tris(inv: InvWorld, tile: TerrainTile)
     tris
 }
 
-// ---- animation demo wiring (docs/ANIMATION.md) --------------
-// Player + NPCs run the blend tree from local velocity
-// (speed blend + strafe/back), additive look/aim upper body
-// (NPCs look at the player, player aims with the camera),
-// and terrain foot IK. Near actors evaluate exactly every
-// frame; far NPCs reuse quantised pose-cache buckets.
+// ---- animation wiring (docs/ANIMATION.md) -------------------
+// Player + NPCs run the authored clip set in play: loco
+// blend tree (authored idle/walk/run/strafe/back where the
+// bake has them, derived otherwise) from local velocity,
+// mount clips (authored sit/lie/drive, else procedural
+// pose) driven by pawn pose, dialogue gestures (authored
+// talk/wave/... clips upper-body masked, else procedural
+// layers) driven by barks, reach on mount entry, additive
+// look/aim, terrain foot IK. Near actors evaluate exactly
+// every frame; far NPCs reuse quantised pose-cache buckets
+// unless mounted/gesturing (cache key has no pose/gesture,
+// so those always evaluate exactly).
+//
+// Pose-drop contract: a mounted pawn pos is the seat
+// point; instance placement subtracts pawn_pose_drop once
+// to put the pose origin on the ground under the seat,
+// and the mount clip lowers the hips inside the pose.
+// That subtraction is the seat->ground conversion, not a
+// second lowering: nothing here applies another drop.
+// During the mount crossfade fill() adds back the
+// not-yet-eased share so the body sinks once, smoothly.
 
 pub struct PlayAnim {
     rig: AnimRig
-    clips: Vec<AnimClip>
+    set: AnimClipSet
     prep: JointPrep
     npc_states: Vec<AnimState>
     npc_prev: Vec<V3>
@@ -2774,27 +2789,64 @@ pub struct PlayAnim {
     place_scale: f64
     evals: u64
     cache_uses: u64
+    bark_seen: u64      // world.barks already gestured
+    gesture_starts: u64
+    mount_starts: u64
 }
 
 pub fn play_anim_new(model: GltfModel, npc_count: u64,
     place_scale: f64) -> PlayAnim {
     let rig = anim_rig_new(model)
-    let clips = anim_loco_clips(model, rig, place_scale)
+    let set = anim_clip_set(model, rig, place_scale)
     let states = Vec.new<AnimState>()
     let prev = Vec.new<V3>()
     for _i in 0..npc_count {
-        states.push(anim_state_new(rig, clips.len()))
+        states.push(anim_state_new(rig, set.loco.len()))
         prev.push(v3(0.0, 0.0, 0.0))
     }
     PlayAnim {
-        rig: rig, clips: clips, prep: joint_prep(model),
+        rig: rig, set: set, prep: joint_prep(model),
         npc_states: states, npc_prev: prev,
-        player_state: anim_state_new(rig, clips.len()),
+        player_state: anim_state_new(rig, set.loco.len()),
         player_prev: v3(0.0, 0.0, 0.0),
         cache: anim_cache_new(256u64),
         place_scale: place_scale, evals: 0u64,
-        cache_uses: 0u64,
+        cache_uses: 0u64, bark_seen: 0u64,
+        gesture_starts: 0u64, mount_starts: 0u64,
     }
+}
+
+// Pawn pose -> anim mount pose (POSE_* and ANIM_POSE_*
+// share values 0..3; unmounted is always stand).
+fn play_anim_pawn_pose(pawns: PawnWorld, pawn_id: u64)
+    -> u64 {
+    if pawn_id >= pawns.pawns.len() {
+        return ANIM_POSE_STAND
+    }
+    let p = pawns.pawns[pawn_id]
+    if p.mount == PAWN_NONE { return ANIM_POSE_STAND }
+    p.pose
+}
+
+// Apply a mount pose to one actor; sit/drive entry also
+// reaches for the seat/handle (visible interaction) when
+// no dialogue gesture is already playing. Returns 0 no
+// entry, 1 entry+reach, 2 entry only.
+fn play_anim_apply_pose(mut st: AnimState, anim: PlayAnim,
+    pose_kind: u64) -> u64 {
+    let before = st.mount_pose
+    anim_state_set_pose(mut st, anim.set, anim.rig,
+        pose_kind)
+    if pose_kind != ANIM_POSE_STAND
+        && before == ANIM_POSE_STAND {
+        if st.gesture == GESTURE_NONE
+            && pose_kind != ANIM_POSE_LIE {
+            anim_state_gesture(mut st, GESTURE_REACH)
+            return 1u64
+        }
+        return 2u64
+    }
+    0u64
 }
 
 // Terrain height delta under one foot, model units. Foot
@@ -2827,9 +2879,11 @@ fn play_anim_local_vel(pos: V3, prev: V3, dt: f64,
      vx * fwd_world.x + vz * fwd_world.z)
 }
 
-// One sim tick of animation state for player + NPCs.
+// One sim tick of animation state for player + NPCs:
+// loco blend + mount pose from pawns + bark gestures.
 pub fn play_anim_step(mut anim: PlayAnim,
-    world: NpcWorld, player: Player, tile: TerrainTile) {
+    world: NpcWorld, player: Player, tile: TerrainTile,
+    pawns: PawnWorld) {
     let dt = sim_step_dt()
     let player_pos = v3(player.x, player.y, player.z)
     // Player: pawn-frame facing, aim look, grounded IK.
@@ -2840,9 +2894,24 @@ pub fn play_anim_step(mut anim: PlayAnim,
     let (p_vr, p_vf) = play_anim_local_vel(player_pos,
         anim.player_prev, dt, p_fwd, p_right)
     anim.player_prev = player_pos
-    anim_state_step(mut anim.player_state, anim.clips,
+    // Home pawn pose drives the player body mount clip
+    // (sit/lie/drive); mounted velocity is the cart's, not
+    // legs, so loco input zeroes while seated.
+    let p_pose = play_anim_pawn_pose(pawns, pawns.home)
+    let p_entry = play_anim_apply_pose(
+        mut anim.player_state, anim, p_pose)
+    if p_entry > 0u64 {
+        anim.mount_starts = anim.mount_starts + 1u64
+        if p_entry == 1u64 {
+            anim.gesture_starts
+                = anim.gesture_starts + 1u64
+        }
+    }
+    let p_mounted = p_pose != ANIM_POSE_STAND
+    anim_state_step(mut anim.player_state, anim.set.loco,
         anim.rig, AnimInput {
-            vel_right: p_vr, vel_fwd: p_vf,
+            vel_right: if p_mounted { 0.0 } else { p_vr },
+            vel_fwd: if p_mounted { 0.0 } else { p_vf },
             look_yaw: anim_wrap_pi(
                 player.yaw - player.face_yaw),
             look_pitch: player.pitch, look_w: 0.85,
@@ -2852,8 +2921,11 @@ pub fn play_anim_step(mut anim: PlayAnim,
             ground_r: play_anim_ground(anim, tile,
                 player_pos, p_fwd, p_right,
                 anim.player_state.foot_r),
-            ik_w: if player.grounded { 1.0 } else { 0.15 },
+            ik_w: if p_mounted { 0.0 }
+                else if player.grounded { 1.0 }
+                else { 0.15 },
             dt: dt }, anim.place_scale)
+    anim_state_pose_step(mut anim.player_state, dt)
     // NPCs: model-frame facing, look at the player head
     // inside 14 m, solver only near (far tier is cached).
     for i in 0..world.npcs.len() {
@@ -2882,9 +2954,51 @@ pub fn play_anim_step(mut anim: PlayAnim,
         let state = anim.npc_states[i]
         state.allow_solver = dist < 30.0
         anim.npc_states[i] = state
-        anim_state_step(mut anim.npc_states[i], anim.clips,
-            anim.rig, AnimInput {
-                vel_right: vr, vel_fwd: vf,
+        // Mount clip from the NPC's pawn pose (chair sit,
+        // bed lie, cart drive/passenger); mounted velocity
+        // belongs to the mount, not the legs.
+        // Resting at home lies down (placement carries a
+        // 0.45 rest drop fill() cancels as the lie clip
+        // takes over); pawn mount pose wins over rest.
+        let n_pose = play_anim_pawn_pose(pawns, npc.pawn_id)
+        if n_pose == ANIM_POSE_STAND
+            && npc.state == NPC_REST && !npc.dead
+            && !npc.possessed {
+            n_pose = ANIM_POSE_LIE
+        }
+        let n_entry = play_anim_apply_pose(
+            mut anim.npc_states[i], anim, n_pose)
+        if n_entry > 0u64 {
+            anim.mount_starts = anim.mount_starts + 1u64
+            if n_entry == 1u64 {
+                anim.gesture_starts
+                    = anim.gesture_starts + 1u64
+            }
+        }
+        // Talking/greeting pairs gesture talk hands even
+        // without a bark; leaving the state fades it out
+        // (bark speaker keeps theirs via the bark block).
+        let talking = npc.state == NPC_TALK
+            || npc.state == NPC_GREET
+        if talking
+            && anim.npc_states[i].gesture == GESTURE_NONE {
+            anim_state_gesture(mut anim.npc_states[i],
+                GESTURE_TALK)
+            anim.gesture_starts
+                = anim.gesture_starts + 1u64
+        } else if !talking
+            && anim.npc_states[i].gesture == GESTURE_TALK
+            && !(i == world.bark_idx
+                && world.ticks < world.bark_until) {
+            anim_state_gesture_clear(
+                mut anim.npc_states[i])
+        }
+        let n_mounted = n_pose != ANIM_POSE_STAND
+        anim_state_step(mut anim.npc_states[i],
+            anim.set.loco, anim.rig, AnimInput {
+                vel_right: if n_mounted { 0.0 }
+                    else { vr },
+                vel_fwd: if n_mounted { 0.0 } else { vf },
                 look_yaw: look_yaw, look_pitch: look_pitch,
                 look_w: look_w,
                 ground_l: play_anim_ground(anim, tile,
@@ -2896,12 +3010,47 @@ pub fn play_anim_step(mut anim: PlayAnim,
                 ik_w: if npc.mounted || npc.possessed {
                     0.0 } else { 1.0 },
                 dt: dt }, anim.place_scale)
+        anim_state_pose_step(mut anim.npc_states[i], dt)
+    }
+    // Dialogue gestures from barks: a new bark picks a
+    // gesture from its line (wave/point/shrug/shake/nod/
+    // talk; authored clip if baked, procedural otherwise),
+    // talk hands carry the rest of the bark panel, then
+    // fade out. Seated speakers gesture over the sit clip.
+    if world.barks != anim.bark_seen {
+        anim.bark_seen = world.barks
+        if world.bark_idx < anim.npc_states.len() {
+            let kind = anim_gesture_for_line(
+                world.bark_line, world.barks)
+            anim_state_gesture(
+                mut anim.npc_states[world.bark_idx], kind)
+            anim.gesture_starts
+                = anim.gesture_starts + 1u64
+        }
+    }
+    if world.bark_idx < anim.npc_states.len() {
+        let speaker = anim.npc_states[world.bark_idx]
+        if world.ticks < world.bark_until {
+            if speaker.gesture == GESTURE_NONE {
+                anim_state_gesture(
+                    mut anim.npc_states[world.bark_idx],
+                    GESTURE_TALK)
+                anim.gesture_starts
+                    = anim.gesture_starts + 1u64
+            }
+        } else if speaker.gesture == GESTURE_TALK {
+            anim_state_gesture_clear(
+                mut anim.npc_states[world.bark_idx])
+        }
     }
 }
 
 // Fill instance joint bytes: NPC instances first, player
 // instance last when present. Near = exact eval, far =
-// quantised pose cache.
+// quantised pose cache. Mounted/gesturing actors always
+// evaluate exactly (cache key carries neither), and the
+// mount crossfade adds back the uneased share of the
+// placement pose-drop so the sink happens once.
 pub fn play_anim_fill(mut anim: PlayAnim,
     mut instances: Vec<CrowdInstance>, world: NpcWorld,
     player: Player, has_player: bool) {
@@ -2915,9 +3064,31 @@ pub fn play_anim_fill(mut anim: PlayAnim,
         let dz = npc.pos.z - player.z
         let dist = (dx * dx + dz * dz).sqrt()
         let state = anim.npc_states[i]
-        if dist < 25.0 {
-            anim_state_pose(mut anim.npc_states[i],
-                anim.clips, anim.rig)
+        if state.mount_w > 0.0001
+            && npc.pose_drop > 0.0
+            && state.mount_w < 0.9999 {
+            let e = state.mount_w * state.mount_w
+                * (3.0 - 2.0 * state.mount_w)
+            instances[i].place.m[13u64]
+                = instances[i].place.m[13u64]
+                + npc.pose_drop * (1.0 - e)
+        } else if state.mount_w > 0.0001
+            && npc.pose_drop <= 0.0
+            && npc.state == NPC_REST {
+            // Placement sunk a resting NPC 0.45 (npc.blood);
+            // the lie clip origin is the ground, so cancel
+            // that drop as the clip takes over.
+            let e = state.mount_w * state.mount_w
+                * (3.0 - 2.0 * state.mount_w)
+            instances[i].place.m[13u64]
+                = instances[i].place.m[13u64] + 0.45 * e
+        }
+        let exact = dist < 25.0
+            || state.mount_w > 0.0001
+            || state.gesture != GESTURE_NONE
+        if exact {
+            anim_state_pose_set(mut anim.npc_states[i],
+                anim.set, anim.rig)
             let buf = instances[i].joints.clone()
             let _written = anim_pose_joint_bytes(
                 mut anim.prep, anim.rig,
@@ -2935,8 +3106,8 @@ pub fn play_anim_fill(mut anim: PlayAnim,
                     = anim.cache.bytes[hit.to_u64()].clone()
                 anim.cache_uses = anim.cache_uses + 1u64
             } else {
-                anim_state_pose(mut anim.npc_states[i],
-                    anim.clips, anim.rig)
+                anim_state_pose_set(mut anim.npc_states[i],
+                    anim.set, anim.rig)
                 let buf = Vec.new<u8>()
                 let _written = anim_pose_joint_bytes(
                     mut anim.prep, anim.rig,
@@ -2950,8 +3121,17 @@ pub fn play_anim_fill(mut anim: PlayAnim,
     }
     if has_player && instances.len() > npc_n {
         let at = instances.len() - 1u64
-        anim_state_pose(mut anim.player_state, anim.clips,
-            anim.rig)
+        let pw = anim.player_state.mount_w
+        if pw > 0.0001 && pw < 0.9999 {
+            let e = pw * pw * (3.0 - 2.0 * pw)
+            instances[at].place.m[13u64]
+                = instances[at].place.m[13u64]
+                + pawn_pose_drop(
+                    anim.player_state.mount_pose)
+                * (1.0 - e)
+        }
+        anim_state_pose_set(mut anim.player_state,
+            anim.set, anim.rig)
         let buf = instances[at].joints.clone()
         let _written = anim_pose_joint_bytes(mut anim.prep,
             anim.rig, anim.player_state.pose, mut buf)
@@ -3580,7 +3760,7 @@ pub fn play_loop(mut doc: StampDoc, mut tile: TerrainTile, w: u64,
             combat_step(mut combat, mut world, mut player,
                 mut pawns, tile, boxes)
             pawn_sync_npcs(mut pawns, mut world)
-            play_anim_step(mut anim, world, player, tile)
+            play_anim_step(mut anim, world, player, tile, pawns)
             if pawns.mounts != quest_mounts_seen {
                 quest_mounts_seen = pawns.mounts
                 quest_publish(mut quests, event_new(
@@ -4005,7 +4185,7 @@ pub fn play_loop(mut doc: StampDoc, mut tile: TerrainTile, w: u64,
         frame_total_ms / frames.to_f64() } else { 0.0 }
     let mode = if max_frames > 0u64 {
         "proof(synthetic-input)" } else { "interactive" }
-    out("play exit mode=${mode} frames=${frames} ticks=${player.ticks} pos=(${player.x},${player.z}) yaw=${player.yaw} dist=${player.dist} npcs=${world.npcs.len()} npc-arrivals=${world.arrivals} pawn=${pawn_controlled_name(pawns)} possesses=${pawns.possesses} mounts=${pawns.mounts} dismounts=${pawns.dismounts} npc-mounts=${pawns.npc_mounts} quests-done=${quest_done_count(quests)}/${quests.quests.len()} quest-events=${quests.events.len()} memories=${quests.memories.len()} frame-mean ${mean} ms p50 ${frame_percentile(frame_times, 0.50)} p95 0.95)} p99 0.99)} frame-worst ${frame_worst_ms} present=${gpu.present_label} lights=${light_count} time=${hour} anim-evals=${anim.evals} anim-cache=${anim.cache_uses}/${anim.cache.hits + anim.cache.misses} anim-buckets=${anim.cache.keys.len()} anim-transitions=${play_anim_transitions(anim)} shadow-redraws=${gpu.shadow_redraws} shadow-skips=${gpu.shadow_skips} cluster-assign ${gpu.light_assign_ms} ${gpu_breakdown(gpu)} grass-recentres=${grass_field.recentres} grass-tiles=${grass_field.tiles_placed} grass-upload-bytes=${grass_field.upload_bytes} tree-recentres=${tree_field.recentres} tree-upload-bytes=${tree_field.upload_bytes} clouds=${cloud_tier_label(cloud_tier)} volumetric=${froxel_tier_label(vol_tier)} audio=${audio_out.label} audio-blocks=${audio_out.blocks_written} particles=${particles.pos.len()} crates=${phys.crates.len()} joints=${phys.joints} phys-step ${phys.step_ms} dynres-scale=${dynres.scale} gpu-error=\"${gpu.gpu_error}\" weather=${weather_label(weather.state)} wet=${weather.wetness} puddle=${weather.puddle} snow-cover=${weather.snow_cover} wind=${weather_wind_speed(weather)} strikes=${weather.strikes} thunders=${weather.thunders} shelter-orders=${shelter_orders} precip-alive=${precip.pos.len()} adapter=\"${gpu.adapter_label}\" shots=${combat.shots} hits=${combat.hits} kills=${combat.kills} guard-shots=${combat.guard_shots} ammo=${combat.ammo_mag}/${combat.ammo_reserve} player-health=${combat.player_health} player-deaths=${combat.player_deaths} stealth-spotted=${stealth.spotted_events} stealth-heard=${stealth.heard_events} stealth-flee=${stealth.flee_events} stealth-reports=${stealth.reports_filed} gossip=${quests.gossip_told} chronicle=${quests.chronicle.len()} house-room=${house_room_name(house.player_room)} house-entries=${house.entries} house-transitions=${house.transitions} house-vis-tris=${house_vis_tris} resident=${house_room_name(house.resident_room)} resident-dist=${house.resident_dist} watch-reloads=${watch_reloads} watch-refused=${watch_refused} demo=${demo} demo-won=${demo_won(quests)} collectibles=${demo_collectibles(quests).0}/${demo_collectibles(quests).1}\n")?
+    out("play exit mode=${mode} frames=${frames} ticks=${player.ticks} pos=(${player.x},${player.z}) yaw=${player.yaw} dist=${player.dist} npcs=${world.npcs.len()} npc-arrivals=${world.arrivals} pawn=${pawn_controlled_name(pawns)} possesses=${pawns.possesses} mounts=${pawns.mounts} dismounts=${pawns.dismounts} npc-mounts=${pawns.npc_mounts} quests-done=${quest_done_count(quests)}/${quests.quests.len()} quest-events=${quests.events.len()} memories=${quests.memories.len()} frame-mean ${mean} ms p50 ${frame_percentile(frame_times, 0.50)} p95 0.95)} p99 0.99)} frame-worst ${frame_worst_ms} present=${gpu.present_label} lights=${light_count} time=${hour} anim-evals=${anim.evals} anim-cache=${anim.cache_uses}/${anim.cache.hits + anim.cache.misses} anim-buckets=${anim.cache.keys.len()} anim-transitions=${play_anim_transitions(anim)} anim-authored=${anim.set.authored_mask} anim-gestures=${anim.gesture_starts} anim-mounts=${anim.mount_starts} shadow-redraws=${gpu.shadow_redraws} shadow-skips=${gpu.shadow_skips} cluster-assign ${gpu.light_assign_ms} ${gpu_breakdown(gpu)} grass-recentres=${grass_field.recentres} grass-tiles=${grass_field.tiles_placed} grass-upload-bytes=${grass_field.upload_bytes} tree-recentres=${tree_field.recentres} tree-upload-bytes=${tree_field.upload_bytes} clouds=${cloud_tier_label(cloud_tier)} volumetric=${froxel_tier_label(vol_tier)} audio=${audio_out.label} audio-blocks=${audio_out.blocks_written} particles=${particles.pos.len()} crates=${phys.crates.len()} joints=${phys.joints} phys-step ${phys.step_ms} dynres-scale=${dynres.scale} gpu-error=\"${gpu.gpu_error}\" weather=${weather_label(weather.state)} wet=${weather.wetness} puddle=${weather.puddle} snow-cover=${weather.snow_cover} wind=${weather_wind_speed(weather)} strikes=${weather.strikes} thunders=${weather.thunders} shelter-orders=${shelter_orders} precip-alive=${precip.pos.len()} adapter=\"${gpu.adapter_label}\" shots=${combat.shots} hits=${combat.hits} kills=${combat.kills} guard-shots=${combat.guard_shots} ammo=${combat.ammo_mag}/${combat.ammo_reserve} player-health=${combat.player_health} player-deaths=${combat.player_deaths} stealth-spotted=${stealth.spotted_events} stealth-heard=${stealth.heard_events} stealth-flee=${stealth.flee_events} stealth-reports=${stealth.reports_filed} gossip=${quests.gossip_told} chronicle=${quests.chronicle.len()} house-room=${house_room_name(house.player_room)} house-entries=${house.entries} house-transitions=${house.transitions} house-vis-tris=${house_vis_tris} resident=${house_room_name(house.resident_room)} resident-dist=${house.resident_dist} watch-reloads=${watch_reloads} watch-refused=${watch_refused} demo=${demo} demo-won=${demo_won(quests)} collectibles=${demo_collectibles(quests).0}/${demo_collectibles(quests).1}\n")?
     out(prof_report(prof))?
     audio_close(mut audio_out)
     gpu_play_close(move gpu)
@@ -4294,4 +4474,82 @@ test "vehicle passenger brake and boom in play" {
     pawn_sync_npcs(mut pawns, mut world)
     assert play_npc_stand_now(mut pawns, mut world, tile)
     assert pawns.pawns[cart].passenger == PAWN_NONE
+}
+
+test "play anim authored sit talk and drop once" {
+    let doc = stamp_doc_parse(move std.bytes.of_str(
+        "seed 1\nsize 400\nwater -10\npad 5 20 0 0 4 -40 -40 40 -40 40 40 -40 40\n"))
+    let tile = terrain_bake(doc, 65u64)
+    let player = play_spawn(doc)
+    let grid = nav_grid_new(100u64, 100u64, 4.0,
+        -200.0, -200.0)
+    let world = npc_world_new(move grid, 2u64, 42u64,
+        v3(player.x, 0.0, player.z))
+    let pawns = pawn_demo_world(player, tile)
+    pawn_sync_npcs(mut pawns, mut world)
+    // Authored talk clip in the bake; sit falls back to
+    // the procedural mount clip (mask talk bit only).
+    let model = anim_demo_model()
+    model.clips.push(GltfClip { name: "Talk_Loop",
+        duration: 1.0, channels: model.channels.clone() })
+    let anim = play_anim_new(model, world.npcs.len(), 1.0)
+    assert anim.set.authored_mask == 64u64
+    // Seat a companion through the real pawn verb, then
+    // step anim: mount clip crossfades in, reach fires.
+    let idx = play_npc_sit_now(mut pawns, mut world, tile)
+    assert idx != PAWN_NONE
+    pawn_sync_npcs(mut pawns, mut world)
+    assert world.npcs[idx].mounted
+    assert world.npcs[idx].pose_drop > 0.0
+    for _i in 0..90u64 {
+        play_anim_step(mut anim, world, player, tile,
+            pawns)
+    }
+    assert anim.mount_starts == 1u64
+    assert anim.npc_states[idx].mount_pose
+        == ANIM_POSE_SIT
+    assert anim.npc_states[idx].mount_w > 0.99
+    // Bark from the seated NPC: gesture starts over sit.
+    world.barks = world.barks + 1u64
+    world.bark_idx = idx
+    world.bark_line = "Morning. Nice town, this."
+    world.bark_until = world.ticks + 300u64
+    for _i in 0..20u64 {
+        play_anim_step(mut anim, world, player, tile,
+            pawns)
+    }
+    assert anim.gesture_starts >= 2u64
+    assert anim.npc_states[idx].gesture != GESTURE_NONE
+    // Fill far away: seated+gesturing bypasses the pose
+    // cache (exact eval), joints written, and placement
+    // keeps exactly the one seat->ground drop at full
+    // mount weight (no compensation, no double drop).
+    let far = player
+    far.x = world.npcs[idx].pos.x + 100.0
+    far.z = world.npcs[idx].pos.z + 100.0
+    let instances = Vec.new<CrowdInstance>()
+    for i in 0..world.npcs.len() {
+        let place = mat_identity()
+        place.m[13u64] = world.npcs[i].pos.y
+            - world.npcs[i].pose_drop
+        instances.push(CrowdInstance { place: place,
+            phase: 0.0, face: Vec.new<f64>(),
+            joints: Vec.new<u8>() })
+    }
+    let evals_before = anim.evals
+    let cache_before = anim.cache_uses
+    play_anim_fill(mut anim, mut instances, world, far,
+        false)
+    assert anim.evals > evals_before
+    assert anim.cache_uses == cache_before
+    assert instances[idx].joints.len() > 0u64
+    assert (instances[idx].place.m[13u64]
+        - (world.npcs[idx].pos.y
+            - world.npcs[idx].pose_drop)).abs() < 0.000001
+    // Pose itself is seated: hips lowered, knees forward.
+    let (pos, _w) = anim_fk_new(anim.rig,
+        anim.npc_states[idx].pose)
+    assert pos[anim.rig.hips].y < 0.7
+    assert pos[anim.rig.knee_l].z
+        > pos[anim.rig.hips].z + 0.2
 }

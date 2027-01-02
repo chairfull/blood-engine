@@ -90,5 +90,16 @@ Fancy mountains keep ridged silhouettes via detail-normal shading and
 impostor cards for hero peaks. Altitude (blimp) just shifts ring radii;
 draw cost stays constant.
 
-Splat blending: smoothstep-fade material transitions (user note Dec 31,
-edges currently sharp); verify in game.
+Splat blending (Jan 2): `splat_weights` in `src/terrain.blood` —
+grass/dirt/rock/sand/snow/forest-floor weights from height, slope,
+authored biome, seeded moisture (`terrain_moisture`) and road
+shoulder wear; every rule a smoothstep band, weights normalised.
+Road/water stay separate masks. `terrain_splat_bake` is the flat
+`n*n*6` side bake (TerrainTile shape unchanged), 
+`terrain_splat_sample` bilinear. CPU vertex colour already blends
+via `splat_color` (moisture approximated from height there).
+GPU consumption TODO (gpu.blood untouched): upload bake as two
+RGBA textures (grass/dirt/rock/sand, snow/forest/road/water) or a
+6-layer array, bilinear-sample in terrain fragment shader, blend
+per-layer albedo/roughness, road colour over by road mask, water
+mask to shore foam. Verify in game.

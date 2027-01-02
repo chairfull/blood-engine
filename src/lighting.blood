@@ -201,6 +201,15 @@ pub struct Lighting {
     cloud_coverage: f64 // cloud slab coverage 0..1
     wind: V3           // instantaneous wind m/s (gusts incl.)
     flash: f64         // lightning flash envelope
+    // HDR post (docs/VOLUMETRIC.md): exposure multiplies
+    // linear HDR before ACES in the froxel composite;
+    // hdr_post = scene target is Rgba16Float and the main
+    // shader skips its in-shader ACES. Default off: the
+    // LDR path is byte-identical. gpu.blood sets hdr_post
+    // per frame from CANNIBAL_HDR + volumetric tier (play
+    // rebuilds Lighting, so the flag cannot live only here).
+    exposure: f64
+    hdr_post: bool
 }
 
 pub fn lighting_default() -> Lighting {
@@ -221,6 +230,7 @@ pub fn lighting_at_hour(hour: f64, move lights: Vec<Light>,
         wetness: 0.0, puddle: 0.0, snow_cover: 0.0,
         fog_density: 0.014, cloud_coverage: 0.45,
         wind: v3(2.4, 0.0, 1.2), flash: 0.0,
+        exposure: 1.0, hdr_post: false,
     }
     lighting_set_hour(mut l, hour)
     l
@@ -247,22 +257,29 @@ pub fn lighting_set_hour(mut l: Lighting, hour: f64) {
     let azim = lerpf(1.5, -1.5, t)
     let sun_up = elev.sin()
     l.day_factor = clampf(sun_up * 1.7, 0.0, 1.0)
-    if sun_up > 0.02 {
-        l.sun_dir = vnorm(v3(azim.sin() * elev.cos(),
-            sun_up, azim.cos() * elev.cos()))
-        // Warm low sun -> neutral noon, radiance ~2.75 noon
-        // (the pre-lighting studio key, docs/PBR.md).
-        let warm = clampf(1.0 - sun_up * 1.8, 0.0, 1.0)
-        let scale = 0.35 + 0.65 * clampf(sun_up * 2.2, 0.0, 1.0)
-        l.sun_color = cscale(clerp(col(1.0, 0.55, 0.28),
-            col(0.98, 1.0, 1.02), 1.0 - warm), 2.75 * scale)
-    } else {
-        // Moon: opposite azimuth, 24deg up, dim blue.
-        let maz = azim + 3.14159265
-        l.sun_dir = vnorm(v3(maz.sin() * 0.91, 0.41,
-            maz.cos() * 0.91))
-        l.sun_color = col(0.16, 0.20, 0.30)
-    }
+    // Sun/moon blend, never a branch: the old sun_up>0.02
+    // switch popped sun colour (0.96,0.53,0.27)->moon
+    // (0.16,0.20,0.30) and mirrored direction in one frame
+    // at dawn/dusk (door/table dawn refresh must be smooth).
+    // Blend over sun_up -0.05..0.18; direction nlerp keeps
+    // y >= ~0.18 so cascades stay well-formed throughout.
+    let warm = clampf(1.0 - sun_up * 1.8, 0.0, 1.0)
+    let scale = 0.35 + 0.65 * clampf(sun_up * 2.2, 0.0, 1.0)
+    let sun_col = cscale(clerp(col(1.0, 0.55, 0.28),
+        col(0.98, 1.0, 1.02), 1.0 - warm), 2.75 * scale)
+    let sun_d = vnorm(v3(azim.sin() * elev.cos(),
+        sun_up, azim.cos() * elev.cos()))
+    // Moon: sun-path azimuth, 24deg up, dim blue. (Was
+    // opposite azimuth: nlerp then swung shadow direction
+    // ~180deg through twilight; same-path keeps dawn/dusk
+    // direction continuous, phase is not modelled.)
+    let moon_d = vnorm(v3(azim.sin() * 0.91, 0.41,
+        azim.cos() * 0.91))
+    let bt = clampf((sun_up + 0.05) / 0.23, 0.0, 1.0)
+    let bw = bt * bt * (3.0 - 2.0 * bt)
+    l.sun_dir = vnorm(vadd(vscale(moon_d, 1.0 - bw),
+        vscale(sun_d, bw)))
+    l.sun_color = clerp(col(0.16, 0.20, 0.30), sun_col, bw)
     // Sky keyframes by sun elevation: night / dawn / day.
     let dawn = clampf(1.0 - (sun_up - 0.08).abs() * 6.0,
         0.0, 1.0)
@@ -346,6 +363,7 @@ pub fn lighting_at_zones(base: Lighting,
         fog_density: base.fog_density,
         cloud_coverage: base.cloud_coverage,
         wind: base.wind, flash: base.flash,
+        exposure: base.exposure, hdr_post: base.hdr_post,
     }
     let total: f64 = 0.0
     let sun = v3(0.0, 0.0, 0.0)
@@ -414,6 +432,176 @@ test "lighting zones blend local day night" {
     let night_side = lighting_at_zones(base, ring,
         v3(-400.0, 0.0, 0.0))
     assert noon_side.day_factor > night_side.day_factor + 0.4
+}
+
+
+// ---- GI irradiance probes --------------------------------------
+// CPU-baked probe grid replacing the one-probe sky-average
+// ambient where the grid covers (gpu.blood samples it in
+// the vertex shader, trilinear, edge-faded back to the
+// sky ambient). Bake = sky ambient x height visibility +
+// sun ground-bounce + clustered-light bounce (same
+// attenuation/spot/area mirrors as the surface shader).
+// No occlusion/geometry term yet: interiors get outdoor
+// sky through walls, same leak clustered lights have.
+// Rebake on time/light/centre change only (probe_needs_
+// rebake); a zeroed GPU buffer reads strength 0 and the
+// shader falls back to sky ambient, never black.
+pub const PROBE_NX: u64 = 16
+pub const PROBE_NY: u64 = 4
+pub const PROBE_NZ: u64 = 16
+pub const PROBE_COUNT: u64 = 1024 // 16*4*16
+pub const PROBE_SPACING_X: f64 = 8.0
+pub const PROBE_SPACING_Y: f64 = 4.0
+pub const PROBE_SPACING_Z: f64 = 8.0
+pub const PROBE_STRENGTH: f64 = 0.85
+// GPU packing: 2 header vec4 + PROBE_COUNT vec4.
+pub const PROBE_BUFFER_BYTES: u64 = 16416
+
+pub struct ProbeGrid {
+    origin: V3 // probe (0,0,0) world position
+    probes: Vec<Col> // (iz*NY + iy)*NX + ix
+    hour: f64 // baked hour, -1 = never baked
+    lights_sig: u64
+}
+
+pub fn probe_grid_empty() -> ProbeGrid {
+    ProbeGrid { origin: v3(0.0, 0.0, 0.0),
+        probes: Vec.new<Col>(), hour: -1.0, lights_sig: 0u64 }
+}
+
+// Grid origin for a centre, snapped to spacing so walking
+// does not swim the grid (rebake only per cell crossed).
+pub fn probe_origin(centre: V3) -> V3 {
+    let sx = (centre.x / PROBE_SPACING_X).floor()
+        * PROBE_SPACING_X
+    let sy = (centre.y / PROBE_SPACING_Y).floor()
+        * PROBE_SPACING_Y
+    let sz = (centre.z / PROBE_SPACING_Z).floor()
+        * PROBE_SPACING_Z
+    v3(sx - (PROBE_NX - 1u64).to_f64() * 0.5
+            * PROBE_SPACING_X,
+        sy - (PROBE_NY - 1u64).to_f64() * 0.5
+            * PROBE_SPACING_Y,
+        sz - (PROBE_NZ - 1u64).to_f64() * 0.5
+            * PROBE_SPACING_Z)
+}
+
+pub fn probe_bake(lighting: Lighting, centre: V3)
+    -> ProbeGrid {
+    let origin = probe_origin(centre)
+    let probes = Vec.new<Col>()
+    for iz in 0..PROBE_NZ {
+        for iy in 0..PROBE_NY {
+            for ix in 0..PROBE_NX {
+                let p = v3(
+                    origin.x + ix.to_f64() * PROBE_SPACING_X,
+                    origin.y + iy.to_f64() * PROBE_SPACING_Y,
+                    origin.z + iz.to_f64() * PROBE_SPACING_Z)
+                let hfrac = iy.to_f64()
+                    / (PROBE_NY - 1u64).to_f64()
+                // Sky visibility grows with height; sun
+                // ground-bounce is strongest low.
+                let irr = cscale(lighting.ambient,
+                    0.72 + 0.43 * hfrac)
+                let bounce = lighting.day_factor
+                    * clampf(lighting.sun_dir.y, 0.0, 1.0)
+                    * 0.035 * (1.0 - hfrac * 0.6)
+                irr = cadd(irr,
+                    cscale(lighting.sun_color, bounce))
+                for light in lighting.lights {
+                    let dist = vlen(vsub(p, light.pos))
+                    if dist >= light.radius { continue }
+                    let factor = 1.0
+                    if light.kind == LIGHT_SPOT {
+                        factor = spot_factor(light, p)
+                    } else if light.kind == LIGHT_AREA {
+                        let (f, _c) = area_light_factor(
+                            light, p, 0.9)
+                        factor = f / 3.14159265
+                    }
+                    if factor <= 0.0 { continue }
+                    // Bounce is a fraction of direct: 0.08
+                    // (nearest probe can be 4 m from a
+                    // torch at 8 m spacing) keeps a torch
+                    // pool visible at night.
+                    irr = cadd(irr, cscale(light.color,
+                        light.intensity * factor
+                        * light_attenuation(dist,
+                            light.radius) * 0.08))
+                }
+                probes.push(col(
+                    clampf(irr.r, 0.0, 2.0),
+                    clampf(irr.g, 0.0, 2.0),
+                    clampf(irr.b, 0.0, 2.0)))
+            }
+        }
+    }
+    ProbeGrid { origin: origin, probes: probes,
+        hour: lighting.hour,
+        lights_sig: lighting_lights_sig(lighting.lights) }
+}
+
+fn probe_at(grid: ProbeGrid, ix: u64, iy: u64, iz: u64)
+    -> Col {
+    grid.probes[(iz * PROBE_NY + iy) * PROBE_NX + ix]
+}
+
+// Trilinear sample, edge-faded to fallback over the outer
+// cell (mirror of gpu.blood gi_ambient). Outside = fallback.
+pub fn probe_sample(grid: ProbeGrid, pos: V3,
+    fallback: Col) -> Col {
+    if grid.probes.len() != PROBE_COUNT { return fallback }
+    let fx = (pos.x - grid.origin.x) / PROBE_SPACING_X
+    let fy = (pos.y - grid.origin.y) / PROBE_SPACING_Y
+    let fz = (pos.z - grid.origin.z) / PROBE_SPACING_Z
+    let mx = (PROBE_NX - 1u64).to_f64()
+    let my = (PROBE_NY - 1u64).to_f64()
+    let mz = (PROBE_NZ - 1u64).to_f64()
+    if fx < 0.0 || fy < 0.0 || fz < 0.0
+        || fx > mx || fy > my || fz > mz {
+        return fallback
+    }
+    let x0 = std.num.min(fx.floor().to_u64(), PROBE_NX - 2u64)
+    let y0 = std.num.min(fy.floor().to_u64(), PROBE_NY - 2u64)
+    let z0 = std.num.min(fz.floor().to_u64(), PROBE_NZ - 2u64)
+    let tx = clampf(fx - x0.to_f64(), 0.0, 1.0)
+    let ty = clampf(fy - y0.to_f64(), 0.0, 1.0)
+    let tz = clampf(fz - z0.to_f64(), 0.0, 1.0)
+    let c00 = clerp(probe_at(grid, x0, y0, z0),
+        probe_at(grid, x0 + 1u64, y0, z0), tx)
+    let c10 = clerp(probe_at(grid, x0, y0 + 1u64, z0),
+        probe_at(grid, x0 + 1u64, y0 + 1u64, z0), tx)
+    let c01 = clerp(probe_at(grid, x0, y0, z0 + 1u64),
+        probe_at(grid, x0 + 1u64, y0, z0 + 1u64), tx)
+    let c11 = clerp(probe_at(grid, x0, y0 + 1u64,
+        z0 + 1u64),
+        probe_at(grid, x0 + 1u64, y0 + 1u64, z0 + 1u64), tx)
+    let sampled = clerp(clerp(c00, c10, ty),
+        clerp(c01, c11, ty), tz)
+    let fade = clampf(fx * 2.0, 0.0, 1.0)
+        * clampf((mx - fx) * 2.0, 0.0, 1.0)
+        * clampf(fy * 2.0, 0.0, 1.0)
+        * clampf((my - fy) * 2.0, 0.0, 1.0)
+        * clampf(fz * 2.0, 0.0, 1.0)
+        * clampf((mz - fz) * 2.0, 0.0, 1.0)
+    clerp(fallback, sampled, PROBE_STRENGTH * fade)
+}
+
+// Rebake when time moved (dawn refresh), lights changed,
+// or the snapped centre crossed a cell. Hour delta wraps.
+pub fn probe_needs_rebake(grid: ProbeGrid,
+    lighting: Lighting, centre: V3) -> bool {
+    if grid.probes.len() != PROBE_COUNT { return true }
+    let dh = (lighting.hour - grid.hour).abs()
+    if std.num.min(dh, 24.0 - dh) > 0.02 { return true }
+    if grid.lights_sig
+        != lighting_lights_sig(lighting.lights) {
+        return true
+    }
+    let o = probe_origin(centre)
+    o.x != grid.origin.x || o.y != grid.origin.y
+        || o.z != grid.origin.z
 }
 
 // ---- cascades --------------------------------------------------
@@ -1401,4 +1589,87 @@ test "shadow quality tiers cover far and fade, no hard cut" {
     lighting_set_shadow_tier(mut l, SHADOW_TIER_HIGH)
     assert l.shadow_far == 320.0
     assert l.shadow_tier == SHADOW_TIER_HIGH
+}
+
+test "gi probes bake sample rebake" {
+    assert PROBE_COUNT == PROBE_NX * PROBE_NY * PROBE_NZ
+    assert PROBE_BUFFER_BYTES == (PROBE_COUNT + 2u64) * 16u64
+    let noon = lighting_at_hour(12.0, Vec.new<Light>(), 140.0)
+    assert noon.exposure == 1.0 && !noon.hdr_post
+    let grid = probe_bake(noon, v3(0.0, 2.0, 0.0))
+    assert grid.probes.len() == PROBE_COUNT
+    // Centre sample near sky ambient (same magnitude, no
+    // look jump), higher probe brighter (sky visibility).
+    let mid = probe_sample(grid, v3(0.0, 0.0, 0.0),
+        noon.ambient)
+    assert mid.r > noon.ambient.r * 0.7
+    assert mid.r < noon.ambient.r * 1.6
+    let high = probe_sample(grid, v3(0.0, 4.0, 0.0),
+        noon.ambient)
+    assert high.r > mid.r
+    // Outside grid / empty grid = fallback exactly.
+    let fb = col(0.1, 0.2, 0.3)
+    let out = probe_sample(grid, v3(500.0, 2.0, 0.0), fb)
+    assert out.r == fb.r && out.g == fb.g
+    let empty = probe_sample(probe_grid_empty(),
+        v3(0.0, 0.0, 0.0), fb)
+    assert empty.r == fb.r
+    // Night torch: probe near light >> far probe.
+    let lights = Vec.new<Light>()
+    lights.push(light_point(v3(0.0, 2.3, 0.0),
+        col(1.0, 0.62, 0.30), 19.0, 13.0))
+    let night = lighting_at_hour(0.0, lights, 140.0)
+    let ng = probe_bake(night, v3(0.0, 2.0, 0.0))
+    let near = probe_sample(ng, v3(0.0, 2.0, 0.0),
+        night.ambient)
+    let far = probe_sample(ng, v3(40.0, 2.0, 0.0),
+        night.ambient)
+    assert near.r > far.r * 2.0
+    assert near.r > night.ambient.r * 2.0
+    // Trilinear midpoint lies between its neighbours.
+    let a = probe_sample(ng, v3(-8.0, 2.0, 0.0),
+        night.ambient)
+    let b = probe_sample(ng, v3(0.0, 2.0, 0.0),
+        night.ambient)
+    let m = probe_sample(ng, v3(-4.0, 2.0, 0.0),
+        night.ambient)
+    assert m.r >= std.num.min(a.r, b.r) - 0.000001
+    assert m.r <= std.num.max(a.r, b.r) + 0.000001
+    // Rebake triggers: same state no, hour/light/centre yes.
+    assert !probe_needs_rebake(ng, night, v3(1.0, 2.0, 1.0))
+    let dawn = lighting_at_hour(6.5, night.lights.clone(),
+        140.0)
+    assert probe_needs_rebake(ng, dawn, v3(0.0, 2.0, 0.0))
+    assert probe_needs_rebake(ng, night, v3(40.0, 2.0, 0.0))
+    assert probe_needs_rebake(probe_grid_empty(), night,
+        v3(0.0, 2.0, 0.0))
+}
+
+test "dawn dusk lighting transition is smooth" {
+    // No one-step pop across sunrise/sunset (the old
+    // sun/moon branch): colour, ambient and direction all
+    // move in small steps; sun stays above cascade floor.
+    for start in [5.6f64, 17.6] {
+        let prev = lighting_at_hour(start, Vec.new<Light>(),
+            140.0)
+        for i in 1..17u64 {
+            let h = start + i.to_f64() * 0.05
+            let cur = lighting_at_hour(h, Vec.new<Light>(),
+                140.0)
+            assert (cur.sun_color.r - prev.sun_color.r)
+                .abs() < 0.12
+            assert (cur.sun_color.b - prev.sun_color.b)
+                .abs() < 0.12
+            assert (cur.ambient.r - prev.ambient.r)
+                .abs() < 0.05
+            assert vdot(cur.sun_dir, prev.sun_dir) > 0.98
+            assert cur.sun_dir.y > 0.08
+            prev = cur
+        }
+    }
+    // Endpoints unchanged: night moon, dawn warm sun.
+    let night = lighting_at_hour(0.0, Vec.new<Light>(), 140.0)
+    assert night.sun_color.r == 0.16
+    let dawn = lighting_at_hour(6.6, Vec.new<Light>(), 140.0)
+    assert dawn.sun_color.r > dawn.sun_color.b * 1.5
 }

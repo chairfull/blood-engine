@@ -232,6 +232,71 @@ pub fn memory_opinion(w: QuestWorld, owner: u64, who: u64)
     clampf(total * 60.0, -100.0, 100.0)
 }
 
+// ---- Opinion recompute after load ---------------------------
+// Opinions are never serialized. The save document carries
+// per-person memories (SaveMemory: person/kind/who/tick/
+// salience, npc MEM_* kinds); on load this hook rebuilds
+// the actor-memory store from them deterministically --
+// same document, same memories, same memory_opinion --
+// replacing whatever stale memories the live world held.
+// Serialized relationship standing (rel_player) is a
+// separate deeds ledger and never feeds opinion.
+// Mapping npc MEM_* -> registry event kind (valence and
+// decay come from event_type_info, not the save file).
+fn npc_mem_event_kind(kind: u64) -> u64 {
+    match kind {
+        1u64 => EV_NPC_GREETED,     // greeted
+        4u64 => EV_NPC_GREETED,     // talked
+        5u64 => EV_STEALTH_SUSPICIOUS, // warned
+        6u64 => EV_HARM,            // shot
+        7u64 => EV_STEALTH_SPOTTED, // spotted
+        8u64 => EV_CRIME_WITNESSED, // witnessed crime
+        9u64 => EV_NOISE_HEARD,     // heard noise
+        10u64 => EV_CRIME_REPORTED, // reported crime
+        11u64 => EV_SURRENDERED,    // saw surrender
+        12u64 => EV_ACTOR_DOWNED,   // saw downed
+        _ => EV_CUSTOM,             // saw running/air: neutral
+    }
+}
+
+pub fn memory_rebuild_from_save(mut w: QuestWorld,
+    saved: Vec<SaveMemory>, tick: u64) -> u64 {
+    w.tick = tick
+    w.memories = Vec.new<Memory>()
+    memory_merge_npc_save(mut w, saved, tick)
+}
+
+// Append npc MEM_* memories not already present (v2 saves
+// also carry actor memories; both sources must survive).
+pub fn memory_merge_npc_save(mut w: QuestWorld,
+    saved: Vec<SaveMemory>, tick: u64) -> u64 {
+    let stored: u64 = 0
+    for i in 0..saved.len() {
+        let m = saved[i].clone()
+        let kind = npc_mem_event_kind(m.kind)
+        let info = event_type_info(kind)
+        // Salience decayed to load tick with the npc
+        // half-life (~6 game hours), so an old memory
+        // does not return at full strength.
+        let age_s = if tick > m.tick {
+            (tick - m.tick).to_f64() / 60.0 } else { 0.0 }
+        let sal = clampf(m.salience
+            * (-age_s * 0.002).exp(), 0.0, 1.0)
+        let ev = GameEvent {
+            kind: kind, name: "", actor: m.who,
+            target: PAWN_NONE, place: "",
+            pos: v3(0.0, 0.0, 0.0), tick: tick, value: 0.0 }
+        // Deterministic ids far above chronicle ids, so
+        // gossip dedupe never collides with live events.
+        if actor_memory_store(mut w, m.person, ev, sal,
+            1000000u64 + i, PAWN_NONE, 0u64, 1.0,
+            info.valence, m.tick) {
+            stored = stored + 1u64
+        }
+    }
+    stored
+}
+
 // Bark from the strongest memory only. No memory -> "" (the
 // caller stays silent; there is no canned fallback line).
 pub fn memory_bark(w: QuestWorld, owner: u64) -> str {
@@ -965,4 +1030,121 @@ test "door face decode sweep" {
             assert st == status
         }
     }
+}
+
+// Probe: each gossip hop mutates deterministically --
+// confidence falls, valence exaggerates, salience
+// dilutes, place drops at hop 2, and the chain stops
+// at GOSSIP_MAX_HOPS.
+test "gossip mutation" {
+    let w = quest_world_new()
+    w.player_actor = 1u64
+    w.witnesses.push(Witness { owner: 2u64,
+        pos: v3(1.0, 0.0, 0.0), radius: 30.0 })
+    quest_publish(mut w, event_new(EV_ITEM_TAKEN, 1u64, "parcel",
+        "pad", v3(0.0, 0.0, 0.0), 0u64))
+    assert memory_count_owner(w, 2u64) == 1u64
+    // Chain 2 -> 3 -> 4 -> 5 -> 6, one listener in radius
+    // at a time (teller stays, others far away).
+    let contacts = Vec.new<Witness>()
+    for owner in 2..8u64 {
+        contacts.push(Witness { owner: owner,
+            pos: v3(owner.to_f64() * 100.0, 0.0, 0.0),
+            radius: 4.0 })
+    }
+    contacts[0u64].pos = v3(0.0, 0.0, 0.0)
+    let confs = Vec.new<f64>()
+    let valences = Vec.new<f64>()
+    confs.push(1.0)
+    valences.push(event_type_info(EV_ITEM_TAKEN).valence)
+    for hop in 1..6u64 {
+        // Listener next to the current teller; every
+        // earlier owner walks far away.
+        for i in 0..contacts.len() {
+            contacts[i].pos = v3(1000.0 + i.to_f64() * 100.0,
+                0.0, 0.0)
+        }
+        contacts[hop - 1u64].pos = v3(0.0, 0.0, 0.0)
+        contacts[hop].pos = v3(2.0, 0.0, 0.0)
+        w.tick = w.tick + GOSSIP_RETELL_DELAY + 1u64
+        let told = memory_gossip_step(mut w, contacts.clone())
+        if hop <= GOSSIP_MAX_HOPS {
+            assert told == 1u64
+            let idx = memory_strongest(w, hop + 2u64)
+            assert idx < w.memories.len()
+            let m = w.memories[idx].clone()
+            assert m.hops == hop
+            confs.push(m.confidence)
+            valences.push(m.valence)
+            if hop >= 2u64 { assert m.place == "" }
+        } else {
+            // Hop cap: nobody retells past it.
+            assert told == 0u64
+            assert memory_count_owner(w, 7u64) == 0u64
+        }
+    }
+    for i in 1..confs.len() {
+        assert confs[i] < confs[i - 1u64]
+        assert valences[i] <= valences[i - 1u64]
+    }
+    assert valences[valences.len() - 1u64] < valences[0u64]
+    // Opinion follows the mutated hearsay, weaker by
+    // hop 3 than at hop 1 despite exaggerated valence.
+    assert memory_opinion(w, 3u64, 1u64) < 0.0
+    assert memory_opinion(w, 5u64, 1u64)
+        > memory_opinion(w, 3u64, 1u64)
+}
+
+// Opinion recompute: save -> parse -> apply rebuilds
+// memories from the document; opinion is recomputed,
+// identical across two loads, and immune to a stale
+// serialized rel_player or junk live memories.
+test "memory opinion recompute after load" {
+    let stamp = stamp_doc_parse(move std.bytes.of_str(
+        "seed 1\nsize 400\nwater -10\npad 5 20 0 0 4 -40 -40 40 -40 40 40 -40 40\n"))
+    let player = play_spawn(stamp)
+    let grid = nav_grid_new(100u64, 100u64, 4.0, -200.0,
+        -200.0)
+    let world = npc_world_new(move grid, 6u64, 42u64,
+        v3(0.0, 0.0, 0.0))
+    world.ticks = 7200u64
+    npc_memory_record(mut world, 0u64, MEM_WITNESSED_CRIME,
+        0u64, 0.9)
+    npc_memory_record(mut world, 0u64, MEM_TALKED, 0u64,
+        0.8)
+    npc_rel_adjust(mut world, 0u64, 50.0)
+    let quests = quest_world_new()
+    let doc = save_capture(player, world, quests)
+    // Poison the serialized standing: opinion must not
+    // read it.
+    doc.persons[0u64].rel_player = 99.0
+    let text = save_serialize(doc)
+    assert !text.contains("opinion")
+    let opinions = Vec.new<f64>()
+    for _load in 0..2u64 {
+        let parsed = save_parse(text.clone())
+        assert parsed.checksum_ok
+        let player2 = play_spawn(stamp)
+        let grid2 = nav_grid_new(100u64, 100u64, 4.0,
+            -200.0, -200.0)
+        let world2 = npc_world_new(move grid2, 6u64, 99u64,
+            v3(0.0, 0.0, 0.0))
+        let quests2 = quest_world_new()
+        // Junk live memory: a glowing stale opinion that
+        // the load must replace, not keep.
+        quests2.tick = 7200u64
+        let junk = event_new(EV_CELEBRATION, 0u64, "bell",
+            "pad", v3(0.0, 0.0, 0.0), 7200u64)
+        actor_memory_store(mut quests2, 0u64, junk, 1.0,
+            5u64, PAWN_NONE, 0u64, 1.0, 1.0, 7200u64)
+        assert memory_opinion(quests2, 0u64, 0u64) > 0.0
+        save_apply(parsed, mut player2, mut world2,
+            mut quests2)
+        assert quests2.tick == 7200u64
+        opinions.push(memory_opinion(quests2, 0u64, 0u64))
+    }
+    // Witnessed crime (-1.0 x ~0.9) outweighs talk
+    // (+0.4 x ~0.8): net strongly negative, deterministic.
+    assert opinions[0u64] < -20.0
+    assert opinions[0u64] == opinions[1u64]
 }

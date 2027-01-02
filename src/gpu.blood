@@ -56,10 +56,11 @@ pub const DYN_TRI_VERTEX_SIZE: u64 = 40
 // is 4 storage buffers in the vertex stage, we use 2).
 pub const GPU_GROUP0_BINDINGS: u64 = 11
 // Bind group 1: cascade shadow depth array + comparison
-// sampler. Group 2: clustered lights + froxel lists, both
-// read-only storage buffers (fragment stage).
+// sampler. Group 2: clustered lights + froxel lists
+// (fragment storage) + GI probe grid (vertex+fragment
+// storage, lighting.blood probe_bake).
 pub const GPU_GROUP1_BINDINGS: u64 = 2
-pub const GPU_GROUP2_BINDINGS: u64 = 2
+pub const GPU_GROUP2_BINDINGS: u64 = 3
 pub const DYN_TRI_INDEX_SIZE: u64 = 4
 pub const DYN_TRI_MAX: u64 = 4096
 const SHADOW_SIZE: u32 = 2048
@@ -725,7 +726,11 @@ fn globals_bytes_eye(scene: SceneDraw, w: u64, h: u64,
     gpu_push_f32(mut out, light.day_factor)
     gpu_push_f32(mut out, light.fog_density)
     gpu_push_f32(mut out, scene.outfit.to_f64())
-    gpu_push_f32(mut out, 1.0)
+    // params2.y env strength; sign = HDR post (negative:
+    // shader tonemap() passes linear through, froxel
+    // composite does ACES+exposure). Globals stays 512 B.
+    gpu_push_f32(mut out,
+        if light.hdr_post { -1.0 } else { 1.0 })
     gpu_push_f32(mut out, w.to_f64())
     gpu_push_f32(mut out, h.to_f64())
     gpu_push_f32(mut out, light.sun_dir.x)
@@ -883,9 +888,32 @@ fn cluster_key(eye: V3, target: V3, w: u64, h: u64,
     hash
 }
 
+// GI probe packing: header vec4 origin+spacing_x, vec4
+// spacing_y/z+strength+0, then PROBE_COUNT irradiance
+// vec4s. Empty grid packs strength 0 (shader falls back
+// to sky ambient -- a missed upload can never go black).
+fn probe_bytes(grid: ProbeGrid) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(
+        PROBE_BUFFER_BYTES)
+    let strength = if grid.probes.len() == PROBE_COUNT {
+        PROBE_STRENGTH } else { 0.0 }
+    for v in [grid.origin.x, grid.origin.y, grid.origin.z,
+        PROBE_SPACING_X, PROBE_SPACING_Y, PROBE_SPACING_Z,
+        strength, 0.0] {
+        gpu_push_f32(mut out, v)
+    }
+    for i in 0..PROBE_COUNT {
+        let c = if i < grid.probes.len() {
+            grid.probes[i] } else { col(0.0, 0.0, 0.0) }
+        push_col4(mut out, c, 1.0)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
 fn lighting_group_layout(device: bgpu.Device)
     -> bgpu.BindGroupLayout needs { bgpu.Gpu, std.Log } {
     let fragment_stage = bgpu_types.ShaderStages.FRAGMENT
+    let vertex_stage = bgpu_types.ShaderStages.VERTEX
     device.create_bind_group_layout(entries: [
         bgpu_types.BindGroupLayoutEntry { binding: 0,
             visibility: fragment_stage,
@@ -898,12 +926,18 @@ fn lighting_group_layout(device: bgpu.Device)
                 has_dynamic_offset: false,
                 min_binding_size:
                     .Some(CLUSTER_BUFFER_BYTES) } },
+        bgpu_types.BindGroupLayoutEntry { binding: 2,
+            visibility: vertex_stage | fragment_stage,
+            ty: .Buffer { ty: .Storage { read_only: true },
+                has_dynamic_offset: false,
+                min_binding_size:
+                    .Some(PROBE_BUFFER_BYTES) } },
     ])
 }
 
 fn lighting_buffers(device: bgpu.Device)
-    -> (bgpu.Buffer, bgpu.Buffer, bgpu.BindGroupLayout,
-        bgpu.BindGroup)
+    -> (bgpu.Buffer, bgpu.Buffer, bgpu.Buffer,
+        bgpu.BindGroupLayout, bgpu.BindGroup)
     needs { bgpu.Gpu, std.Log } {
     let lights_buf = device.create_buffer(
         label: "clustered lights", size: LIGHTS_BUFFER_BYTES,
@@ -911,6 +945,10 @@ fn lighting_buffers(device: bgpu.Device)
             | bgpu_types.BufferUsages.COPY_DST)
     let cluster_buf = device.create_buffer(
         label: "froxel lists", size: CLUSTER_BUFFER_BYTES,
+        usage: bgpu_types.BufferUsages.STORAGE
+            | bgpu_types.BufferUsages.COPY_DST)
+    let probe_buf = device.create_buffer(
+        label: "gi probes", size: PROBE_BUFFER_BYTES,
         usage: bgpu_types.BufferUsages.STORAGE
             | bgpu_types.BufferUsages.COPY_DST)
     let layout = lighting_group_layout(device)
@@ -924,8 +962,12 @@ fn lighting_buffers(device: bgpu.Device)
                 resource: .Buffer(bgpu.BufferBinding {
                     buffer: cluster_buf,
                     size: .Some(CLUSTER_BUFFER_BYTES) }) },
+            bgpu.BindGroupEntry { binding: 2,
+                resource: .Buffer(bgpu.BufferBinding {
+                    buffer: probe_buf,
+                    size: .Some(PROBE_BUFFER_BYTES) }) },
         ])
-    (lights_buf, cluster_buf, layout, group)
+    (lights_buf, cluster_buf, probe_buf, layout, group)
 }
 
 // Cascade shadow texture: 3-layer depth array + per-layer
@@ -1516,8 +1558,12 @@ pub fn gpu_render(scene: SceneDraw, w: u64, h: u64, frames: u64,
 
     let (shadow_array_view, shadow_layer_views,
         shadow_group_layout, shadow_group) = shadow_array(device)
-    let (lights_buf, cluster_buf, lighting_layout,
-        lighting_group) = lighting_buffers(device)
+    let (lights_buf, cluster_buf, probe_buf,
+        lighting_layout, lighting_group) =
+        lighting_buffers(device)
+    device.write_buffer(probe_buf, 0u64,
+        probe_bytes(probe_bake(scene.lighting,
+            scene.target)))
     device.write_buffer(lights_buf, 0u64,
         lights_bytes(scene.lighting.lights))
     let assign = cluster_assign(scene.lighting.lights,
@@ -2027,6 +2073,8 @@ struct Light {
 };
 @group(2) @binding(0) var<storage, read> lights: array<Light, 256>;
 @group(2) @binding(1) var<storage, read> cluster_data: array<u32, 112896>;
+// GI probes (lighting.blood): 2 header vec4 + 1024 probes.
+@group(2) @binding(2) var<storage, read> probes: array<vec4<f32>, 1026>;
 
 struct VertexIn {
     @location(0) pos: vec3<f32>,
@@ -2045,7 +2093,46 @@ struct VertexOut {
     @location(3) col: vec4<f32>,
     @location(4) pbr: vec4<f32>,
     @location(5) view_z: f32,
+    @location(6) gi: vec3<f32>,
 };
+
+// Irradiance probe sample (trilinear, edge-faded to sky
+// ambient; strength 0 = no bake uploaded = ambient).
+// Vertex-stage: probes are low-frequency, per-vertex is
+// the cheap correct rate on GCN.
+fn gi_ambient(world: vec3<f32>) -> vec3<f32> {
+    let strength = probes[1].z;
+    if (strength <= 0.0) { return g.ambient.rgb; }
+    let origin = probes[0].xyz;
+    let spacing = vec3<f32>(probes[0].w, probes[1].x,
+        probes[1].y);
+    let dims = vec3<f32>(16.0, 4.0, 16.0);
+    let f = (world - origin) / spacing;
+    let fc = clamp(f, vec3<f32>(0.0), dims - 1.0);
+    let i0 = vec3<i32>(min(vec3<i32>(floor(fc)),
+        vec3<i32>(14, 2, 14)));
+    let t = clamp(fc - vec3<f32>(i0), vec3<f32>(0.0),
+        vec3<f32>(1.0));
+    var acc = vec3<f32>(0.0);
+    for (var dz = 0; dz < 2; dz++) {
+        for (var dy = 0; dy < 2; dy++) {
+            for (var dx = 0; dx < 2; dx++) {
+                let idx = 2 + ((i0.z + dz) * 4 + i0.y + dy)
+                    * 16 + i0.x + dx;
+                let w = mix(1.0 - t.x, t.x, f32(dx))
+                    * mix(1.0 - t.y, t.y, f32(dy))
+                    * mix(1.0 - t.z, t.z, f32(dz));
+                acc += probes[idx].rgb * w;
+            }
+        }
+    }
+    let fade3 = clamp(f * 2.0, vec3<f32>(0.0),
+            vec3<f32>(1.0))
+        * clamp((dims - 1.0 - f) * 2.0, vec3<f32>(0.0),
+            vec3<f32>(1.0));
+    let fade = fade3.x * fade3.y * fade3.z;
+    return mix(g.ambient.rgb, acc, strength * fade);
+}
 
 struct MorphOut {
     pos: vec3<f32>,
@@ -2136,6 +2223,7 @@ fn vs_main(v: VertexIn,
     out.col = v.col;
     out.pbr = v.pbr;
     out.view_z = dot(world.xyz - g.cam_pos.xyz, g.cam_fwd.xyz);
+    out.gi = gi_ambient(world.xyz);
     return out;
 }
 
@@ -2171,6 +2259,7 @@ fn vs_dyn(v: DynIn) -> VertexOut {
     out.col = v.col;
     out.pbr = vec4<f32>(0.0, 0.85, 1.0, 1.0);
     out.view_z = dot(world.xyz - g.cam_pos.xyz, g.cam_fwd.xyz);
+    out.gi = gi_ambient(world.xyz);
     return out;
 }
 @vertex
@@ -2201,6 +2290,11 @@ fn vs_sky(@builtin(vertex_index) i: u32) -> SkyOut {
 }
 
 fn tonemap(c: vec3<f32>) -> vec3<f32> {
+    // HDR post (params2.y < 0): linear through, ACES +
+    // exposure in the froxel composite instead.
+    if (g.params2.y < 0.0) {
+        return clamp(c, vec3<f32>(0.0), vec3<f32>(16.0));
+    }
     let v = clamp(c, vec3<f32>(0.0), vec3<f32>(4.0));
     let aces = clamp(v * (2.51 * v + 0.03) / (v * (2.43 * v + 0.59) + 0.14),
         vec3<f32>(0.0), vec3<f32>(1.0));
@@ -2653,6 +2747,7 @@ fn hair_deep_opacity(root_t: f32, groove: f32, ndl: f32,
 }
 fn hair_shade(v: VertexOut, view: vec3<f32>,
     frag_xy: vec2<f32>) -> vec3<f32> {
+    // v.gi: probe irradiance at this vertex.
     // Card winding faces inward on parts of the bob (the fringe),
     // so the face normal must be flipped to the viewer or the
     // fresnel rim blows out blue and the key light vanishes.
@@ -2688,7 +2783,7 @@ fn hair_shade(v: VertexOut, view: vec3<f32>,
     // Root at the crown, tips at the hem (placed-space y).
     let root_t = clamp((1.70 - v.world.y) / 0.38, 0.0, 1.0);
     let deep = hair_deep_opacity(root_t, groove, k, shadow);
-    var light = g.ambient.rgb * 0.85
+    var light = v.gi * 0.85
         * (0.55 + 0.45 * deep);
     light += g.sun_color.rgb * 0.36
         * (wrap * 0.38 + k * 0.32) * shadow * deep;
@@ -2832,7 +2927,7 @@ fn fs_main(v: VertexOut) -> @location(0) vec4<f32> {
         let sshadow = shadow_factor(v.world, sn, v.view_z);
         var sc = v.col.rgb * mix(0.10, 1.0, day)
             * (1.0 - (1.0 - sshadow) * 0.55 * day);
-        sc += v.col.rgb * g.ambient.rgb * 0.6 * (1.0 - day);
+        sc += v.col.rgb * v.gi * 0.6 * (1.0 - day);
         sc += clustered_lighting(v.world, sn, view,
             v.col.rgb, 0.0, 0.92, v.view_z, v.clip.xy, true);
         sc = weather_ground(sc, v.world, sn, view);
@@ -2946,12 +3041,12 @@ fn fs_main(v: VertexOut) -> @location(0) vec4<f32> {
         * (1.0 + 0.8 * skinness) * (1.0 - metallic);
     // Environment: diffuse irradiance approx + specular env
     // reflection, roughness-blurred (mip approximation).
-    let env_strength = g.params2.y;
+    let env_strength = abs(g.params2.y);
     let ndv = clamp(dot(n, view), 0.0, 1.0);
     let f0 = mix(vec3<f32>(0.04), albedo, metallic);
     let f_env = fresnel_schlick(ndv, f0);
     let kd_env = (vec3<f32>(1.0) - f_env) * (1.0 - metallic);
-    c += kd_env * albedo * g.ambient.rgb * ao
+    c += kd_env * albedo * v.gi * ao
         * env_strength;
     let refl = reflect(-view, n);
     c += env_color(refl, roughness) * f_env
@@ -3475,11 +3570,16 @@ pub linear struct GpuPlay {
     pub gpu_error: str
     // Volumetric froxel fog + bloom post (froxel.blood).
     // vol_tier 99 = off: scene renders direct to surface,
-    // zero post cost. On: scene renders Rgba8Unorm
-    // offscreen, post composites fog+bloom to surface.
+    // zero post cost. On: scene renders offscreen
+    // (Rgba8Unorm, or Rgba16Float HDR when hdr), post
+    // composites fog+bloom (+ACES/exposure when hdr).
     pub vol_tier: u64
+    pub hdr: bool
+    exposure: f64
     scene_format: bgpu_types.TextureFormat
     vol: FroxelGpu
+    probe_buf: bgpu.Buffer
+    probe_grid: ProbeGrid
     ui_post_pipeline: bgpu.RenderPipeline
     pub ms_vol: f64
     pub bytes_vol: u64
@@ -3652,6 +3752,7 @@ struct PlayPipelines {
     lighting_group: bgpu.BindGroup
     lights_buf: bgpu.Buffer
     cluster_buf: bgpu.Buffer
+    probe_buf: bgpu.Buffer
     main_pipeline: bgpu.RenderPipeline
     sky_pipeline: bgpu.RenderPipeline
     dyn_pipeline: bgpu.RenderPipeline
@@ -3685,6 +3786,7 @@ struct PlayPipelines {
 fn gpu_play_pipelines(device: bgpu.Device, scene: SceneDraw,
     format: bgpu_types.TextureFormat,
     surface_format: bgpu_types.TextureFormat, msaa: u32,
+    hdr: bool,
     w: u64, h: u64, cloud_tier: u64, vol_tier: u64,
     globals: bgpu.Buffer, joints: bgpu.Buffer,
     morph_weights: bgpu.Buffer, morph_ranges_buf: bgpu.Buffer,
@@ -3782,8 +3884,9 @@ fn gpu_play_pipelines(device: bgpu.Device, scene: SceneDraw,
         ])
     let (shadow_array_view, shadow_layer_views,
         shadow_group_layout, shadow_group) = shadow_array(device)
-    let (lights_buf, cluster_buf, lighting_layout,
-        lighting_group) = lighting_buffers(device)
+    let (lights_buf, cluster_buf, probe_buf,
+        lighting_layout, lighting_group) =
+        lighting_buffers(device)
     let layout = device.create_pipeline_layout(
         bind_group_layouts: [.Some(group_layout),
             .Some(shadow_group_layout),
@@ -4105,8 +4208,8 @@ fn gpu_play_pipelines(device: bgpu.Device, scene: SceneDraw,
     let (msaa_view, depth_view) = gpu_play_targets(device, format,
         msaa, w, h)
     let vol = froxel_gpu_create(device, vol_tier,
-        surface_format, msaa, w, h, lights_buf, cluster_buf,
-        shadow_array_view, depth_view)?
+        surface_format, msaa, hdr, w, h, lights_buf,
+        cluster_buf, shadow_array_view, depth_view)?
     PlayPipelines {
         group: group,
         shadow_group: shadow_group,
@@ -4115,6 +4218,7 @@ fn gpu_play_pipelines(device: bgpu.Device, scene: SceneDraw,
         lighting_group: lighting_group,
         lights_buf: lights_buf,
         cluster_buf: cluster_buf,
+        probe_buf: probe_buf,
         main_pipeline: main_pipeline,
         sky_pipeline: sky_pipeline,
         dyn_pipeline: dyn_pipeline,
@@ -4140,6 +4244,30 @@ fn gpu_play_pipelines(device: bgpu.Device, scene: SceneDraw,
         depth_view: depth_view,
         vol: vol,
         ui_post_pipeline: ui_post_pipeline,
+    }
+}
+
+// HDR post opt-in (default-safe): CANNIBAL_HDR=1 +
+// volumetric on. Default-on would double-tonemap the
+// grass/tree/world-UI/cloud passes (own shaders, raw
+// LDR-range colour into the scene target) and Rgba16Float
+// MSAA is unverified on the R9; validate-gpu forces the
+// HDR arm so the opt-in path is still ship-gated.
+// CANNIBAL_EXPOSURE=<f> sets composite exposure.
+fn gpu_hdr_wanted() -> bool needs { std.sys.Env } {
+    match std.sys.Env.var("CANNIBAL_HDR") {
+        Option.Some(v) => v == "1",
+        Option.None => false,
+    }
+}
+
+fn gpu_exposure_wanted() -> f64 needs { std.sys.Env } {
+    match std.sys.Env.var("CANNIBAL_EXPOSURE") {
+        Option.Some(v) => {
+            let e = parse_f64(v)
+            if e > 0.01 && e < 16.0 { e } else { 1.0 }
+        }
+        Option.None => 1.0,
     }
 }
 
@@ -4232,7 +4360,19 @@ pub fn gpu_play_open(move scene: SceneDraw, display: u64, window: u64,
     surface.configure(device, bgpu_types.SurfaceConfiguration {
         format: format, width: w.to_u32(), height: h.to_u32(),
         present_mode: present })
-    let flags = adapter.get_texture_format_features(format).flags
+    // HDR only with post (volumetric): direct-to-surface
+    // has no composite to tonemap in, stays LDR.
+    let hdr = gpu_hdr_wanted() && vol_tier < 99u64
+    let exposure = gpu_exposure_wanted()
+    let scene_format0 = if vol_tier >= 99u64 { format }
+        else if hdr {
+            bgpu_types.TextureFormat.Rgba16Float
+        } else { bgpu_types.TextureFormat.Rgba8Unorm }
+    // MSAA pick against the SCENE format (was surface:
+    // Rgba16Float/Rgba8 scene could pick a count the scene
+    // format lacks -> invalid targets, black screen).
+    let flags = adapter.get_texture_format_features(
+        scene_format0).flags
     let depth_flags = adapter.get_texture_format_features(
         bgpu_types.TextureFormat.Depth32Float).flags
     let msaa = gpu_msaa_pick(msaa_want, flags, depth_flags,
@@ -4302,11 +4442,9 @@ pub fn gpu_play_open(move scene: SceneDraw, display: u64, window: u64,
         min_filter: .Linear, mipmap_filter: .Linear,
         address_mode_u: .Repeat,
         address_mode_v: .Repeat)
-    let scene_format = if vol_tier < 99u64 {
-        bgpu_types.TextureFormat.Rgba8Unorm
-    } else { format }
+    let scene_format = scene_format0
     let pp = gpu_play_pipelines(device, scene, scene_format,
-        format, msaa,
+        format, msaa, hdr,
         w, h, cloud_tier, vol_tier, globals, joints,
         morph_weights,
         morph_ranges_buf, morph_entries_buf, albedo_view,
@@ -4318,6 +4456,7 @@ pub fn gpu_play_open(move scene: SceneDraw, display: u64, window: u64,
     let lighting_group = pp.lighting_group
     let lights_buf = pp.lights_buf
     let cluster_buf = pp.cluster_buf
+    let probe_buf = pp.probe_buf
     let main_pipeline = pp.main_pipeline
     let sky_pipeline = pp.sky_pipeline
     let dyn_pipeline = pp.dyn_pipeline
@@ -4430,8 +4569,11 @@ pub fn gpu_play_open(move scene: SceneDraw, display: u64, window: u64,
         tree_count: 0u64, tree_slot_cap: 0u64,
         tree_tier: 99u64, bytes_trees: 0u64,
         gpu_error: "",
-        vol_tier: vol_tier, scene_format: scene_format,
-        vol: vol, ms_vol: 0.0, bytes_vol: 0u64,
+        vol_tier: vol_tier, hdr: hdr, exposure: exposure,
+        scene_format: scene_format,
+        vol: vol, probe_buf: probe_buf,
+        probe_grid: probe_grid_empty(),
+        ms_vol: 0.0, bytes_vol: 0u64,
         prev_eye: v3(0.0, 0.0, 0.0),
         prev_fwd: v3(0.0, 0.0, -1.0),
         prev_right: v3(1.0, 0.0, 0.0),
@@ -4468,7 +4610,12 @@ pub fn gpu_validate_play(scene: SceneDraw) -> str
     defer device.close()
     device.keep_errors()
     let format = bgpu_types.TextureFormat.Bgra8Unorm
-    let flags = adapter.get_texture_format_features(format).flags
+    // HDR arm forced (opt-in in play): scene Rgba16Float,
+    // MSAA picked against it, ACES in post exercised here.
+    let val_lighting = scene.lighting.clone()
+    val_lighting.hdr_post = true
+    let flags = adapter.get_texture_format_features(
+        bgpu_types.TextureFormat.Rgba16Float).flags
     let depth_flags = adapter.get_texture_format_features(
         bgpu_types.TextureFormat.Depth32Float).flags
     let msaa = gpu_msaa_pick(2u64, flags, depth_flags,
@@ -4489,12 +4636,16 @@ pub fn gpu_validate_play(scene: SceneDraw) -> str
     let cascades = cascade_fit(scene.eye, scene.target,
         scene.fov_deg, 1.0, scene.lighting.sun_dir,
         scene.lighting.shadow_far)
-    device.write_buffer(globals, 0u64,
-        globals_bytes(scene, w, h, cascades,
-            mat_identity(), 0.0))
-    device.write_buffer(globals, GLOBALS_STRIDE,
-        globals_bytes(scene, w, h, cascades,
-            mat_identity(), 1.0))
+    // HDR sign in params2.y (offset 388): scene is a
+    // borrow here, patch the packed bytes instead.
+    let g0 = globals_bytes(scene, w, h, cascades,
+        mat_identity(), 0.0)
+    gpu_write_f32(mut g0, 388u64, -1.0)
+    device.write_buffer(globals, 0u64, g0)
+    let g1 = globals_bytes(scene, w, h, cascades,
+        mat_identity(), 1.0)
+    gpu_write_f32(mut g1, 388u64, -1.0)
+    device.write_buffer(globals, GLOBALS_STRIDE, g1)
     let joints = device.create_buffer(
         size: GPU_MAX_JOINTS * 64u64,
         usage: bgpu_types.BufferUsages.UNIFORM
@@ -4513,11 +4664,12 @@ pub fn gpu_validate_play(scene: SceneDraw) -> str
         mipmap_filter: .Linear,
         address_mode_u: .Repeat, address_mode_v: .Repeat)
     // Volumetric med forced: gate exercises froxel
-    // inject/integrate/bloom/post + offscreen scene path.
+    // inject/integrate/bloom/post + HDR offscreen scene.
     let pp = gpu_play_pipelines(device, scene,
-        bgpu_types.TextureFormat.Rgba8Unorm, format, msaa,
-        w, h, 0u64, 1u64, globals, joints, morph_weights,
-        morph_ranges_buf, morph_entries_buf, albedo_view,
+        bgpu_types.TextureFormat.Rgba16Float, format, msaa,
+        true, w, h, 0u64, 1u64, globals, joints,
+        morph_weights, morph_ranges_buf, morph_entries_buf,
+        albedo_view,
         eye_tex, sampler)?
     // Resolve/colour target + one frame through every pass.
     let target = device.create_texture(label: "validate target",
@@ -4531,6 +4683,9 @@ pub fn gpu_validate_play(scene: SceneDraw) -> str
     // resolve + staged readback must validate here, not
     // first on the R9 (grass cull/draw marks share the
     // froxel-compute/main shapes exercised below).
+    device.write_buffer(pp.probe_buf, 0u64,
+        probe_bytes(probe_bake(scene.lighting,
+            scene.target)))
     let ts = gpu_ts_new(device)
     let ts_slot = gpu_ts_claim(mut ts)
     let encoder = device.create_command_encoder()
@@ -4593,7 +4748,7 @@ pub fn gpu_validate_play(scene: SceneDraw) -> str
         scene.fov_deg, 1.0)
     device.write_buffer(pp.vol.uniform[0u64], 0u64,
         froxel_uniform_bytes(1u64, vol_cam, vol_cam,
-            scene.lighting, cascades, 0.0, w, h, true,
+            val_lighting, cascades, 0.0, w, h, true,
             scene.far))
     let ts_froxel = gpu_ts_writes(mut ts, ts_slot, 6u64)
     froxel_encode_compute(mut pp.vol, mut encoder, ts_froxel)
@@ -5060,8 +5215,11 @@ pub fn gpu_play_resize(mut g: GpuPlay, w: u64, h: u64)
             height: h.to_u32(), present_mode: present })
     if g.msaa_view is .Some(view) { g.device.drop(view) }
     g.device.drop(g.depth_view)
+    // Scene format, not surface: vol-on MSAA target must
+    // match pipelines/resolve (was g.format -- resize with
+    // volumetric on made mismatched targets).
     let (msaa_view, depth_view) = gpu_play_targets(g.device,
-        g.format, g.msaa, w, h)
+        g.scene_format, g.msaa, w, h)
     g.msaa_view = msaa_view
     g.depth_view = depth_view
     for v in g.cloud_view { g.device.drop(v) }
@@ -5092,6 +5250,21 @@ pub fn gpu_play_frame(mut g: GpuPlay, eye: V3, target: V3,
     }
     let frame = acquired
     let t_upload = std.perf.now_ns()
+    // HDR flag/exposure ride Lighting into globals +
+    // froxel uniform (play rebuilds Lighting per frame).
+    g.scene.lighting.hdr_post = g.hdr
+    g.scene.lighting.exposure = g.exposure
+    // GI probes: rebake on time/light/centre-cell change
+    // only (dawn refresh is continuous, bake is analytic).
+    if probe_needs_rebake(g.probe_grid, g.scene.lighting,
+        target) {
+        g.probe_grid = probe_bake(g.scene.lighting, target)
+        let pb = probe_bytes(g.probe_grid)
+        g.bytes_uploaded = g.bytes_uploaded + pb.len()
+        g.bytes_lights = g.bytes_lights + pb.len()
+        g.write_calls = g.write_calls + 1u64
+        g.device.write_buffer(g.probe_buf, 0u64, pb)
+    }
     // Lighting per frame: cascades fit the camera; clustered
     // assignment + uploads only when their cache keys move.
     let fresh_cascades = cascade_fit(eye, target,
@@ -5927,7 +6100,16 @@ test "uniform binding windows fit 16KiB downlevel limit" {
     // storage group; WGSL array sizes mirror lighting.blood
     // (256 lights, 112896 cluster u32s, 3 cascades x 2048).
     assert GPU_GROUP1_BINDINGS == 2u64
-    assert GPU_GROUP2_BINDINGS == 2u64
+    assert GPU_GROUP2_BINDINGS == 3u64
+    // GI probe contract: header + 1024 vec4, WGSL array
+    // mirrors, empty grid packs strength 0 (fallback).
+    assert PROBE_BUFFER_BYTES == 16416u64
+    assert probe_bytes(probe_grid_empty()).len()
+        == PROBE_BUFFER_BYTES
+    assert GPU_SHADER.contains(
+        "array<vec4<f32>, 1026>")
+    assert GPU_SHADER.contains("fn gi_ambient")
+    assert GPU_SHADER.contains("g.params2.y < 0.0")
     assert LIGHT_MAX == 256u64
     assert CLUSTER_DATA_U32 == 112896u64
     assert CASCADE_COUNT == 3u64

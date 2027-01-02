@@ -928,6 +928,10 @@ pub fn ui_self_test() -> (u64, u64, str) {
         passed = passed + 1u64
     } else { failed = failed + 1u64 }
 
+    let (pp, pf, plog) = ui_panels_self_test()
+    passed = passed + pp
+    failed = failed + pf
+    log = "${log}${plog}"
     (passed, failed, log)
 }
 
@@ -941,4 +945,1267 @@ test "ui text measure and format" {
     assert ui_text_width("ABC", 60.0) == 140.0
     assert ui_fmt_fixed(3.14159, 2u64) == "3.14"
     assert ui_fmt_fixed(9.99, 1u64) == "10.0"
+}
+
+// ---- Dialogue / minimap / settings / dawn (pure logic) --------
+// Caller (play) owns input mapping, NPC/quest data and file IO;
+// these models own state, layout trees and hit ids only.
+// Wiring owed: play keys/mouse, gpu quad upload is the existing
+// ui_emit path, settings apply -> renderer/audio/input, dawn
+// panel shown after hh_sleep_reckon. See docs/UI.md.
+
+pub const UI_KEY_UP: u64 = 1
+pub const UI_KEY_DOWN: u64 = 2
+pub const UI_KEY_LEFT: u64 = 3
+pub const UI_KEY_RIGHT: u64 = 4
+pub const UI_KEY_ENTER: u64 = 5
+pub const UI_KEY_ESC: u64 = 6
+pub const UI_KEY_TAB: u64 = 7
+// Digit keys: UI_KEY_DIGIT + n (n = 1..9).
+pub const UI_KEY_DIGIT: u64 = 100
+
+pub const UI_DLG_PANEL_ID: u64 = 9000
+pub const UI_DLG_CHOICE_ID: u64 = 9100 // + choice index
+pub const UI_SET_APPLY_ID: u64 = 9200
+pub const UI_SET_CANCEL_ID: u64 = 9201
+pub const UI_SET_ROW_ID: u64 = 9300 // + visible row index
+
+pub const UI_ACT_NONE: u64 = 0
+pub const UI_ACT_COMPLETED: u64 = 1 // typewriter finished
+pub const UI_ACT_CHOSE: u64 = 2
+pub const UI_ACT_CLOSED: u64 = 3
+pub const UI_ACT_CHANGED: u64 = 4
+pub const UI_ACT_APPLIED: u64 = 5
+pub const UI_ACT_CANCELLED: u64 = 6
+
+// Word wrap to at most `cols` chars/line (monospace font).
+pub fn ui_wrap_text(text: str, cols: u64) -> Vec<str> {
+    let lines = Vec.new<str>()
+    if cols == 0u64 { lines.push(text.clone()); return lines }
+    let cur = ""
+    for word in split_words(text) {
+        let w = word.clone()
+        while w.len() > cols {
+            if cur != "" { lines.push(cur); cur = "" }
+            lines.push(w[0u64..cols].clone())
+            w = w[cols..w.len()].clone()
+        }
+        if cur == "" { cur = w.clone() }
+        else if cur.len() + 1u64 + w.len() <= cols {
+            cur = "${cur} ${w}"
+        } else { lines.push(cur); cur = w.clone() }
+    }
+    if cur != "" || lines.is_empty() { lines.push(cur) }
+    lines
+}
+
+// ---- Dialogue --------------------------------------------------
+// Talk-spam safe: opening while open, or re-opening the same
+// speaker inside the post-close cooldown, is suppressed (counted
+// in `suppressed`) and never restarts the typewriter, stacks a
+// second panel, or duplicates history. Advance first completes
+// the line; only a completed line can be chosen/closed by Enter.
+
+pub struct UiChoice {
+    id: u64
+    text: str
+    enabled: bool
+}
+
+pub fn ui_choice(id: u64, text: str) -> UiChoice {
+    UiChoice { id: id, text: text.clone(), enabled: true }
+}
+
+pub struct UiHistoryEntry {
+    speaker: str
+    text: str
+    choice_id: u64 // 0 = spoken line, else chosen choice id
+}
+
+pub struct UiDialogue {
+    open: bool
+    speaker: str
+    line: str
+    shown: f64      // typewriter chars revealed
+    cps: f64        // chars per second
+    choices: Vec<UiChoice>
+    sel: u64        // index into choices
+    history: Vec<UiHistoryEntry>
+    history_cap: u64
+    clock: f64      // seconds, advanced by ui_dialogue_tick
+    cooldown_until: f64
+    last_speaker: str
+    suppressed: u64 // spam opens refused
+    opens: u64
+}
+
+pub fn ui_dialogue_new() -> UiDialogue {
+    UiDialogue { open: false, speaker: "", line: "",
+        shown: 0.0, cps: 45.0, choices: Vec.new<UiChoice>(),
+        sel: 0u64, history: Vec.new<UiHistoryEntry>(),
+        history_cap: 50u64, clock: 0.0, cooldown_until: 0.0,
+        last_speaker: "", suppressed: 0u64, opens: 0u64 }
+}
+
+fn ui_dlg_push_history(mut d: UiDialogue, speaker: str,
+    text: str, choice_id: u64) {
+    // No consecutive duplicates (spam / re-say guard).
+    if !d.history.is_empty() {
+        let last = d.history[d.history.len() - 1u64]
+        if last.speaker == speaker && last.text == text
+            && last.choice_id == choice_id { return }
+    }
+    d.history.push(UiHistoryEntry { speaker: speaker.clone(),
+        text: text.clone(), choice_id: choice_id })
+    while d.history.len() > d.history_cap
+        && d.history_cap > 0u64 {
+        let kept = Vec.new<UiHistoryEntry>()
+        for i in 1u64..d.history.len() {
+            kept.push(d.history[i].clone())
+        }
+        d.history = kept
+    }
+}
+
+fn ui_dlg_first_enabled(d: UiDialogue) -> u64 {
+    for i in 0..d.choices.len() {
+        if d.choices[i].enabled { return i }
+    }
+    0u64
+}
+
+// Set/replace the current line (host-driven next line).
+pub fn ui_dialogue_say(mut d: UiDialogue, speaker: str,
+    line: str, choices: Vec<UiChoice>) {
+    d.open = true
+    d.speaker = speaker.clone()
+    d.line = line.clone()
+    d.shown = 0.0
+    d.choices = choices.clone()
+    d.sel = ui_dlg_first_enabled(d)
+    ui_dlg_push_history(mut d, speaker, line, 0u64)
+}
+
+// Open from a talk interaction. False = suppressed spam.
+pub fn ui_dialogue_open(mut d: UiDialogue, speaker: str,
+    line: str, choices: Vec<UiChoice>) -> bool {
+    if d.open || (speaker == d.last_speaker
+        && d.clock < d.cooldown_until) {
+        d.suppressed = d.suppressed + 1u64
+        return false
+    }
+    d.opens = d.opens + 1u64
+    ui_dialogue_say(mut d, speaker, line, choices)
+    true
+}
+
+pub fn ui_dialogue_close(mut d: UiDialogue) {
+    if !d.open { return }
+    d.open = false
+    d.last_speaker = d.speaker.clone()
+    d.cooldown_until = d.clock + 0.35
+    d.choices = Vec.new<UiChoice>()
+    d.sel = 0u64
+}
+
+pub fn ui_dialogue_done(d: UiDialogue) -> bool {
+    d.shown >= d.line.len().to_f64()
+}
+
+pub fn ui_dialogue_tick(mut d: UiDialogue, dt: f64) -> bool {
+    d.clock = d.clock + clampf(dt, 0.0, 0.25)
+    if d.open && !ui_dialogue_done(d) {
+        d.shown = std.num.min(d.line.len().to_f64(),
+            d.shown + d.cps * clampf(dt, 0.0, 0.25))
+    }
+    ui_dialogue_done(d)
+}
+
+pub fn ui_dialogue_visible(d: UiDialogue) -> str {
+    let n = std.num.min(d.line.len(),
+        d.shown.floor().to_u64())
+    d.line[0u64..n].clone()
+}
+
+// Enter/click-panel. Returns (action, choice_id).
+pub fn ui_dialogue_advance(mut d: UiDialogue) -> (u64, u64) {
+    if !d.open { return (UI_ACT_NONE, 0u64) }
+    if !ui_dialogue_done(d) {
+        d.shown = d.line.len().to_f64()
+        return (UI_ACT_COMPLETED, 0u64)
+    }
+    if d.choices.is_empty() {
+        ui_dialogue_close(mut d)
+        return (UI_ACT_CLOSED, 0u64)
+    }
+    if d.sel >= d.choices.len()
+        || !d.choices[d.sel].enabled {
+        return (UI_ACT_NONE, 0u64)
+    }
+    let c = d.choices[d.sel].clone()
+    ui_dlg_push_history(mut d, d.speaker.clone(), c.text,
+        c.id)
+    (UI_ACT_CHOSE, c.id)
+}
+
+fn ui_dlg_move(mut d: UiDialogue, dir: i64) {
+    let n = d.choices.len()
+    if n == 0u64 { return }
+    for _step in 0..n {
+        d.sel = if dir > 0i64 {
+            (d.sel + 1u64) % n
+        } else if d.sel == 0u64 { n - 1u64 }
+        else { d.sel - 1u64 }
+        if d.choices[d.sel].enabled { return }
+    }
+}
+
+pub fn ui_dialogue_key(mut d: UiDialogue, key: u64)
+    -> (u64, u64) {
+    if !d.open { return (UI_ACT_NONE, 0u64) }
+    if key == UI_KEY_UP { ui_dlg_move(mut d, -1i64) }
+    else if key == UI_KEY_DOWN { ui_dlg_move(mut d, 1i64) }
+    else if key == UI_KEY_ENTER {
+        return ui_dialogue_advance(mut d)
+    } else if key == UI_KEY_ESC {
+        ui_dialogue_close(mut d)
+        return (UI_ACT_CLOSED, 0u64)
+    } else if key > UI_KEY_DIGIT
+        && key <= UI_KEY_DIGIT + 9u64 {
+        let idx = key - UI_KEY_DIGIT - 1u64
+        if idx < d.choices.len() && d.choices[idx].enabled {
+            d.sel = idx
+            return ui_dialogue_advance(mut d)
+        }
+    }
+    (UI_ACT_NONE, 0u64)
+}
+
+// Mouse: hover selects (enabled only); click a choice chooses
+// it (completing the line first if still typing), click the
+// panel advances. hit_id from ui_hit_test on the emitted tree.
+pub fn ui_dialogue_hover(mut d: UiDialogue, hit_id: u64) {
+    if hit_id >= UI_DLG_CHOICE_ID
+        && hit_id < UI_DLG_CHOICE_ID + d.choices.len() {
+        let idx = hit_id - UI_DLG_CHOICE_ID
+        if d.choices[idx].enabled { d.sel = idx }
+    }
+}
+
+pub fn ui_dialogue_click(mut d: UiDialogue, hit_id: u64)
+    -> (u64, u64) {
+    if !d.open { return (UI_ACT_NONE, 0u64) }
+    if hit_id == UI_DLG_PANEL_ID {
+        return ui_dialogue_advance(mut d)
+    }
+    if hit_id >= UI_DLG_CHOICE_ID
+        && hit_id < UI_DLG_CHOICE_ID + d.choices.len() {
+        let idx = hit_id - UI_DLG_CHOICE_ID
+        if !d.choices[idx].enabled {
+            return (UI_ACT_NONE, 0u64)
+        }
+        d.sel = idx
+        return ui_dialogue_advance(mut d)
+    }
+    (UI_ACT_NONE, 0u64)
+}
+
+pub fn ui_dialogue_tree(d: UiDialogue, width: f64) -> UiNode {
+    let kids = Vec.new<UiNode>()
+    if d.speaker != "" {
+        let name = ui_label(d.speaker, 20.0)
+        name.r = 1.0; name.g = 0.85; name.b = 0.55
+        kids.push(name)
+    }
+    let cols = std.num.max(8u64,
+        ((width - 24.0) / 13.0).floor().to_u64())
+    for line in ui_wrap_text(ui_dialogue_visible(d), cols) {
+        kids.push(ui_label(line, 20.0))
+    }
+    if ui_dialogue_done(d) {
+        for i in 0..d.choices.len() {
+            let c = d.choices[i]
+            let prefix = if i == d.sel && c.enabled {
+                "> " } else { "  " }
+            let b = ui_button(UI_DLG_CHOICE_ID + i,
+                "${prefix}${i + 1u64}. ${c.text}", 18.0)
+            b.align = UI_START
+            if !c.enabled { b.a = 0.35; b.bg_a = 0.4 }
+            else if i == d.sel {
+                b.bg_r = 0.16; b.bg_g = 0.20; b.bg_b = 0.24
+            }
+            kids.push(b)
+        }
+    }
+    let panel = ui_panel(kids)
+    panel.id = UI_DLG_PANEL_ID
+    panel.w = width
+    panel
+}
+
+pub fn ui_dialogue_history_tree(d: UiDialogue,
+    max_entries: u64, width: f64) -> UiNode {
+    let kids = Vec.new<UiNode>()
+    let start = if d.history.len() > max_entries {
+        d.history.len() - max_entries } else { 0u64 }
+    for i in start..d.history.len() {
+        let e = d.history[i]
+        let text = if e.choice_id != 0u64 {
+            "> ${e.text}"
+        } else if e.speaker != "" {
+            "${e.speaker}: ${e.text}"
+        } else { e.text.clone() }
+        let label = ui_label(text, 16.0)
+        label.a = 0.75
+        kids.push(label)
+    }
+    let panel = ui_panel(kids)
+    panel.w = width
+    panel
+}
+
+// ---- Dawn refresh state (door / table, visible in UI data) ----
+// Snapshot of one household the morning after hh_sleep_reckon:
+// door lock/open/admission and table food are first-class
+// fields (not just a summary line), so play can render them,
+// minimap can mark them, and tests can assert the refresh.
+
+pub struct UiDawnState {
+    day: u64
+    household: u64
+    door_locked: bool
+    door_open: f64     // 0 shut .. 1 open
+    door_admitted: bool
+    table_food: f64    // meals in store
+    hungry: u64
+    jobs_done: u64
+    jobs_missed: u64
+    guests_left: u64
+    line: str
+}
+
+pub fn ui_dawn_refresh(morning: HhMorning, w: HhWorld,
+    household: u64) -> UiDawnState {
+    let st = UiDawnState { day: morning.day,
+        household: household, door_locked: false,
+        door_open: 0.0, door_admitted: false,
+        table_food: 0.0, hungry: morning.hungry,
+        jobs_done: morning.jobs_done,
+        jobs_missed: morning.jobs_missed,
+        guests_left: morning.guests_left,
+        line: morning.line.clone() }
+    if household < w.households.len() {
+        let h = w.households[household]
+        st.table_food = h.food
+        if h.door < w.doors.len() {
+            let door = w.doors[h.door]
+            st.door_locked = door.locked
+            st.door_open = door.open_frac
+            st.door_admitted = door.admitted != HH_NONE
+                && door.admitted_until_day >= w.day
+        }
+    }
+    st
+}
+
+pub fn ui_dawn_tree(st: UiDawnState, width: f64) -> UiNode {
+    let kids = Vec.new<UiNode>()
+    kids.push(ui_label("Day ${st.day}", 22.0))
+    kids.push(ui_label(if st.door_locked {
+        "Door locked" } else if st.door_open > 0.05 {
+        "Door open" } else { "Door shut" }, 18.0))
+    kids.push(ui_label(
+        "Table ${ui_fmt_fixed(st.table_food, 0u64)} meals",
+        18.0))
+    kids.push(ui_label(
+        "Work ${st.jobs_done} done ${st.jobs_missed} missed",
+        18.0))
+    if st.hungry > 0u64 {
+        kids.push(ui_label("${st.hungry} hungry", 18.0))
+    }
+    if st.line != "" { kids.push(ui_label(st.line, 16.0)) }
+    let panel = ui_panel(kids)
+    panel.w = width
+    panel
+}
+
+// ---- Minimap ---------------------------------------------------
+// North-up by default (-Z up, +X right); `rotate` turns the map
+// so player facing is up. Zoom = view half-extent in metres.
+// Fog: explored mask over a fixed world rect; NPC/door/table
+// markers hide in unexplored cells, quest markers clamp to the
+// rim as edge indicators, player always shows.
+
+pub const UI_MARK_PLAYER: u64 = 0
+pub const UI_MARK_NPC: u64 = 1
+pub const UI_MARK_QUEST: u64 = 2
+pub const UI_MARK_DOOR: u64 = 3
+pub const UI_MARK_TABLE: u64 = 4
+
+pub struct UiMapMarker {
+    kind: u64
+    id: u64
+    x: f64 // world
+    z: f64
+    label: str
+}
+
+pub fn ui_map_marker(kind: u64, id: u64, x: f64, z: f64)
+    -> UiMapMarker {
+    UiMapMarker { kind: kind, id: id, x: x, z: z, label: "" }
+}
+
+pub struct UiMapPoint {
+    kind: u64
+    id: u64
+    x: f64 // map px, origin top-left of the square
+    y: f64
+    inside: bool
+    clamped: bool // pinned to rim (off-view quest)
+}
+
+pub struct UiMinimap {
+    cx: f64 // centre world (usually player)
+    cz: f64
+    size: f64 // px, square
+    zoom: u64 // index into ui_map_zoom_radius
+    rotate: bool
+    fog_ox: f64 // explored-mask world origin (min x/z)
+    fog_oz: f64
+    fog_cell: f64 // metres per cell
+    fog_cols: u64
+    fog_rows: u64
+    explored: Vec<u8> // row-major, 0/1
+}
+
+pub fn ui_map_zoom_radius(zoom: u64) -> f64 {
+    match zoom {
+        0u64 => 400.0,
+        1u64 => 200.0,
+        2u64 => 100.0,
+        _ => 50.0,
+    }
+}
+
+pub const UI_MAP_ZOOMS: u64 = 4
+
+pub fn ui_minimap_new(size: f64, fog_ox: f64, fog_oz: f64,
+    fog_cell: f64, fog_cols: u64, fog_rows: u64) -> UiMinimap {
+    let explored = Vec.new<u8>()
+    for _i in 0..fog_cols * fog_rows { explored.push(0u8) }
+    UiMinimap { cx: 0.0, cz: 0.0, size: size, zoom: 2u64,
+        rotate: false, fog_ox: fog_ox, fog_oz: fog_oz,
+        fog_cell: fog_cell, fog_cols: fog_cols,
+        fog_rows: fog_rows, explored: explored }
+}
+
+pub fn ui_map_zoom(mut m: UiMinimap, dir: i64) -> u64 {
+    if dir > 0i64 && m.zoom + 1u64 < UI_MAP_ZOOMS {
+        m.zoom = m.zoom + 1u64
+    } else if dir < 0i64 && m.zoom > 0u64 {
+        m.zoom = m.zoom - 1u64
+    }
+    m.zoom
+}
+
+pub fn ui_map_reveal(mut m: UiMinimap, wx: f64, wz: f64,
+    radius: f64) -> u64 {
+    let newly: u64 = 0
+    for row in 0..m.fog_rows {
+        for col in 0..m.fog_cols {
+            let cell_x = m.fog_ox
+                + (col.to_f64() + 0.5) * m.fog_cell
+            let cell_z = m.fog_oz
+                + (row.to_f64() + 0.5) * m.fog_cell
+            let dx = cell_x - wx
+            let dz = cell_z - wz
+            if dx * dx + dz * dz <= radius * radius {
+                let idx = row * m.fog_cols + col
+                if m.explored[idx] == 0u8 {
+                    m.explored[idx] = 1u8
+                    newly = newly + 1u64
+                }
+            }
+        }
+    }
+    newly
+}
+
+pub fn ui_map_explored_at(m: UiMinimap, wx: f64, wz: f64)
+    -> bool {
+    if m.fog_cell <= 0.0 { return false }
+    let col = ((wx - m.fog_ox) / m.fog_cell).floor()
+    let row = ((wz - m.fog_oz) / m.fog_cell).floor()
+    if col < 0.0 || row < 0.0
+        || col >= m.fog_cols.to_f64()
+        || row >= m.fog_rows.to_f64() { return false }
+    m.explored[row.to_u64() * m.fog_cols + col.to_u64()] != 0u8
+}
+
+pub fn ui_map_explored_frac(m: UiMinimap) -> f64 {
+    if m.explored.is_empty() { return 0.0 }
+    let seen: u64 = 0
+    for v in m.explored { if v != 0u8 { seen = seen + 1u64 } }
+    seen.to_f64() / m.explored.len().to_f64()
+}
+
+// World -> map px. yaw: 0 facing north (-Z), +yaw toward east.
+pub fn ui_map_project(m: UiMinimap, wx: f64, wz: f64,
+    yaw: f64) -> (f64, f64, bool) {
+    let scale = m.size * 0.5 / ui_map_zoom_radius(m.zoom)
+    let dx = wx - m.cx
+    let dz = wz - m.cz
+    let (mx, my) = if m.rotate {
+        // right = (cos, sin) xz, fwd = (sin, -cos) xz
+        (dx * yaw.cos() + dz * yaw.sin(),
+         -(dx * yaw.sin() - dz * yaw.cos()))
+    } else { (dx, dz) }
+    let px = m.size * 0.5 + mx * scale
+    let py = m.size * 0.5 + my * scale
+    (px, py, px >= 0.0 && px <= m.size
+        && py >= 0.0 && py <= m.size)
+}
+
+pub fn ui_compass_label(yaw: f64) -> str {
+    let deg = yaw * 57.29577951308232
+    let norm = deg - (deg / 360.0).floor() * 360.0
+    let idx = ((norm + 22.5) / 45.0).floor().to_u64() % 8u64
+    match idx {
+        0u64 => "N", 1u64 => "NE", 2u64 => "E",
+        3u64 => "SE", 4u64 => "S", 5u64 => "SW",
+        6u64 => "W", _ => "NW",
+    }
+}
+
+// North marker position on the rim (px), for the compass "N".
+pub fn ui_map_north(m: UiMinimap, yaw: f64) -> (f64, f64) {
+    let nx: f64 = if m.rotate { -yaw.sin() } else { 0.0 }
+    let ny: f64 = if m.rotate { -yaw.cos() } else { -1.0 }
+    let r = m.size * 0.5 - 10.0
+    (m.size * 0.5 + nx * r, m.size * 0.5 + ny * r)
+}
+
+pub fn ui_map_points(m: UiMinimap,
+    markers: Vec<UiMapMarker>, yaw: f64) -> Vec<UiMapPoint> {
+    let points = Vec.new<UiMapPoint>()
+    for mk in markers {
+        let (px, py, inside) = ui_map_project(m, mk.x, mk.z,
+            yaw)
+        if mk.kind == UI_MARK_QUEST {
+            points.push(UiMapPoint { kind: mk.kind, id: mk.id,
+                x: clampf(px, 6.0, m.size - 6.0),
+                y: clampf(py, 6.0, m.size - 6.0),
+                inside: inside, clamped: !inside })
+        } else if mk.kind == UI_MARK_PLAYER {
+            if inside {
+                points.push(UiMapPoint { kind: mk.kind,
+                    id: mk.id, x: px, y: py, inside: true,
+                    clamped: false })
+            }
+        } else if inside
+            && ui_map_explored_at(m, mk.x, mk.z) {
+            points.push(UiMapPoint { kind: mk.kind, id: mk.id,
+                x: px, y: py, inside: true, clamped: false })
+        }
+    }
+    points
+}
+
+fn ui_map_dot(mut d: UiDraw, x: f64, y: f64, r: f64,
+    cr: f64, cg: f64, cb: f64) {
+    let node = ui_node(UI_PANEL)
+    node.r = cr; node.g = cg; node.b = cb; node.a = 0.95
+    node.radius = r
+    ui_emit_rect(mut d, node, x - r, y - r, r * 2.0, r * 2.0,
+        true, ui_pointer_new())
+}
+
+// Emit minimap quads at (ox, oy): fog cells in view, markers,
+// north label. Explored = lighter ground, unexplored = dark.
+pub fn ui_minimap_emit(mut d: UiDraw, font: UiFont,
+    m: UiMinimap, markers: Vec<UiMapMarker>, yaw: f64,
+    ox: f64, oy: f64) {
+    let bg = ui_node(UI_PANEL)
+    bg.bg_r = 0.03; bg.bg_g = 0.04; bg.bg_b = 0.05
+    bg.bg_a = 0.85; bg.radius = 8.0; bg.border = 1.5
+    ui_emit_rect(mut d, bg, ox, oy, m.size, m.size, false,
+        ui_pointer_new())
+    // Explored cells intersecting the view (step caps quads).
+    let radius = ui_map_zoom_radius(m.zoom)
+    let cell_px = m.fog_cell * m.size * 0.5 / radius
+    if cell_px >= 2.0 {
+        for row in 0..m.fog_rows {
+            for col in 0..m.fog_cols {
+                if m.explored[row * m.fog_cols + col] == 0u8 {
+                    continue
+                }
+                let wx = m.fog_ox + col.to_f64() * m.fog_cell
+                let wz = m.fog_oz + row.to_f64() * m.fog_cell
+                let (px, py, _in) = ui_map_project(m,
+                    wx + m.fog_cell * 0.5,
+                    wz + m.fog_cell * 0.5, yaw)
+                if px < -cell_px || py < -cell_px
+                    || px > m.size + cell_px
+                    || py > m.size + cell_px { continue }
+                let cell = ui_node(UI_PANEL)
+                cell.r = 0.16; cell.g = 0.20; cell.b = 0.16
+                cell.a = 0.9
+                ui_emit_rect(mut d, cell,
+                    ox + clampf(px - cell_px * 0.5, 0.0,
+                        m.size),
+                    oy + clampf(py - cell_px * 0.5, 0.0,
+                        m.size),
+                    cell_px, cell_px, true, ui_pointer_new())
+            }
+        }
+    }
+    for p in ui_map_points(m, markers, yaw) {
+        if p.kind == UI_MARK_PLAYER {
+            ui_map_dot(mut d, ox + p.x, oy + p.y, 5.0,
+                1.0, 1.0, 1.0)
+        } else if p.kind == UI_MARK_QUEST {
+            ui_map_dot(mut d, ox + p.x, oy + p.y, 4.0,
+                1.0, 0.80, 0.25)
+        } else if p.kind == UI_MARK_DOOR {
+            ui_map_dot(mut d, ox + p.x, oy + p.y, 3.5,
+                0.55, 0.75, 1.0)
+        } else if p.kind == UI_MARK_TABLE {
+            ui_map_dot(mut d, ox + p.x, oy + p.y, 3.5,
+                0.45, 0.90, 0.55)
+        } else {
+            ui_map_dot(mut d, ox + p.x, oy + p.y, 3.0,
+                0.85, 0.85, 0.90)
+        }
+    }
+    let (nx, ny) = ui_map_north(m, yaw)
+    let north = ui_label("N", 16.0)
+    ui_emit_text(mut d, font, north, ox + nx - 6.0,
+        oy + ny - 8.0)
+}
+
+// ---- Settings --------------------------------------------------
+// Graphics/audio/controls options model. Edits land in
+// `pending`; Apply copies to `applied`, Cancel restores pending
+// from applied. Serialise applied (or any UiSettings) to a
+// diffable text doc; parse clamps, ignores unknown keys, and
+// refuses bad magic (defaults + ok=false, never half-applies).
+
+pub const UI_SET_GRAPHICS: u64 = 0
+pub const UI_SET_AUDIO: u64 = 1
+pub const UI_SET_CONTROLS: u64 = 2
+pub const UI_SET_CATS: u64 = 3
+
+pub const UI_OPT_CHOICE: u64 = 0
+pub const UI_OPT_SLIDER: u64 = 1
+pub const UI_OPT_TOGGLE: u64 = 2
+
+pub struct UiSetting {
+    key: str
+    label: str
+    cat: u64
+    kind: u64
+    value: f64 // choice idx / slider value / 0|1
+    min: f64
+    max: f64
+    step: f64
+    options: Vec<str> // choice labels
+}
+
+pub struct UiSettings {
+    opts: Vec<UiSetting>
+}
+
+fn ui_opt_choice(key: str, label: str, cat: u64,
+    options: Vec<str>, value: f64) -> UiSetting {
+    UiSetting { key: key.clone(), label: label.clone(),
+        cat: cat, kind: UI_OPT_CHOICE, value: value,
+        min: 0.0, max: (options.len() - 1u64).to_f64(),
+        step: 1.0, options: options.clone() }
+}
+
+fn ui_opt_slider(key: str, label: str, cat: u64,
+    value: f64, min: f64, max: f64, step: f64) -> UiSetting {
+    UiSetting { key: key.clone(), label: label.clone(),
+        cat: cat, kind: UI_OPT_SLIDER, value: value,
+        min: min, max: max, step: step,
+        options: Vec.new<str>() }
+}
+
+fn ui_opt_toggle(key: str, label: str, cat: u64,
+    on: bool) -> UiSetting {
+    UiSetting { key: key.clone(), label: label.clone(),
+        cat: cat, kind: UI_OPT_TOGGLE,
+        value: if on { 1.0 } else { 0.0 },
+        min: 0.0, max: 1.0, step: 1.0,
+        options: Vec.new<str>() }
+}
+
+fn ui_strs(a: str, b: str, c: str, d: str) -> Vec<str> {
+    let v = Vec.new<str>()
+    v.push(a.clone()); v.push(b.clone())
+    v.push(c.clone()); v.push(d.clone())
+    v
+}
+
+pub fn ui_settings_defaults() -> UiSettings {
+    let opts = Vec.new<UiSetting>()
+    opts.push(ui_opt_choice("quality", "Quality",
+        UI_SET_GRAPHICS,
+        ui_strs("Low", "Med", "High", "Ultra"), 1.0))
+    opts.push(ui_opt_choice("shadows", "Shadows",
+        UI_SET_GRAPHICS,
+        ui_strs("Off", "Low", "Med", "High"), 2.0))
+    opts.push(ui_opt_slider("res_scale", "Res scale",
+        UI_SET_GRAPHICS, 1.0, 0.5, 1.0, 0.05))
+    opts.push(ui_opt_slider("fov", "FOV", UI_SET_GRAPHICS,
+        62.0, 50.0, 90.0, 1.0))
+    opts.push(ui_opt_toggle("vsync", "Vsync",
+        UI_SET_GRAPHICS, true))
+    opts.push(ui_opt_slider("master", "Master", UI_SET_AUDIO,
+        0.8, 0.0, 1.0, 0.05))
+    opts.push(ui_opt_slider("music", "Music", UI_SET_AUDIO,
+        0.6, 0.0, 1.0, 0.05))
+    opts.push(ui_opt_slider("sfx", "SFX", UI_SET_AUDIO,
+        0.8, 0.0, 1.0, 0.05))
+    opts.push(ui_opt_slider("sensitivity", "Sensitivity",
+        UI_SET_CONTROLS, 1.0, 0.2, 3.0, 0.1))
+    opts.push(ui_opt_toggle("invert_y", "Invert Y",
+        UI_SET_CONTROLS, false))
+    UiSettings { opts: opts }
+}
+
+pub fn ui_settings_get(s: UiSettings, key: str) -> f64 {
+    for o in s.opts { if o.key == key { return o.value } }
+    0.0
+}
+
+fn ui_setting_clamp(o: UiSetting, v: f64) -> f64 {
+    let clamped = clampf(v, o.min, o.max)
+    if o.kind == UI_OPT_SLIDER {
+        // Snap to milli so serialise round-trips exactly.
+        (clamped * 1000.0 + 0.5).floor() / 1000.0
+    } else {
+        (clamped + 0.5).floor()
+    }
+}
+
+pub fn ui_settings_set(mut s: UiSettings, key: str,
+    v: f64) -> bool {
+    for i in 0..s.opts.len() {
+        if s.opts[i].key == key {
+            let o = s.opts[i].clone()
+            o.value = ui_setting_clamp(o, v)
+            s.opts[i] = o
+            return true
+        }
+    }
+    false
+}
+
+pub fn ui_setting_value_label(o: UiSetting) -> str {
+    if o.kind == UI_OPT_CHOICE {
+        let idx = clampf(o.value, 0.0,
+            (o.options.len() - 1u64).to_f64()).to_u64()
+        return o.options[idx].clone()
+    }
+    if o.kind == UI_OPT_TOGGLE {
+        return if o.value >= 0.5 { "On" } else { "Off" }
+    }
+    ui_fmt_fixed(o.value, 2u64)
+}
+
+pub fn ui_settings_serialize(s: UiSettings) -> str {
+    let out = "cannibal-settings 1\n"
+    for o in s.opts {
+        let milli = (o.value * 1000.0 + 0.5).floor().to_i64()
+        out = "${out}${o.key} ${milli}\n"
+    }
+    "${out}end\n"
+}
+
+// Returns (settings, ok). Bad magic/version: defaults, false.
+pub fn ui_settings_parse(text: str) -> (UiSettings, bool) {
+    let s = ui_settings_defaults()
+    let seen_magic = false
+    for line in split_lines(text) {
+        let words = split_words(line)
+        if words.is_empty() { continue }
+        if words[0u64] == "cannibal-settings" {
+            if words.len() < 2u64 || words[1u64] != "1" {
+                return (ui_settings_defaults(), false)
+            }
+            seen_magic = true
+            continue
+        }
+        if words[0u64] == "end" { break }
+        if seen_magic && words.len() >= 2u64 {
+            // Unknown keys ignored (forward-compatible).
+            ui_settings_set(mut s, words[0u64],
+                save_parse_i64(words[1u64]).to_f64() / 1000.0)
+        }
+    }
+    if !seen_magic { return (ui_settings_defaults(), false) }
+    (s, true)
+}
+
+pub struct UiSettingsMenu {
+    applied: UiSettings
+    pending: UiSettings
+    cat: u64
+    sel: u64 // visible row within cat
+}
+
+pub fn ui_settings_menu_new(applied: UiSettings)
+    -> UiSettingsMenu {
+    UiSettingsMenu { applied: applied.clone(),
+        pending: applied.clone(), cat: UI_SET_GRAPHICS,
+        sel: 0u64 }
+}
+
+pub fn ui_settings_visible(menu: UiSettingsMenu)
+    -> Vec<u64> {
+    let idx = Vec.new<u64>()
+    for i in 0..menu.pending.opts.len() {
+        if menu.pending.opts[i].cat == menu.cat {
+            idx.push(i)
+        }
+    }
+    idx
+}
+
+pub fn ui_settings_dirty(menu: UiSettingsMenu) -> bool {
+    for i in 0..menu.pending.opts.len() {
+        if menu.pending.opts[i].value
+            != menu.applied.opts[i].value { return true }
+    }
+    false
+}
+
+pub fn ui_settings_apply(mut menu: UiSettingsMenu) {
+    menu.applied = menu.pending.clone()
+}
+
+pub fn ui_settings_cancel(mut menu: UiSettingsMenu) {
+    menu.pending = menu.applied.clone()
+}
+
+pub fn ui_settings_reset(mut menu: UiSettingsMenu) {
+    menu.pending = ui_settings_defaults()
+}
+
+fn ui_settings_adjust(mut menu: UiSettingsMenu, dir: i64)
+    -> bool {
+    let visible = ui_settings_visible(menu)
+    if menu.sel >= visible.len() { return false }
+    let i = visible[menu.sel]
+    let o = menu.pending.opts[i].clone()
+    let before = o.value
+    if o.kind == UI_OPT_TOGGLE {
+        o.value = if o.value >= 0.5 { 0.0 } else { 1.0 }
+    } else if o.kind == UI_OPT_CHOICE {
+        let n = o.options.len().to_f64()
+        o.value = o.value + dir.to_f64()
+        if o.value < 0.0 { o.value = n - 1.0 }
+        if o.value >= n { o.value = 0.0 }
+    } else {
+        o.value = ui_setting_clamp(o,
+            o.value + dir.to_f64() * o.step)
+    }
+    let changed = o.value != before
+    menu.pending.opts[i] = o
+    changed
+}
+
+// Keyboard: up/down rows, left/right adjust, Tab category,
+// Enter toggle/cycle, Esc cancel. Returns UI_ACT_*.
+pub fn ui_settings_key(mut menu: UiSettingsMenu, key: u64)
+    -> u64 {
+    let visible = ui_settings_visible(menu)
+    if key == UI_KEY_TAB {
+        menu.cat = (menu.cat + 1u64) % UI_SET_CATS
+        menu.sel = 0u64
+        return UI_ACT_NONE
+    }
+    if key == UI_KEY_ESC {
+        ui_settings_cancel(mut menu)
+        return UI_ACT_CANCELLED
+    }
+    if visible.is_empty() { return UI_ACT_NONE }
+    if key == UI_KEY_UP {
+        menu.sel = if menu.sel == 0u64 {
+            visible.len() - 1u64 } else { menu.sel - 1u64 }
+    } else if key == UI_KEY_DOWN {
+        menu.sel = (menu.sel + 1u64) % visible.len()
+    } else if key == UI_KEY_LEFT {
+        if ui_settings_adjust(mut menu, -1i64) {
+            return UI_ACT_CHANGED
+        }
+    } else if key == UI_KEY_RIGHT || key == UI_KEY_ENTER {
+        if ui_settings_adjust(mut menu, 1i64) {
+            return UI_ACT_CHANGED
+        }
+    }
+    UI_ACT_NONE
+}
+
+// Mouse: row click selects (dir != 0 also adjusts that row);
+// Apply/Cancel button ids act. Returns UI_ACT_*.
+pub fn ui_settings_click(mut menu: UiSettingsMenu,
+    hit_id: u64, dir: i64) -> u64 {
+    if hit_id == UI_SET_APPLY_ID {
+        ui_settings_apply(mut menu)
+        return UI_ACT_APPLIED
+    }
+    if hit_id == UI_SET_CANCEL_ID {
+        ui_settings_cancel(mut menu)
+        return UI_ACT_CANCELLED
+    }
+    let visible = ui_settings_visible(menu)
+    if hit_id >= UI_SET_ROW_ID
+        && hit_id < UI_SET_ROW_ID + visible.len() {
+        menu.sel = hit_id - UI_SET_ROW_ID
+        if dir != 0i64
+            && ui_settings_adjust(mut menu, dir) {
+            return UI_ACT_CHANGED
+        }
+    }
+    UI_ACT_NONE
+}
+
+pub fn ui_settings_cat_label(cat: u64) -> str {
+    match cat {
+        0u64 => "Graphics",
+        1u64 => "Audio",
+        _ => "Controls",
+    }
+}
+
+pub fn ui_settings_tree(menu: UiSettingsMenu, width: f64)
+    -> UiNode {
+    let kids = Vec.new<UiNode>()
+    let tabs = Vec.new<UiNode>()
+    for cat in 0..UI_SET_CATS {
+        let label = ui_label(if cat == menu.cat {
+            "[${ui_settings_cat_label(cat)}]"
+        } else { ui_settings_cat_label(cat) }, 18.0)
+        if cat != menu.cat { label.a = 0.55 }
+        tabs.push(label)
+    }
+    let tab_row = ui_row(tabs)
+    tab_row.gap = 18.0
+    kids.push(tab_row)
+    let visible = ui_settings_visible(menu)
+    for row in 0..visible.len() {
+        let o = menu.pending.opts[visible[row]]
+        let prefix = if row == menu.sel { "> " } else { "  " }
+        let b = ui_button(UI_SET_ROW_ID + row,
+            "${prefix}${o.label}  < ${ui_setting_value_label(o)} >",
+            18.0)
+        if row == menu.sel {
+            b.bg_r = 0.16; b.bg_g = 0.20; b.bg_b = 0.24
+        }
+        kids.push(b)
+        if o.kind == UI_OPT_SLIDER {
+            let frac = (o.value - o.min) / (o.max - o.min)
+            kids.push(ui_progress(frac, width - 48.0, 8.0))
+        }
+    }
+    let actions = Vec.new<UiNode>()
+    actions.push(ui_button(UI_SET_APPLY_ID,
+        if ui_settings_dirty(menu) { "Apply *" }
+        else { "Apply" }, 18.0))
+    actions.push(ui_button(UI_SET_CANCEL_ID, "Cancel", 18.0))
+    let action_row = ui_row(actions)
+    action_row.gap = 12.0
+    kids.push(action_row)
+    let panel = ui_panel(kids)
+    panel.w = width
+    panel
+}
+
+// ---- Panels self-test (folded into ui-test verb) ---------------
+
+pub fn ui_panels_self_test() -> (u64, u64, str) {
+    let passed: u64 = 0
+    let failed: u64 = 0
+    let log = ""
+    let font = ui_font_new()
+
+    // Dialogue: typewriter, advance completes before choosing.
+    let d = ui_dialogue_new()
+    let choices = Vec.new<UiChoice>()
+    choices.push(ui_choice(11u64, "Ask about the tower"))
+    let locked = ui_choice(12u64, "Demand entry")
+    locked.enabled = false
+    choices.push(locked)
+    choices.push(ui_choice(13u64, "Leave"))
+    let opened = ui_dialogue_open(mut d, "Mara",
+        "The door remembers everyone.", choices)
+    ui_dialogue_tick(mut d, 0.1)
+    let partial = ui_dialogue_visible(d)
+    let (a1, _c1) = ui_dialogue_key(mut d, UI_KEY_ENTER)
+    if opened && partial.len() > 0u64
+        && partial.len() < d.line.len()
+        && a1 == UI_ACT_COMPLETED && ui_dialogue_done(d)
+        && ui_dialogue_visible(d) == d.line {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64; log = "${log}FAIL1 " }
+    log = "${log}dlg-typewriter=${partial.len()}/${d.line.len()} "
+
+    // Talk-spam: E-spam while open + instant re-talk suppressed,
+    // no history dupes, typewriter not restarted.
+    let hist_before = d.history.len()
+    let spam1 = ui_dialogue_open(mut d, "Mara",
+        "The door remembers everyone.", choices)
+    let spam2 = ui_dialogue_open(mut d, "Mara", "Again?",
+        choices)
+    let (aesc, _ce) = ui_dialogue_key(mut d, UI_KEY_ESC)
+    let spam3 = ui_dialogue_open(mut d, "Mara", "Again?",
+        choices)
+    ui_dialogue_tick(mut d, 0.25)
+    ui_dialogue_tick(mut d, 0.25)
+    let reopened = ui_dialogue_open(mut d, "Mara",
+        "Back so soon?", choices)
+    if !spam1 && !spam2 && !spam3 && reopened
+        && d.suppressed == 3u64 && d.opens == 2u64
+        && aesc == UI_ACT_CLOSED
+        && d.history.len() == hist_before + 1u64 {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64; log = "${log}FAIL2 " }
+    log = "${log}dlg-spam-suppressed=${d.suppressed} "
+
+    // Selection skips disabled, wraps; digit + mouse choose.
+    ui_dialogue_advance(mut d) // complete line
+    ui_dialogue_key(mut d, UI_KEY_DOWN)
+    let sel_after_down = d.sel
+    ui_dialogue_key(mut d, UI_KEY_DOWN)
+    let sel_wrapped = d.sel
+    let (a2, c2) = ui_dialogue_key(mut d,
+        UI_KEY_DIGIT + 3u64)
+    if sel_after_down == 2u64 && sel_wrapped == 0u64
+        && a2 == UI_ACT_CHOSE && c2 == 13u64
+        && d.history[d.history.len() - 1u64].choice_id
+            == 13u64 {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64; log = "${log}FAIL3 " }
+
+    // Tree emits hit rects; hover+click via hit ids; disabled
+    // click is a no-op. History tree builds.
+    let tree = ui_dialogue_tree(d, 560.0)
+    let dd = ui_draw_new()
+    ui_emit_root(mut dd, font, tree, ui_pointer_new())
+    ui_dialogue_hover(mut d, UI_DLG_CHOICE_ID + 2u64)
+    let hover_sel = d.sel
+    let (a3, _c3) = ui_dialogue_click(mut d,
+        UI_DLG_CHOICE_ID + 1u64)
+    let (a4, c4) = ui_dialogue_click(mut d,
+        UI_DLG_CHOICE_ID + 0u64)
+    let hist_tree = ui_dialogue_history_tree(d, 4u64, 560.0)
+    let (hw, hh) = ui_measure(hist_tree)
+    if dd.hits.len() == 4u64 && dd.root_w == 560.0
+        && hover_sel == 2u64 && a3 == UI_ACT_NONE
+        && a4 == UI_ACT_CHOSE && c4 == 11u64
+        && hw == 560.0 && hh > 40.0 {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64; log = "${log}FAIL4 " }
+    log = "${log}dlg-hits=${dd.hits.len()} "
+
+    // Wrap: no line over cols, long word hard-split.
+    let wrapped = ui_wrap_text(
+        "one two three four five", 7u64)
+    let wrap_ok = wrapped.len() >= 3u64
+    for line in wrapped {
+        if line.len() > 7u64 { wrap_ok = false }
+    }
+    if wrap_ok
+        && ui_wrap_text("abcdefghij", 4u64).len() == 3u64 {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64; log = "${log}FAIL5 " }
+
+    // Dawn refresh: door/table state visible after reckoning.
+    let w = hh_demo_world()
+    let morning = hh_sleep_reckon(mut w)
+    let dawn = ui_dawn_refresh(morning, w, 0u64)
+    let dawn_tree = ui_dawn_tree(dawn, 420.0)
+    let (dw, dh) = ui_measure(dawn_tree)
+    if dawn.day == morning.day && dawn.door_locked
+        && dawn.door_open == 0.0 && !dawn.door_admitted
+        && dawn.table_food == w.households[0u64].food
+        && dw == 420.0 && dh > 80.0 {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64; log = "${log}FAIL6 " }
+    log = "${log}dawn day=${dawn.day} door-locked=${dawn.door_locked} table=${dawn.table_food} "
+
+    // Minimap projection: centre, north up, east right, zoom.
+    let m = ui_minimap_new(220.0, -500.0, -500.0, 25.0,
+        40u64, 40u64)
+    m.cx = 100.0; m.cz = 100.0
+    let (cx0, cy0, cin) = ui_map_project(m, 100.0, 100.0, 0.0)
+    let (nx0, ny0, _nin) = ui_map_project(m, 100.0, 0.0, 0.0)
+    let (ex0, _ey0, _ein) = ui_map_project(m, 200.0, 100.0, 0.0)
+    let zoom_before = ui_map_zoom_radius(m.zoom)
+    ui_map_zoom(mut m, 1i64)
+    ui_map_zoom(mut m, 1i64)
+    ui_map_zoom(mut m, 1i64) // clamps at max zoom-in
+    if cx0 == 110.0 && cy0 == 110.0 && cin && ny0 < cy0
+        && nx0 == cx0 && ex0 > cx0
+        && zoom_before == 100.0 && m.zoom == 3u64
+        && ui_map_zoom_radius(m.zoom) == 50.0 {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64; log = "${log}FAIL7 " }
+    m.zoom = 2u64
+
+    // Compass + rotating map: facing east, north is left.
+    m.rotate = true
+    let (rnx, rny) = ui_map_north(m, 1.5707963267948966)
+    let (ahead_x, ahead_y, _ain) = ui_map_project(m,
+        200.0, 100.0, 1.5707963267948966)
+    m.rotate = false
+    if ui_compass_label(0.0) == "N"
+        && ui_compass_label(1.5707963267948966) == "E"
+        && ui_compass_label(3.14159265358979) == "S"
+        && rnx < 110.0 && rny > 100.0 && rny < 120.0
+        && ahead_y < 110.0
+        && ahead_x > 100.0 && ahead_x < 120.0 {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64; log = "${log}FAIL8 " }
+
+    // Fog + markers: NPC hidden unexplored, shown after reveal;
+    // far quest clamps to rim; door/table follow fog.
+    let markers = Vec.new<UiMapMarker>()
+    markers.push(ui_map_marker(UI_MARK_PLAYER, 0u64,
+        100.0, 100.0))
+    markers.push(ui_map_marker(UI_MARK_NPC, 5u64, 120.0, 100.0))
+    markers.push(ui_map_marker(UI_MARK_QUEST, 9u64,
+        900.0, 100.0))
+    markers.push(ui_map_marker(UI_MARK_DOOR, 0u64,
+        110.0, 90.0))
+    let before = ui_map_points(m, markers, 0.0)
+    let newly = ui_map_reveal(mut m, 100.0, 100.0, 60.0)
+    let after = ui_map_points(m, markers, 0.0)
+    let quest_clamped = false
+    for p in after {
+        if p.kind == UI_MARK_QUEST && p.clamped
+            && p.x == m.size - 6.0 { quest_clamped = true }
+    }
+    if before.len() == 2u64 && after.len() == 4u64
+        && newly > 0u64 && quest_clamped
+        && ui_map_explored_at(m, 120.0, 100.0)
+        && !ui_map_explored_at(m, -400.0, -400.0)
+        && ui_map_explored_frac(m) > 0.0
+        && ui_map_explored_frac(m) < 0.5 {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64; log = "${log}FAIL9 " }
+    log = "${log}map markers=${before.len()}->${after.len()} explored=${ui_map_explored_frac(m)} "
+
+    // Minimap emit produces quads incl. fog + dots + N.
+    let md = ui_draw_new()
+    ui_minimap_emit(mut md, font, m, markers, 0.0, 16.0, 16.0)
+    if md.quads.len() > 10u64 {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64; log = "${log}FAIL10 " }
+    log = "${log}map-quads=${md.quads.len()} "
+
+    // Settings: keyboard adjust, dirty, cancel restores.
+    let menu = ui_settings_menu_new(ui_settings_defaults())
+    let act1 = ui_settings_key(mut menu, UI_KEY_RIGHT)
+    let quality = ui_settings_get(menu.pending, "quality")
+    let dirty1 = ui_settings_dirty(menu)
+    ui_settings_key(mut menu, UI_KEY_ESC)
+    if act1 == UI_ACT_CHANGED && quality == 2.0 && dirty1
+        && !ui_settings_dirty(menu)
+        && ui_settings_get(menu.pending, "quality") == 1.0 {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64; log = "${log}FAIL11 " }
+
+    // Tab cycles category; slider steps+clamps; apply sticks.
+    ui_settings_key(mut menu, UI_KEY_TAB)
+    let audio_cat = menu.cat
+    ui_settings_key(mut menu, UI_KEY_RIGHT)
+    ui_settings_key(mut menu, UI_KEY_RIGHT)
+    ui_settings_key(mut menu, UI_KEY_RIGHT)
+    ui_settings_key(mut menu, UI_KEY_RIGHT)
+    ui_settings_key(mut menu, UI_KEY_RIGHT)
+    let master = ui_settings_get(menu.pending, "master")
+    let act_apply = ui_settings_click(mut menu,
+        UI_SET_APPLY_ID, 0i64)
+    if audio_cat == UI_SET_AUDIO && master == 1.0
+        && act_apply == UI_ACT_APPLIED
+        && ui_settings_get(menu.applied, "master") == 1.0
+        && !ui_settings_dirty(menu) {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64; log = "${log}FAIL12 " }
+    log = "${log}settings master=${master} "
+
+    // Toggle + choice wrap via keys; tree hit rows.
+    ui_settings_key(mut menu, UI_KEY_TAB) // controls
+    ui_settings_key(mut menu, UI_KEY_DOWN) // invert_y
+    ui_settings_key(mut menu, UI_KEY_ENTER)
+    let inverted = ui_settings_get(menu.pending, "invert_y")
+    ui_settings_cancel(mut menu)
+    menu.cat = UI_SET_GRAPHICS
+    menu.sel = 0u64
+    ui_settings_key(mut menu, UI_KEY_LEFT) // Med -> Low
+    ui_settings_key(mut menu, UI_KEY_LEFT) // wraps -> Ultra
+    let wrapped_quality = ui_settings_get(menu.pending,
+        "quality")
+    ui_settings_cancel(mut menu)
+    let set_tree = ui_settings_tree(menu, 520.0)
+    let sd = ui_draw_new()
+    ui_emit_root(mut sd, font, set_tree, ui_pointer_new())
+    if inverted == 1.0 && wrapped_quality == 3.0
+        && sd.hits.len() == 7u64 && sd.root_w == 520.0 {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64; log = "${log}FAIL13 " }
+
+    // Persistence: round-trip byte-stable, clamp, unknown key
+    // ignored, bad magic refused to defaults.
+    let s = ui_settings_defaults()
+    ui_settings_set(mut s, "quality", 3.0)
+    ui_settings_set(mut s, "master", 0.35)
+    ui_settings_set(mut s, "fov", 500.0) // clamps to 90
+    let text1 = ui_settings_serialize(s)
+    let (parsed, ok1) = ui_settings_parse(text1)
+    let text2 = ui_settings_serialize(parsed)
+    let (clamped, ok2) = ui_settings_parse(
+        "cannibal-settings 1\nquality 99000\nbogus 5\nend\n")
+    let (refused, ok3) = ui_settings_parse("nope\nquality 0\n")
+    if ok1 && text1 == text2
+        && ui_settings_get(parsed, "fov") == 90.0
+        && ok2 && ui_settings_get(clamped, "quality") == 3.0
+        && !ok3
+        && ui_settings_get(refused, "quality") == 1.0 {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64; log = "${log}FAIL14 " }
+    log = "${log}settings-roundtrip=${text1 == text2} "
+
+    (passed, failed, log)
+}
+
+test "ui dialogue spam-safe typewriter choices history" {
+    let (passed, failed, log) = ui_panels_self_test()
+    dbg(log)
+    dbg(passed)
+    dbg(failed)
+    assert failed == 0u64
+    assert passed >= 13u64
+}
+
+test "ui settings serialise parse clamp refuse" {
+    let s = ui_settings_defaults()
+    ui_settings_set(mut s, "sensitivity", 2.5)
+    let (parsed, ok) = ui_settings_parse(
+        ui_settings_serialize(s))
+    assert ok
+    assert ui_settings_get(parsed, "sensitivity") == 2.5
+    assert ui_setting_value_label(parsed.opts[0u64]) == "Med"
+}
+
+test "ui minimap fog compass zoom" {
+    let m = ui_minimap_new(200.0, -100.0, -100.0, 10.0,
+        20u64, 20u64)
+    assert ui_map_explored_frac(m) == 0.0
+    ui_map_reveal(mut m, 0.0, 0.0, 25.0)
+    assert ui_map_explored_at(m, 0.0, 0.0)
+    assert ui_compass_label(-1.5707963267948966) == "W"
 }

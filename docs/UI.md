@@ -55,6 +55,16 @@ MSDF atlas can replace the segment source later behind the
 same label widget if a real typeface is wanted; layout,
 surfaces and pointer do not change.
 
+SDF atlas (augment, `ui_font.blood`): same stroke table
+CPU-rasterised to a signed-distance atlas -- 16x6 tiles of
+24x40, tile covers glyph x -1..5 / y -3..7, byte 128 = edge,
+spread 1 unit, stroke half-width 0.35. `sdf_atlas_build`,
+`sdf_atlas_uv`, `sdf_atlas_sample` (bilinear, glyph units),
+`sdf_atlas_coverage` (AA width in glyph units). One quad +
+one fetch per glyph where a surface wants it; ink area
+scale-stable 12-192 px (unit test). GPU upload/shader wiring
+owed; segment path remains the live renderer.
+
 ## GPU contract
 
 - Vertex 76 B: pos3, a2, b2, col4, border4, misc4
@@ -96,3 +106,42 @@ revisit if menus grow), UI in offscreen shot verbs.
   content hash; only changed text/graph slots re-upload.
   Surface transforms upload per frame (~64 B each). Fade and
   graph heights are quantised so hashes hit.
+
+## Dialogue, minimap, settings, dawn (pure logic)
+
+In `src/ui.blood`, headless-tested via `ui-test`
+(`ui_panels_self_test` folded in). Play wiring owed (below);
+no GPU/play changes in this slice.
+
+- **Dialogue** (`UiDialogue`): speaker, typewriter line
+  (`ui_dialogue_tick`/`visible`), choices as buttons
+  (keyboard up/down skips disabled, digits, Enter, Esc;
+  mouse hover/click by hit id), capped history + history
+  tree. **Talk-spam safe**: open while open or re-talk to
+  the same speaker within 0.35 s of closing is suppressed
+  and counted — no restart, stacking, or history dupes.
+  Advance completes the line before any choice fires.
+- **Dawn state** (`UiDawnState`): after `hh_sleep_reckon`,
+  door locked/open/admitted and table food are explicit UI
+  fields + a minimal panel (day, door, table, work, hungry),
+  not buried in a summary line.
+- **Minimap** (`UiMinimap`): world→map projection (north-up
+  or rotate-to-facing), 4 zoom levels (400/200/100/50 m
+  half-extent), compass label + north rim marker, explored
+  fog mask (`ui_map_reveal`), markers player/NPC/quest/
+  door/table — NPC/door/table hide unexplored, quest clamps
+  to the rim. `ui_minimap_emit` draws fog cells, dots, "N"
+  into the existing quad stream.
+- **Settings** (`UiSettingsMenu`): graphics/audio/controls
+  options (choice/slider/toggle), pending vs applied with
+  Apply/Cancel/reset, dirty flag, keyboard (arrows/Tab/
+  Enter/Esc) + mouse rows, text persistence
+  (`cannibal-settings 1`, milli values, clamp on parse,
+  unknown keys ignored, bad magic refused to defaults).
+
+Wiring owed in play/gpu (not in this slice): map real keys/
+mouse to `UI_KEY_*`/hit ids, feed NPC lines + choices,
+centre minimap on player + reveal per step + quest/door/
+table marker sources, show dawn panel after sleep, apply
+settings to renderer/audio/input and load/save the file,
+render these trees in the overlay batch.

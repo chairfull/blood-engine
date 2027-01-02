@@ -516,6 +516,203 @@ pub fn biome_col(b: u64) -> Col {
     else { col(0.22, 0.48, 0.16) }               // grass
 }
 
+// ---- splat blending -------------------------------------------------
+// Smooth multi-layer weights per sample, normalised to sum 1.
+// Layers: 0 grass, 1 dirt, 2 rock, 3 sand, 4 snow, 5 forest
+// floor. Road and water stay separate masks (not layers): a
+// shader blends road surface / water over the terrain layers.
+// Dominant `biome` on the tile is unchanged (scatter/nav and
+// existing consumers keep reading it); weights are a side bake
+// (`terrain_splat_bake`) so TerrainTile's shape does not change.
+// GPU consumption (gpu.blood, not edited here): upload the flat
+// bake as two RGBA textures (grass/dirt/rock/sand, snow/forest/
+// road/water) or a 6-layer array, sample bilinear in the terrain
+// fragment shader, blend per-layer albedo/roughness by weight,
+// then road colour by road mask; water mask feeds shore foam.
+pub const SPLAT_GRASS: u64 = 0
+pub const SPLAT_DIRT: u64 = 1
+pub const SPLAT_ROCK: u64 = 2
+pub const SPLAT_SAND: u64 = 3
+pub const SPLAT_SNOW: u64 = 4
+pub const SPLAT_FOREST: u64 = 5
+pub const SPLAT_LAYERS: u64 = 6
+
+pub struct SplatSample {
+    w: Vec<f64>   // SPLAT_LAYERS weights, sum 1
+    road: f64     // 0..1 road surface mask
+    water: f64    // 0..1 submerged mask
+}
+
+fn splat_band(x: f64, lo: f64, hi: f64) -> f64 {
+    if hi <= lo { if x >= hi { 1.0 } else { 0.0 } }
+    else { smooth(clampf((x - lo) / (hi - lo), 0.0, 1.0)) }
+}
+
+// Pure weight rules: height/slope/biome/moisture in, smooth
+// weights out. Every rule is a smoothstep band, so adjacent
+// samples blend instead of popping at a threshold.
+pub fn splat_weights(height: f64, slope: f64, biome: u64,
+    moisture: f64, road_mask: f64, water_level: f64)
+    -> SplatSample {
+    let m = clampf(moisture, 0.0, 1.0)
+    let dry = 1.0 - m
+    let flat = 1.0 - splat_band(slope, 0.35, 0.95)
+    let snowline = splat_band(height, 50.0, 72.0)
+    let shore = 1.0 - splat_band(height - water_level, 0.4, 3.2)
+    let road = smooth(clampf(road_mask, 0.0, 1.0))
+    // Worn dirt shoulder just off the road surface.
+    let shoulder = splat_band(road_mask, 0.03, 0.35)
+        * (1.0 - splat_band(road_mask, 0.45, 0.85))
+    let grass = 0.12 + 1.15 * m * flat * (1.0 - snowline)
+        * (1.0 - shore * 0.85)
+    let dirt = 0.04 + 0.85 * dry * dry * flat
+        * (1.0 - snowline) + 1.5 * shoulder
+        + 0.35 * splat_band(slope, 0.30, 0.70)
+            * (1.0 - splat_band(slope, 0.80, 1.20))
+    let rock = 0.02 + 2.6 * splat_band(slope, 0.45, 1.0)
+        + 0.5 * snowline * splat_band(slope, 0.55, 0.95)
+    let sand = 0.01 + 2.4 * shore * flat
+        + 0.7 * dry * (1.0 - splat_band(height, 14.0, 30.0))
+            * flat * (1.0 - snowline)
+    let snow = 0.01 + 2.8 * snowline
+        * (1.0 - splat_band(slope, 0.75, 1.15))
+        * (0.55 + 0.45 * m)
+    let forest = 0.01 + 0.55 * m * flat * (1.0 - snowline)
+        * (1.0 - shore)
+    // Authored biome stamp biases, never hard-selects.
+    let w = Vec.filled<f64>(SPLAT_LAYERS, 0.0)
+    w[SPLAT_GRASS] = grass
+    w[SPLAT_DIRT] = dirt
+    w[SPLAT_ROCK] = rock
+    w[SPLAT_SAND] = sand
+    w[SPLAT_SNOW] = snow
+    w[SPLAT_FOREST] = forest
+    if biome == 0u64 { w[SPLAT_GRASS] = w[SPLAT_GRASS] + 0.55 }
+    else if biome == 1u64 { w[SPLAT_ROCK] = w[SPLAT_ROCK] + 1.1 }
+    else if biome == 2u64 { w[SPLAT_SAND] = w[SPLAT_SAND] + 1.1 }
+    else if biome == 3u64 { w[SPLAT_SNOW] = w[SPLAT_SNOW] + 1.1 }
+    else if biome == 4u64 {
+        w[SPLAT_FOREST] = w[SPLAT_FOREST] + 1.9
+        w[SPLAT_GRASS] = w[SPLAT_GRASS] + 0.25
+    }
+    let sum: f64 = 0.0
+    for i in 0..SPLAT_LAYERS { sum = sum + w[i] }
+    for i in 0..SPLAT_LAYERS { w[i] = w[i] / sum }
+    SplatSample { w: w, road: road,
+        water: 1.0 - splat_band(height - water_level, -0.6, 0.35) }
+}
+
+// Moisture field: seeded low-frequency noise, wetter near the
+// water level and in low ground. Deterministic in world coords,
+// so streaming cells agree on shared edges.
+pub fn terrain_moisture(doc: StampDoc, x: f64, z: f64,
+    height: f64) -> f64 {
+    let n = fbm(doc.seed + 913u64, x / 190.0, z / 190.0)
+        * 0.5 + 0.5
+    let low = 1.0 - splat_band(height - doc.water, 2.0, 34.0)
+    clampf(0.68 * n + 0.42 * low - 0.06, 0.0, 1.0)
+}
+
+// Flat bake: n*n*SPLAT_LAYERS weights, sample-major. Road and
+// water masks already live on the tile (road_mask) / derive
+// from height vs doc.water, so they are not duplicated here.
+pub fn terrain_splat_bake(doc: StampDoc, tile: TerrainTile)
+    -> Vec<f64> {
+    let n = tile.n
+    let step = tile.size / (n - 1u64).to_f64()
+    let out = Vec.filled<f64>(n * n * SPLAT_LAYERS, 0.0)
+    for iz in 0..n {
+        for ix in 0..n {
+            let i = iz * n + ix
+            let x = tile.ox + ix.to_f64() * step
+            let z = tile.oz + iz.to_f64() * step
+            let s = splat_weights(tile.height[i],
+                tile_slope(tile, ix, iz), tile.biome[i],
+                terrain_moisture(doc, x, z, tile.height[i]),
+                tile.road_mask[i], doc.water)
+            for layer in 0..SPLAT_LAYERS {
+                out[i * SPLAT_LAYERS + layer] = s.w[layer]
+            }
+        }
+    }
+    out
+}
+
+// Bilinear splat at a world point (weights renormalised after
+// interpolation; road/water masks interpolated too).
+pub fn terrain_splat_sample(doc: StampDoc, tile: TerrainTile,
+    x: f64, z: f64) -> SplatSample {
+    let n = tile.n
+    let fx = clampf((x - tile.ox) / tile.size, 0.0, 1.0)
+        * (n - 1u64).to_f64()
+    let fz = clampf((z - tile.oz) / tile.size, 0.0, 1.0)
+        * (n - 1u64).to_f64()
+    let ix = fx.floor().to_u64()
+    let iz = fz.floor().to_u64()
+    let jx = std.num.min(ix + 1u64, n - 1u64)
+    let jz = std.num.min(iz + 1u64, n - 1u64)
+    let tx = fx - ix.to_f64()
+    let tz = fz - iz.to_f64()
+    let w = Vec.filled<f64>(SPLAT_LAYERS, 0.0)
+    let road: f64 = 0.0
+    let water: f64 = 0.0
+    for (cx, cz, cw) in [(ix, iz, (1.0 - tx) * (1.0 - tz)),
+        (jx, iz, tx * (1.0 - tz)), (ix, jz, (1.0 - tx) * tz),
+        (jx, jz, tx * tz)] {
+        let i = cz * n + cx
+        let wx = tile.ox + cx.to_f64() * tile.size
+            / (n - 1u64).to_f64()
+        let wz = tile.oz + cz.to_f64() * tile.size
+            / (n - 1u64).to_f64()
+        let s = splat_weights(tile.height[i],
+            tile_slope(tile, cx, cz), tile.biome[i],
+            terrain_moisture(doc, wx, wz, tile.height[i]),
+            tile.road_mask[i], doc.water)
+        for layer in 0..SPLAT_LAYERS {
+            w[layer] = w[layer] + s.w[layer] * cw
+        }
+        road = road + s.road * cw
+        water = water + s.water * cw
+    }
+    let sum: f64 = 0.0
+    for layer in 0..SPLAT_LAYERS { sum = sum + w[layer] }
+    if sum > 0.000001 {
+        for layer in 0..SPLAT_LAYERS { w[layer] = w[layer] / sum }
+    }
+    SplatSample { w: w, road: road, water: water }
+}
+
+pub fn splat_layer_col(layer: u64) -> Col {
+    if layer == SPLAT_DIRT { col(0.42, 0.32, 0.20) }
+    else if layer == SPLAT_ROCK { col(0.32, 0.30, 0.29) }
+    else if layer == SPLAT_SAND { col(0.76, 0.66, 0.42) }
+    else if layer == SPLAT_SNOW { col(0.92, 0.94, 0.97) }
+    else if layer == SPLAT_FOREST { col(0.10, 0.30, 0.12) }
+    else { col(0.22, 0.48, 0.16) }
+}
+
+// CPU colour for the vertex path; a GPU shader blends the same
+// weights over textured layers instead of flat colours.
+pub fn splat_color(s: SplatSample) -> Col {
+    let c = col(0.0, 0.0, 0.0)
+    for layer in 0..SPLAT_LAYERS {
+        let lc = splat_layer_col(layer)
+        c = col(c.r + lc.r * s.w[layer],
+            c.g + lc.g * s.w[layer], c.b + lc.b * s.w[layer])
+    }
+    let c2 = clerp(c, col(0.45, 0.38, 0.30),
+        clampf(s.road * 1.25, 0.0, 1.0))
+    clerp(c2, col(0.30, 0.34, 0.30), s.water * 0.45)
+}
+
+pub fn splat_dominant(s: SplatSample) -> u64 {
+    let best: u64 = 0
+    for layer in 1..SPLAT_LAYERS {
+        if s.w[layer] > s.w[best] { best = layer }
+    }
+    best
+}
+
 fn terrain_vertex(tile: TerrainTile, ix: u64, iz: u64,
     eye: V3) -> (V3, Col) {
     let n = tile.n
@@ -533,14 +730,18 @@ fn terrain_vertex(tile: TerrainTile, ix: u64, iz: u64,
     let dhz = (tile.height[zp * n + ix] - tile.height[zm * n + ix])
         / (step * 2.0)
     let normal = vnorm(v3(-dhx, 1.0, -dhz))
-    let albedo = biome_col(tile.biome[i])
-    // Dry grass variation + road blend.
+    // Splat-blended albedo (was dominant biome_col + road lerp:
+    // hard edges). Vertex path has no doc, so moisture is the
+    // height/water approximation; terrain_splat_bake carries
+    // the seeded moisture field for the GPU path.
+    let slope = (dhx * dhx + dhz * dhz).sqrt()
+    let moist = clampf(0.62 - splat_band(h - tile.water,
+        2.0, 34.0) * 0.35, 0.0, 1.0)
+    let albedo = splat_color(splat_weights(h, slope,
+        tile.biome[i], moist, tile.road_mask[i], tile.water))
     let vary = 0.88 + 0.24 * hash2(99u64, ix.to_i64() / 3i64,
         iz.to_i64() / 3i64)
-    let c = cscale(albedo, vary)
-    let road_c = col(0.45, 0.38, 0.30)
-    let c2 = clerp(c, road_c, clampf(tile.road_mask[i] * 1.4,
-        0.0, 1.0))
+    let c2 = cscale(albedo, vary)
     let lit = shade(normal, c2)
     // Distance fog toward horizon colour, baked per vertex.
     let dx = x - eye.x
@@ -776,4 +977,92 @@ test "stamp doc scaled grows world, keeps heights" {
     let same = stamp_doc_scaled(big, 1.0)
     assert same.size == 4000.0
     assert same.stamps[0u64].pts[0u64] == -600.0
+}
+
+test "splat weights normalised and rules pick right layers" {
+    // Normalised + bounded over a height/slope/moisture sweep.
+    for hi in 0..9u64 {
+        for si in 0..7u64 {
+            for mi in 0..5u64 {
+                let s = splat_weights(hi.to_f64() * 14.0 - 4.0,
+                    si.to_f64() * 0.25, (hi + si) % 5u64,
+                    mi.to_f64() * 0.25, 0.0, 1.0)
+                let sum: f64 = 0.0
+                for layer in 0..SPLAT_LAYERS {
+                    assert s.w[layer] >= 0.0 && s.w[layer] <= 1.0
+                    sum = sum + s.w[layer]
+                }
+                assert sum > 0.999 && sum < 1.001
+            }
+        }
+    }
+    // Moist low flat grassland; dry low flat goes dirt/sand.
+    let wet = splat_weights(10.0, 0.05, 0u64, 0.95, 0.0, 1.0)
+    assert splat_dominant(wet) == SPLAT_GRASS
+    let dry = splat_weights(10.0, 0.05, 0u64, 0.02, 0.0, -50.0)
+    assert dry.w[SPLAT_DIRT] + dry.w[SPLAT_SAND]
+        > wet.w[SPLAT_DIRT] + wet.w[SPLAT_SAND] + 0.25
+    // Steep is rock even high up; high flat is snow.
+    let cliff = splat_weights(85.0, 1.4, 3u64, 0.6, 0.0, 1.0)
+    assert splat_dominant(cliff) == SPLAT_ROCK
+    let peak = splat_weights(85.0, 0.08, 3u64, 0.6, 0.0, 1.0)
+    assert splat_dominant(peak) == SPLAT_SNOW
+    assert peak.w[SPLAT_SNOW] > 0.55
+    // Shore is sand, submerged sets the water mask.
+    let shore = splat_weights(1.6, 0.05, 0u64, 0.5, 0.0, 1.0)
+    assert splat_dominant(shore) == SPLAT_SAND
+    assert shore.water < 0.2
+    let under = splat_weights(-3.0, 0.05, 0u64, 0.5, 0.0, 1.0)
+    assert under.water > 0.95
+    // Forest biome biases forest floor without hard-selecting.
+    let woods = splat_weights(12.0, 0.1, 4u64, 0.8, 0.0, 1.0)
+    assert splat_dominant(woods) == SPLAT_FOREST
+    assert woods.w[SPLAT_GRASS] > 0.1
+    // Road core is a mask; shoulder wears to dirt.
+    let road = splat_weights(10.0, 0.05, 0u64, 0.8, 1.0, 1.0)
+    assert road.road > 0.95
+    let shoulder = splat_weights(10.0, 0.05, 0u64, 0.8, 0.25, 1.0)
+    assert shoulder.w[SPLAT_DIRT] > wet.w[SPLAT_DIRT] + 0.15
+    assert shoulder.road > 0.05 && shoulder.road < 0.6
+    // Smooth: small height steps move weights a little, no pop.
+    let prev = splat_weights(48.0, 0.1, 0u64, 0.6, 0.0, 1.0)
+    for k in 1..21u64 {
+        let cur = splat_weights(48.0 + k.to_f64() * 1.5, 0.1,
+            0u64, 0.6, 0.0, 1.0)
+        for layer in 0..SPLAT_LAYERS {
+            let d = cur.w[layer] - prev.w[layer]
+            assert d < 0.12 && d > -0.12
+        }
+        prev = cur
+    }
+}
+
+test "splat bake deterministic, normalised, sample agrees" {
+    let doc = stamp_doc_parse(move std.bytes.of_str(
+        "seed 42\nsize 400\nwater 1\nstamp 0 80 60 1 1 4 -200 -200 0 -200 0 0 -200 0\npad 8 30 0 0 0 4 40 40 120 40 120 120 40 120\nroad 5 0.08 3 -180 160 0 80 160 40\n"))
+    let tile = terrain_bake(doc, 65u64)
+    let a = terrain_splat_bake(doc, tile)
+    let b = terrain_splat_bake(doc, tile)
+    assert a.len() == 65u64 * 65u64 * SPLAT_LAYERS
+    for i in 0..a.len() { assert a[i] == b[i] }
+    for i in 0..65u64 * 65u64 {
+        let sum: f64 = 0.0
+        for layer in 0..SPLAT_LAYERS {
+            sum = sum + a[i * SPLAT_LAYERS + layer]
+        }
+        assert sum > 0.999 && sum < 1.001
+    }
+    // Mountain corner carries rock/snow; pad centre does not.
+    let peak = terrain_splat_sample(doc, tile, -150.0, -150.0)
+    let pad = terrain_splat_sample(doc, tile, 80.0, 80.0)
+    assert peak.w[SPLAT_ROCK] + peak.w[SPLAT_SNOW]
+        > pad.w[SPLAT_ROCK] + pad.w[SPLAT_SNOW] + 0.2
+    // On the road spline the road mask is up.
+    let on_road = terrain_splat_sample(doc, tile, 0.0, 80.0)
+    assert on_road.road > 0.4
+    // Moisture is a field in range, wetter low than high here.
+    let m_low = terrain_moisture(doc, 80.0, 80.0, 2.0)
+    let m_high = terrain_moisture(doc, 80.0, 80.0, 80.0)
+    assert m_low >= 0.0 && m_low <= 1.0
+    assert m_low > m_high
 }

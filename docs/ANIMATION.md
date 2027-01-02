@@ -57,14 +57,27 @@ by name: a GLB with idle/walk/run/sit animations bakes the
 whole set, and `gltf_add_animations` appends clips from
 animation-only GLBs (same name replaces) before baking.
 `anim_clip_set` is the actor entry point: loco set +
-sit/lie/drive mount clips + `authored_mask` (1 idle, 2
-walk, 4 run, 8 sit, 16 lie, 32 drive). Name matching is
+sit/lie/drive mount clips + authored gesture clips
+(`gestures[kind]`, empty name = procedural fallback) +
+`authored_mask` (1 idle, 2 walk, 4 run, 8 sit, 16 lie,
+32 drive, 64 talk, 128 wave, 256 nod, 512 shake, 1024
+shrug, 2048 point, 4096 reach). Name matching is
 normalised-contains over aliases (idle/stand, walk,
 run/sprint, strafeleft/right, backpedal, sit/seated/chair,
-lie/sleep/bed, drive/cart). Authored clips replace
-derivation clip-for-clip through the same `AnimClip`
-shape, root track extracted per clip; missing slots derive
-from the authored walk (or the legacy single clip).
+lie/sleep/bed, drive/cart, talk/conversation/chat,
+wave/greeting, point, reach/pickup/opendoor/door, shrug,
+nod, headshake); gesture slots claim after loco/mount and
+skip claimed clips, so one baked clip fills one slot.
+Authored clips replace derivation clip-for-clip through
+the same `AnimClip` shape, root track extracted per clip;
+missing slots derive from the authored walk (or the
+legacy single clip). A travelling authored loco clip
+moves its blend node to its natural speed (stride /
+duration, clamped walk 0.5-2.4, run 2.4-7.0 m/s) so
+playback is ~1x at the node; phase still divides ground
+speed by stride, feet match at every blend. Seat-origin
+authored sit/drive clips (ankles below ground) are
+root-shifted so feet land at rest ankle height.
 Legacy `channels`/`duration` mirror clip 0 everywhere.
 
 ## Mount poses (sit / lie / drive)
@@ -75,21 +88,29 @@ pose clip is built from the rig by limb-direction targets
 chair/cart, whole-body pitch-back for bed, hands forward
 for drive, hands to thighs for chair) with a breath key.
 Pose origin is the ground under the seat and hips are
-already lowered in the pose — instance placement must not
-also apply `pawn_pose_drop` for these clips.
+already lowered in the pose. A mounted pawn pos is the
+seat point, so instance placement subtracts
+`pawn_pose_drop` exactly once as the seat→ground
+conversion — that is not a second lowering, and nothing
+may apply another drop on top of the clip.
 `anim_state_set_pose` enters/leaves a pose: entry runs the
 foot-plant transition solver against the current loco clip
 (feet stay planted while hips drop), `anim_state_pose_step`
 eases the crossfade, `anim_state_pose_set` builds
 loco → mount crossfade → gesture → look → foot IK (IK
-fades out as the mount takes over). Play wiring is the
-integration step; the state API is headless-proven.
+fades out as the mount takes over).
 
 ## Dialogue gestures
 
 Additive layers over any base pose: nod, shake, shrug,
-wave, point, talk-hands (`anim_gesture_layer`, one-shot
-sin envelope ~1.1 s, talk loops). Arms are detected in
+wave, point, reach (handle/seat/table), talk-hands
+(`anim_gesture_layer`, one-shot sin envelope ~1.1 s, talk
+loops, weight eases in/out). Authored gesture/talk clips
+win over the procedural layer and blend upper-body-masked
+(spine/neck/head/arms; hips/legs stay with the base), so
+a standing talk clip gestures over a seated or walking
+base without standing the actor up; while moving,
+gesture weight shrinks to 0.4. Arms are detected in
 the rig (lateral spine branches: upper arm/elbow/hand per
 side, T- and A-pose alike) and driven by limb-direction
 targets, no bone axes. `anim_gesture_for_line` maps a
@@ -183,20 +204,31 @@ full blend state. 500 synthetic crowd states quantise to
 far fewer buckets (asserted); play prints
 `anim-cache=uses/lookups anim-buckets=N` on exit.
 
-## Play demo
+## Play
 
-Player body faces aim yaw while moving (strafe/backpedal
-read through the 2D tree; previously body faced velocity).
-Player instance rotation now maps model +Z onto pawn
-forward (`rot_y(pi - face_yaw)`, same fix in stream) — the
-body previously faced backward. NPCs look at the player
-head inside 14 m, player upper body aims with camera
-pitch/yaw, feet IK on terrain for both. Near (<25 m) actors
-evaluate exactly per frame; far NPCs use the pose cache.
-Exit line: `anim-evals`, `anim-cache`, `anim-buckets`,
-`anim-transitions`. R9 verdict owed: strafe/back feel,
-NPC look-at, foot planting on slopes, frame-mean vs the
-pre-anim build at 20/50 NPCs.
+Play runs the full clip set (`play_anim_new` →
+`anim_clip_set`): authored idle/walk/run/strafe/back in
+the blend tree, pawn pose drives sit/lie/drive mount
+clips for NPCs and the player body (mounted loco input
+zeroes — cart velocity is not legs), mount entry reaches
+for the seat, and barks drive dialogue gestures (line →
+wave/point/shrug/shake/nod, then talk hands for the bark
+panel, fade out; seated speakers gesture over the sit
+clip). During the mount crossfade, fill adds back the
+uneased share of the placement pose-drop so the body
+sinks once. Mounted/gesturing actors always evaluate
+exactly (the far pose cache key carries neither pose nor
+gesture); other far NPCs use the cache. Player body faces
+aim yaw while moving (strafe/backpedal read through the
+2D tree). NPCs look at the player head inside 14 m,
+player upper body aims with camera pitch/yaw, feet IK on
+terrain for both. Exit line: `anim-evals`, `anim-cache`,
+`anim-buckets`, `anim-transitions`, `anim-authored`
+(mask), `anim-gestures`, `anim-mounts`. No table/door
+interactable exists in play yet — reach is wired to
+mount entry and ready for them. R9 verdict owed: sit/talk
+read, strafe/back feel, NPC look-at, foot planting on
+slopes, frame-mean at 20/50 NPCs.
 
 ## Numbers
 

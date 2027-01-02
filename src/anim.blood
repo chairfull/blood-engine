@@ -1098,8 +1098,22 @@ pub const ANIM_POSE_DRIVE: u64 = 3
 // one because callers query in loco priority order.
 pub fn anim_find_clip(model: GltfModel,
     aliases: Vec<str>) -> i64 {
+    anim_find_clip_excluding(model, aliases,
+        Vec.new<i64>())
+}
+
+// As anim_find_clip, skipping already-claimed clip indices
+// so one baked clip cannot fill two slots (a "sitting_talk"
+// must not become both the sit pose and the talk gesture).
+pub fn anim_find_clip_excluding(model: GltfModel,
+    aliases: Vec<str>, claimed: Vec<i64>) -> i64 {
     for alias in aliases {
         for i in 0..model.clips.len() {
+            let skip = false
+            for c in claimed {
+                if c == i.to_i64() { skip = true }
+            }
+            if skip { continue }
             let norm = face_normalize_name(
                 model.clips[i].name)
             if norm.len() > 0u64 && norm.contains(alias) {
@@ -1112,7 +1126,8 @@ pub fn anim_find_clip(model: GltfModel,
 
 fn anim_authored_clip(model: GltfModel, rig: AnimRig,
     place_scale: f64, idx: i64, name: str, speed: f64,
-    phase_mode: u64, blend_x: f64, blend_y: f64) -> AnimClip {
+    phase_mode: u64, blend_x: f64, blend_y: f64,
+    ground_feet: bool) -> AnimClip {
     let src = model.clips[idx.to_u64()]
     let dur = if src.duration > 0.01 { src.duration }
         else { 1.0 }
@@ -1140,9 +1155,68 @@ fn anim_authored_clip(model: GltfModel, rig: AnimRig,
         root_pos = [rest_root.x, rest_root.y, rest_root.z,
             end.x, end.y, end.z]
     }
-    anim_clip_build(name, anim_channels_clone(src.channels),
-        dur, speed, stride, phase_mode, blend_x, blend_y,
+    // Stride matching: a travelling authored clip carries
+    // its own natural ground speed (stride / duration).
+    // Move the blend node to it (clamped sane) so playback
+    // is ~1x at the node instead of racing/slowing to hit a
+    // fixed node speed; phase rate already divides ground
+    // speed by stride, so feet match at every blend.
+    let node_speed = speed
+    let node_x = blend_x
+    let node_y = blend_y
+    if authored_root && speed > 0.01 && dur > 0.01 {
+        let natural = stride * scale / dur
+        let lo = if speed > 3.0 { 2.4 } else { 0.5 }
+        let hi = if speed > 3.0 { 7.0 } else { 2.4 }
+        node_speed = clampf(natural, lo, hi)
+        node_x = blend_x * node_speed / speed
+        node_y = blend_y * node_speed / speed
+    }
+    let channels = anim_channels_clone(src.channels)
+    let clip = anim_clip_build(name, channels.clone(),
+        dur, node_speed, stride, phase_mode, node_x, node_y,
         root_times, root_pos, authored_root, rig.n)
+    if !ground_feet || !rig.valid { return clip }
+    // Sit/drive origin contract: ground under the seat,
+    // feet on the floor. Some authored sit clips are
+    // seat-origin (ankles below zero); shift the root
+    // channel so the lowest ankle lands at rest ankle
+    // height. Small offsets are authored intent, kept.
+    let pose = anim_pose_new(rig.n)
+    anim_sample_clip(clip, rig.rest, 0.0, mut pose)
+    let (pos, _wq) = anim_fk_new(rig, pose)
+    let ankle_min = std.num.min(pos[rig.ankle_l].y,
+        pos[rig.ankle_r].y)
+    let rest_min = std.num.min(rig.rest_pos[rig.ankle_l].y,
+        rig.rest_pos[rig.ankle_r].y)
+    let offset = rest_min - ankle_min
+    if offset.abs() <= rig.height * 0.08 { return clip }
+    let shift = clampf(offset, -rig.height * 0.6,
+        rig.height * 0.6)
+    let found = false
+    for ch in mut channels {
+        if ch.node == rig.root
+            && ch.path == "translation" {
+            found = true
+            for k in 0..ch.times.len() {
+                ch.values[k * 3u64 + 1u64]
+                    = ch.values[k * 3u64 + 1u64] + shift
+            }
+        }
+    }
+    if !found {
+        let rt = rig.rest_pos[rig.root]
+        channels.push(GltfChannel {
+            node: rig.root, path: "translation",
+            times: [0.0, dur],
+            values: [rt.x, rt.y + shift, rt.z,
+                rt.x, rt.y + shift, rt.z],
+            comps: 3u64 })
+    }
+    anim_clip_build(name, channels, dur, node_speed,
+        stride, phase_mode, node_x, node_y,
+        clip.root_times.clone(), clip.root_pos.clone(),
+        authored_root, rig.n)
 }
 
 // Locomotion set: authored clips where the bake has them,
@@ -1164,39 +1238,42 @@ pub fn anim_loco_clips(model: GltfModel, rig: AnimRig,
     if idle_idx >= 0i64 {
         clips[0u64] = anim_authored_clip(model, rig,
             place_scale, idle_idx, "idle", 0.0, 1u64,
-            0.0, 0.0)
+            0.0, 0.0, false)
     }
     if walk_idx >= 0i64 {
         clips[1u64] = anim_authored_clip(model, rig,
             place_scale, walk_idx, "walk",
-            ANIM_WALK_SPEED, 0u64, 0.0, ANIM_WALK_SPEED)
+            ANIM_WALK_SPEED, 0u64, 0.0, ANIM_WALK_SPEED,
+            false)
     }
     let run_idx = anim_find_clip(model, ["run", "sprint"])
     if run_idx >= 0i64 {
         clips[2u64] = anim_authored_clip(model, rig,
             place_scale, run_idx, "run", ANIM_RUN_SPEED,
-            0u64, 0.0, ANIM_RUN_SPEED)
+            0u64, 0.0, ANIM_RUN_SPEED, false)
     }
     let sl_idx = anim_find_clip(model,
         ["strafeleft", "strafe_l", "leftstrafe"])
     if sl_idx >= 0i64 {
         clips[3u64] = anim_authored_clip(model, rig,
             place_scale, sl_idx, "strafe_l",
-            ANIM_STRAFE_SPEED, 0u64, -ANIM_STRAFE_SPEED, 0.0)
+            ANIM_STRAFE_SPEED, 0u64, -ANIM_STRAFE_SPEED, 0.0,
+            false)
     }
     let sr_idx = anim_find_clip(model,
         ["straferight", "strafe_r", "rightstrafe"])
     if sr_idx >= 0i64 {
         clips[4u64] = anim_authored_clip(model, rig,
             place_scale, sr_idx, "strafe_r",
-            ANIM_STRAFE_SPEED, 0u64, ANIM_STRAFE_SPEED, 0.0)
+            ANIM_STRAFE_SPEED, 0u64, ANIM_STRAFE_SPEED, 0.0,
+            false)
     }
     let back_idx = anim_find_clip(model,
         ["backpedal", "walkback", "backward"])
     if back_idx >= 0i64 {
         clips[5u64] = anim_authored_clip(model, rig,
             place_scale, back_idx, "back", ANIM_BACK_SPEED,
-            0u64, 0.0, -ANIM_BACK_SPEED)
+            0u64, 0.0, -ANIM_BACK_SPEED, false)
     }
     clips
 }
@@ -1283,7 +1360,7 @@ pub fn anim_mount_pose(rig: AnimRig, pose_kind: u64)
             continue
         }
         anim_pose_rotate_world(rig, mut pose, node,
-            anim_q_axis(rig.right, -lean))
+            anim_q_axis(rig.right, lean))
     }
     if rig.arm_l != rig.head && rig.arm_r != rig.head {
         if pose_kind == ANIM_POSE_DRIVE {
@@ -1368,15 +1445,53 @@ pub fn anim_mount_clip(rig: AnimRig, pose_kind: u64)
         [0.0, 0.0, 0.0, 0.0, 0.0, 0.0], false, rig.n)
 }
 
-// Full clip set for an actor: loco blend set + mount poses.
-// authored_mask bits: 1 idle 2 walk 4 run 8 sit 16 lie
-// 32 drive (which slots came from the bake, not derivation).
+pub const GESTURE_NONE: u64 = 0
+pub const GESTURE_NOD: u64 = 1
+pub const GESTURE_SHAKE: u64 = 2
+pub const GESTURE_SHRUG: u64 = 3
+pub const GESTURE_WAVE: u64 = 4
+pub const GESTURE_POINT: u64 = 5
+pub const GESTURE_TALK: u64 = 6
+// Reach for a handle/seat/table item: the interaction
+// gesture (door, chair, cart, pickup) when no authored
+// clip covers it.
+pub const GESTURE_REACH: u64 = 7
+pub const GESTURE_COUNT: u64 = 8
+
+// Full clip set for an actor: loco blend set + mount poses
+// + authored gesture clips. authored_mask bits: 1 idle
+// 2 walk 4 run 8 sit 16 lie 32 drive 64 talk 128 wave
+// 256 nod 512 shake 1024 shrug 2048 point 4096 reach
+// (which slots came from the bake, not derivation or the
+// procedural gesture layer). gestures[kind] with an empty
+// name means no authored clip: procedural fallback.
 pub struct AnimClipSet {
     loco: Vec<AnimClip>
     sit: AnimClip
     lie: AnimClip
     drive: AnimClip
+    gestures: Vec<AnimClip>
     authored_mask: u64
+}
+
+fn anim_empty_clip(rig: AnimRig) -> AnimClip {
+    anim_clip_build("", Vec.new<GltfChannel>(), 1.0, 0.0,
+        0.0, 1u64, 0.0, 0.0, [0.0f64, 1.0],
+        [0.0, 0.0, 0.0, 0.0, 0.0, 0.0], false, rig.n)
+}
+
+pub fn anim_clip_set_gesture(set: AnimClipSet,
+    kind: u64) -> AnimClip {
+    if kind < set.gestures.len() {
+        return set.gestures[kind].clone()
+    }
+    set.loco[0u64].clone()
+}
+
+pub fn anim_clip_set_has_gesture(set: AnimClipSet,
+    kind: u64) -> bool {
+    kind < set.gestures.len()
+        && set.gestures[kind].name.len() > 0u64
 }
 
 pub fn anim_clip_set(model: GltfModel, rig: AnimRig,
@@ -1400,26 +1515,111 @@ pub fn anim_clip_set(model: GltfModel, rig: AnimRig,
     if sit_idx >= 0i64 { mask = mask + 8u64 }
     if lie_idx >= 0i64 { mask = mask + 16u64 }
     if drive_idx >= 0i64 { mask = mask + 32u64 }
+    // Gesture slots claim after loco/mount so a combined
+    // clip (sitting_talk, walk_wave) fills one slot only.
+    let claimed = Vec.new<i64>()
+    for idx in [anim_find_clip(model, ["idle", "stand"]),
+            anim_find_clip(model, ["walk", "locomotion"]),
+            anim_find_clip(model, ["run", "sprint"]),
+            anim_find_clip(model,
+                ["strafeleft", "strafe_l", "leftstrafe"]),
+            anim_find_clip(model,
+                ["straferight", "strafe_r", "rightstrafe"]),
+            anim_find_clip(model,
+                ["backpedal", "walkback", "backward"]),
+            sit_idx, lie_idx, drive_idx] {
+        if idx >= 0i64 { claimed.push(idx) }
+    }
+    let gestures = Vec.new<AnimClip>()
+    for _k in 0..GESTURE_COUNT {
+        gestures.push(anim_empty_clip(rig))
+    }
+    // (kind, name, aliases, mask bit) in claim order.
+    let talk_idx = anim_find_clip_excluding(model,
+        ["talk", "conversation", "chat"], claimed)
+    if talk_idx >= 0i64 {
+        claimed.push(talk_idx)
+        mask = mask + 64u64
+        gestures[GESTURE_TALK] = anim_authored_clip(model,
+            rig, place_scale, talk_idx, "talk", 0.0, 1u64,
+            0.0, 0.0, false)
+    }
+    let wave_idx = anim_find_clip_excluding(model,
+        ["wave", "greeting"], claimed)
+    if wave_idx >= 0i64 {
+        claimed.push(wave_idx)
+        mask = mask + 128u64
+        gestures[GESTURE_WAVE] = anim_authored_clip(model,
+            rig, place_scale, wave_idx, "wave", 0.0, 1u64,
+            0.0, 0.0, false)
+    }
+    let point_idx = anim_find_clip_excluding(model,
+        ["point"], claimed)
+    if point_idx >= 0i64 {
+        claimed.push(point_idx)
+        mask = mask + 2048u64
+        gestures[GESTURE_POINT] = anim_authored_clip(model,
+            rig, place_scale, point_idx, "point", 0.0, 1u64,
+            0.0, 0.0, false)
+    }
+    let reach_idx = anim_find_clip_excluding(model,
+        ["reach", "pickup", "opendoor", "door"], claimed)
+    if reach_idx >= 0i64 {
+        claimed.push(reach_idx)
+        mask = mask + 4096u64
+        gestures[GESTURE_REACH] = anim_authored_clip(model,
+            rig, place_scale, reach_idx, "reach", 0.0, 1u64,
+            0.0, 0.0, false)
+    }
+    let shrug_idx = anim_find_clip_excluding(model,
+        ["shrug"], claimed)
+    if shrug_idx >= 0i64 {
+        claimed.push(shrug_idx)
+        mask = mask + 1024u64
+        gestures[GESTURE_SHRUG] = anim_authored_clip(model,
+            rig, place_scale, shrug_idx, "shrug", 0.0, 1u64,
+            0.0, 0.0, false)
+    }
+    let nod_idx = anim_find_clip_excluding(model,
+        ["nod"], claimed)
+    if nod_idx >= 0i64 {
+        claimed.push(nod_idx)
+        mask = mask + 256u64
+        gestures[GESTURE_NOD] = anim_authored_clip(model,
+            rig, place_scale, nod_idx, "nod", 0.0, 1u64,
+            0.0, 0.0, false)
+    }
+    let shake_idx = anim_find_clip_excluding(model,
+        ["headshake", "nohead"], claimed)
+    if shake_idx >= 0i64 {
+        claimed.push(shake_idx)
+        mask = mask + 512u64
+        gestures[GESTURE_SHAKE] = anim_authored_clip(model,
+            rig, place_scale, shake_idx, "shake", 0.0, 1u64,
+            0.0, 0.0, false)
+    }
     AnimClipSet {
         loco: anim_loco_clips(model, rig, place_scale),
         sit: if sit_idx >= 0i64 {
             anim_authored_clip(model, rig, place_scale,
-                sit_idx, "sit", 0.0, 1u64, 0.0, 0.0)
+                sit_idx, "sit", 0.0, 1u64, 0.0, 0.0, true)
         } else {
             anim_mount_clip(rig, ANIM_POSE_SIT)
         },
         lie: if lie_idx >= 0i64 {
             anim_authored_clip(model, rig, place_scale,
-                lie_idx, "lie", 0.0, 1u64, 0.0, 0.0)
+                lie_idx, "lie", 0.0, 1u64, 0.0, 0.0, false)
         } else {
             anim_mount_clip(rig, ANIM_POSE_LIE)
         },
         drive: if drive_idx >= 0i64 {
             anim_authored_clip(model, rig, place_scale,
-                drive_idx, "drive", 0.0, 1u64, 0.0, 0.0)
+                drive_idx, "drive", 0.0, 1u64, 0.0, 0.0,
+                true)
         } else {
             anim_mount_clip(rig, ANIM_POSE_DRIVE)
         },
+        gestures: gestures,
         authored_mask: mask,
     }
 }
@@ -1438,13 +1638,6 @@ pub fn anim_clip_set_pose(set: AnimClipSet,
 // head nod/shake, shrug, wave, point, talk hands. One-shot
 // kinds take phase 0..1 with a sin envelope; talk loops.
 
-pub const GESTURE_NONE: u64 = 0
-pub const GESTURE_NOD: u64 = 1
-pub const GESTURE_SHAKE: u64 = 2
-pub const GESTURE_SHRUG: u64 = 3
-pub const GESTURE_WAVE: u64 = 4
-pub const GESTURE_POINT: u64 = 5
-pub const GESTURE_TALK: u64 = 6
 
 fn anim_layer_world_node(rig: AnimRig, pose: AnimPose,
     mut layer: AnimLayer, node: u64, delta: Vec<f64>) {
@@ -1492,7 +1685,7 @@ pub fn anim_gesture_layer(rig: AnimRig, pose: AnimPose,
     let up = v3(0.0, 1.0, 0.0)
     let down = v3(0.0, -1.0, 0.0)
     if kind == GESTURE_NOD {
-        let a = -0.38 * env
+        let a = 0.38 * env
             * (phase * 12.566370614359172).sin().abs()
         anim_layer_world_node(rig, pose, mut layer,
             rig.neck, anim_q_axis(rig.right, a * 0.4))
@@ -1551,7 +1744,23 @@ pub fn anim_gesture_layer(rig: AnimRig, pose: AnimPose,
                 0.9 * env)
         }
         anim_layer_world_node(rig, pose, mut layer,
-            rig.head, anim_q_axis(rig.right, -0.08 * env))
+            rig.head, anim_q_axis(rig.right, 0.08 * env))
+    } else if kind == GESTURE_REACH {
+        // Right arm forward-down to a handle/seat/table,
+        // head tips toward the hand.
+        if rig.arm_r != rig.head {
+            let fwd_down = vnorm(vadd(
+                vscale(rig.forward, 1.0),
+                vscale(down, 0.55)))
+            anim_layer_limb_to(rig, pose, mut layer,
+                rig.arm_r, rig.elbow_r, fwd_down,
+                0.92 * env)
+            anim_layer_limb_to(rig, pose, mut layer,
+                rig.elbow_r, rig.hand_r, fwd_down,
+                0.9 * env)
+        }
+        anim_layer_world_node(rig, pose, mut layer,
+            rig.head, anim_q_axis(rig.right, 0.14 * env))
     } else if kind == GESTURE_TALK {
         // Alternating forearm emphasis + head bob, looping.
         let t = phase * 6.283185307179586
@@ -1570,7 +1779,7 @@ pub fn anim_gesture_layer(rig: AnimRig, pose: AnimPose,
         anim_layer_world_node(rig, pose, mut layer,
             rig.head,
             anim_q_axis(rig.right,
-                -0.05 - 0.04 * (t * 2.0).sin()))
+                0.05 + 0.04 * (t * 2.0).sin()))
     }
     layer
 }
@@ -2719,6 +2928,7 @@ pub struct AnimState {
     gesture: u64
     gesture_t: f64
     gesture_w: f64
+    gesture_out: bool // fading out, kind kept till w=0
     pose: AnimPose
     scratch: AnimPose
     foot_l: V3 // model-space ankles, last built pose
@@ -2742,6 +2952,7 @@ pub fn anim_state_new(rig: AnimRig, clip_count: u64)
         mount_pose: ANIM_POSE_STAND, mount_w: 0.0,
         mount_phase: 0.0, gesture: GESTURE_NONE,
         gesture_t: 0.0, gesture_w: 0.0,
+        gesture_out: false,
         pose: anim_pose_new(rig.n),
         scratch: anim_pose_new(rig.n),
         foot_l: if rig.valid { rig.rest_pos[rig.ankle_l] }
@@ -2933,8 +3144,17 @@ pub fn anim_state_set_pose(mut st: AnimState,
 pub fn anim_state_gesture(mut st: AnimState, kind: u64) {
     st.gesture = kind
     st.gesture_t = 0.0
-    st.gesture_w = if kind == GESTURE_NONE { 0.0 }
-        else { 1.0 }
+    // Weight eases in (pose_step) so talk/gesture never
+    // pops on; clear fades out the same way.
+    st.gesture_w = 0.0
+    st.gesture_out = kind == GESTURE_NONE
+}
+
+// End a looping gesture (talk) with a fade, not a cut.
+pub fn anim_state_gesture_clear(mut st: AnimState) {
+    if st.gesture != GESTURE_NONE {
+        st.gesture_out = true
+    }
 }
 
 // Advance mount crossfade + gesture clocks (call with the
@@ -2957,8 +3177,18 @@ pub fn anim_state_pose_step(mut st: AnimState, dt: f64) {
         // One-shots run ~1.1 s; talk loops until cleared.
         if st.gesture != GESTURE_TALK
             && st.gesture_t > 1.1 {
-            st.gesture = GESTURE_NONE
-            st.gesture_w = 0.0
+            st.gesture_out = true
+        }
+        if st.gesture_out {
+            st.gesture_w = std.num.max(
+                st.gesture_w - 6.0 * step, 0.0)
+            if st.gesture_w <= 0.0 {
+                st.gesture = GESTURE_NONE
+                st.gesture_out = false
+            }
+        } else {
+            st.gesture_w = std.num.min(
+                st.gesture_w + 6.0 * step, 1.0)
         }
     }
 }
@@ -2976,6 +3206,60 @@ fn anim_pose_blend_into(mut dst: AnimPose, src: AnimPose,
                 src.t[node * 3u64 + c], w)
         }
     }
+}
+
+fn anim_pose_blend_masked(mut dst: AnimPose, src: AnimPose,
+    mask: Vec<f64>, w: f64) {
+    let n = std.num.min(dst.n, src.n)
+    for node in 0..n {
+        if node >= mask.len() || mask[node] <= 0.0001 {
+            continue
+        }
+        let nw = w * mask[node]
+        anim_pose_set_q(mut dst, node,
+            anim_q_nlerp(anim_pose_q(dst, node),
+                anim_pose_q(src, node), nw))
+        for c in 0..3u64 {
+            dst.t[node * 3u64 + c] = lerpf(
+                dst.t[node * 3u64 + c],
+                src.t[node * 3u64 + c], nw)
+        }
+    }
+}
+
+// Upper-body mask (spine/neck/head + arm subtrees, hips
+// and legs 0): authored talk/gesture clips are usually
+// full-body standing clips; blending them whole over a
+// seated/walking base would stand the actor up. Masked,
+// they drive arms/head/spine over any base pose.
+pub fn anim_upper_mask(rig: AnimRig) -> Vec<f64> {
+    let mask = Vec.filled<f64>(rig.n, 0.0)
+    if !rig.valid { return mask }
+    for node in rig.spine {
+        if node != rig.hips && node < rig.n {
+            mask[node] = 1.0
+        }
+    }
+    if rig.neck < rig.n { mask[rig.neck] = 1.0 }
+    if rig.head < rig.n { mask[rig.head] = 1.0 }
+    for node in 0..rig.n {
+        // Descendant of an arm root (elbow/hand/fingers)?
+        let cur = node
+        for _depth in 0..32u64 {
+            if cur == rig.arm_l || cur == rig.arm_r {
+                if rig.arm_l != rig.head {
+                    mask[node] = 1.0
+                }
+                break
+            }
+            if cur >= rig.parent.len()
+                || rig.parent[cur] < 0i64 {
+                break
+            }
+            cur = rig.parent[cur].to_u64()
+        }
+    }
+    mask
 }
 
 // Full pose with mount + gesture: loco blend -> mount clip
@@ -3000,14 +3284,45 @@ pub fn anim_state_pose_set(mut st: AnimState,
     }
     if rig.valid && st.gesture != GESTURE_NONE
         && st.gesture_w > 0.0001 {
-        let phase = if st.gesture == GESTURE_TALK {
-            st.gesture_t / 1.6
+        // Gestures read at conversational range; while
+        // actually moving they shrink so arms keep swinging
+        // with the loco blend instead of freezing mid-gesture.
+        let move_f = if st.speed > 0.5
+            && st.mount_w < 0.5 { 0.4 } else { 1.0 }
+        if anim_clip_set_has_gesture(set, st.gesture) {
+            // Authored clip, upper-body masked over the
+            // base (sit/walk/stand), sin envelope one-shot,
+            // talk loops at authored duration.
+            let clip = anim_clip_set_gesture(set,
+                st.gesture)
+            let env = if st.gesture == GESTURE_TALK {
+                1.0
+            } else {
+                (clampf(st.gesture_t / 1.1, 0.0, 1.0)
+                    * 3.14159265358979).sin()
+            }
+            let t = if st.gesture == GESTURE_TALK {
+                st.gesture_t
+            } else {
+                clampf(st.gesture_t / 1.1, 0.0, 1.0)
+                    * clip.duration
+            }
+            anim_sample_clip(clip, rig.rest, t,
+                mut st.scratch)
+            anim_pose_blend_masked(mut st.pose, st.scratch,
+                anim_upper_mask(rig),
+                0.9 * env * st.gesture_w * move_f)
         } else {
-            clampf(st.gesture_t / 1.1, 0.0, 1.0)
+            let phase = if st.gesture == GESTURE_TALK {
+                st.gesture_t / 1.6
+            } else {
+                clampf(st.gesture_t / 1.1, 0.0, 1.0)
+            }
+            let layer = anim_gesture_layer(rig, st.pose,
+                st.gesture, phase,
+                st.gesture_w * move_f)
+            anim_apply_layer(mut st.pose, layer)
         }
-        let layer = anim_gesture_layer(rig, st.pose,
-            st.gesture, phase, st.gesture_w)
-        anim_apply_layer(mut st.pose, layer)
     }
     if rig.valid && st.look_w > 0.001 {
         let layer = anim_layer_look(rig, st.pose,
@@ -3484,7 +3799,7 @@ pub fn anim_self_test() -> (u64, u64, str) {
     let nod = anim_pose_new(rig.n)
     anim_pose_copy(mut nod, rig.rest)
     anim_apply_layer(mut nod, anim_gesture_layer(rig, base,
-        GESTURE_NOD, 0.25, 1.0))
+        GESTURE_NOD, 0.125, 1.0))
     let wave = anim_pose_new(rig.n)
     anim_pose_copy(mut wave, rig.rest)
     anim_apply_layer(mut wave, anim_gesture_layer(rig, base,
@@ -3802,6 +4117,7 @@ test "anim mount poses and gestures" {
     assert sp[rig.knee_l].z > sp[rig.hips].z + 0.25
     assert sp[rig.ankle_r].y < sp[rig.knee_r].y - 0.25
     assert sp[rig.hips].y < 0.65
+    assert sp[rig.head].z > sp[rig.hips].z + 0.03
     let lie = anim_mount_pose(rig, ANIM_POSE_LIE)
     let (lp, _b) = anim_fk_new(rig, lie)
     assert lp[rig.head].z < lp[rig.hips].z - 0.4
@@ -3863,4 +4179,100 @@ test "anim mount transition solver and crossfade" {
         anim_state_pose_step(mut st, 1.0 / 60.0)
     }
     assert st.gesture == GESTURE_TALK
+}
+
+test "anim authored talk over sit keeps legs seated" {
+    let model = anim_demo_model()
+    // Full-body standing talk clip (demo walk channels:
+    // legs swing) + wave + reach: slots claim by name,
+    // mask bits set, procedural fallback elsewhere.
+    model.clips.push(GltfClip { name: "Talk_Loop",
+        duration: 1.0, channels: model.channels.clone() })
+    model.clips.push(GltfClip { name: "Wave_Hello",
+        duration: 1.2, channels: model.channels.clone() })
+    model.clips.push(GltfClip { name: "Reach_Door",
+        duration: 0.9, channels: model.channels.clone() })
+    let rig = anim_rig_new(model)
+    let set = anim_clip_set(model, rig, 1.0)
+    assert set.authored_mask == 64u64 + 128u64 + 4096u64
+    assert anim_clip_set_has_gesture(set, GESTURE_TALK)
+    assert anim_clip_set_has_gesture(set, GESTURE_REACH)
+    assert !anim_clip_set_has_gesture(set, GESTURE_NOD)
+    // Seated base, then authored talk on top: hips/knees
+    // stay seated (upper-body mask), hand moves.
+    let st = anim_state_new(rig, set.loco.len())
+    anim_state_set_pose(mut st, set, rig, ANIM_POSE_SIT)
+    for _i in 0..90u64 {
+        anim_state_pose_step(mut st, 1.0 / 60.0)
+    }
+    anim_state_pose_set(mut st, set, rig)
+    let (sit_pos, _a) = anim_fk_new(rig, st.pose)
+    anim_state_gesture(mut st, GESTURE_TALK)
+    for _i in 0..15u64 {
+        anim_state_pose_step(mut st, 1.0 / 60.0)
+    }
+    assert st.gesture_w > 0.99
+    anim_state_pose_set(mut st, set, rig)
+    let (talk_pos, _b) = anim_fk_new(rig, st.pose)
+    assert (talk_pos[rig.hips].y - sit_pos[rig.hips].y)
+        .abs() < 0.03
+    assert talk_pos[rig.knee_l].z
+        > talk_pos[rig.hips].z + 0.2
+    assert vlen(vsub(talk_pos[rig.hand_r],
+        sit_pos[rig.hand_r])) > 0.03
+    // Talk clear fades out instead of cutting.
+    anim_state_gesture_clear(mut st)
+    for _i in 0..30u64 {
+        anim_state_pose_step(mut st, 1.0 / 60.0)
+    }
+    assert st.gesture == GESTURE_NONE
+    assert st.gesture_w == 0.0
+}
+
+test "anim authored stride node and sit grounding" {
+    // Travelling walk: 1.0 m per 1.0 s cycle. Blend node
+    // moves to the authored natural speed, not 1.45.
+    let model = anim_demo_model()
+    let chans = Vec.new<GltfChannel>()
+    for ch in model.channels {
+        if ch.node == 0u64 && ch.path == "translation" {
+            continue
+        }
+        chans.push(ch.clone())
+    }
+    chans.push(GltfChannel { node: 0u64,
+        path: "translation", times: [0.0, 1.0],
+        values: [0.0, 0.95, 0.0, 0.0, 0.95, 1.0],
+        comps: 3u64 })
+    model.clips.push(GltfClip { name: "Walk",
+        duration: 1.0, channels: chans })
+    // Seat-origin sit: hips authored at 0.50 with straight
+    // legs puts ankles below ground; grounding shifts the
+    // root so feet land at rest ankle height.
+    model.clips.push(GltfClip { name: "Sit_Chair",
+        duration: 2.0,
+        channels: [GltfChannel { node: 0u64,
+            path: "translation", times: [0.0, 2.0],
+            values: [0.0, 0.50, 0.0, 0.0, 0.50, 0.0],
+            comps: 3u64 }] })
+    let rig = anim_rig_new(model)
+    let set = anim_clip_set(model, rig, 1.0)
+    assert (set.loco[1u64].speed - 1.0).abs() < 0.01
+    assert (set.loco[1u64].blend_y - 1.0).abs() < 0.01
+    assert (set.loco[1u64].stride - 1.0).abs() < 0.01
+    let pose = anim_pose_new(rig.n)
+    anim_sample_clip(set.sit, rig.rest, 0.0, mut pose)
+    let (pos, _w) = anim_fk_new(rig, pose)
+    let rest_min = std.num.min(rig.rest_pos[rig.ankle_l].y,
+        rig.rest_pos[rig.ankle_r].y)
+    assert (pos[rig.ankle_l].y - rest_min).abs() < 0.02
+    // Procedural reach: hand forward of rest, below head.
+    let base = anim_pose_new(rig.n)
+    anim_pose_copy(mut base, rig.rest)
+    anim_apply_layer(mut base, anim_gesture_layer(rig,
+        base, GESTURE_REACH, 0.5, 1.0))
+    let (rp, _r) = anim_fk_new(rig, base)
+    assert rp[rig.hand_r].z
+        > rig.rest_pos[rig.hand_r].z + 0.12
+    assert rp[rig.hand_r].y < rp[rig.head].y
 }

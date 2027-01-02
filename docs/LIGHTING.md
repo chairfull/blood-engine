@@ -38,11 +38,19 @@ elevation; the sky shader adds a sun/moon disc + halo and
 hash stars at night. `--cycle` advances time (1 game hour
 per 120 s); default is fixed at H for comparable benches.
 
-**Probe ambient.** Ambient is the sky average pre-scaled
-(0.48) as a one-probe irradiance term for the diffuse env;
-specular env stays the procedural-sky lobe (sun direction/
-tint now from the cycle). Baked env probes replace both
-later (PBR roadmap).
+**Probe ambient / GI probes.** Sky average pre-scaled
+(0.48) is the fallback ambient. On top: a CPU-baked
+irradiance probe grid (16×4×16, 8/4/8 m spacing, centred
+on the camera target, snapped to cells) — sky ambient ×
+height visibility + sun ground-bounce + clustered-light
+bounce (same attenuation/spot/area mirrors), rebaked
+only on time/light/centre-cell change. Sampled
+trilinearly in the vertex shader (group 2 binding 2),
+edge-faded to sky ambient; zeroed buffer = strength 0 =
+fallback, never black. No occlusion term yet (interiors
+leak sky, like clustered lights). Specular env stays
+the procedural-sky lobe. Dawn/dusk sun↔moon is a smooth
+blend (sun_up −0.05..0.18), no branch pop.
 
 **Cascades.** 3 cascades, 2048² depth array, practical
 (uniform/log, λ=0.9) splits over 0.5 m..shadow_far.
@@ -196,7 +204,8 @@ baked probes), 3 cascade shadow maps with static cache +
 stagger, up to 256 clustered point/spot/area lights (no
 shadows on those), day/night sun/moon + sky, terrain/set
 relit by baked-colour modulation (not true relighting).
-What does not exist: baked GI/probes, shadowed clustered
+What does not exist: occluded/baked GI (probes above are
+analytic, no geometry term), shadowed clustered
 lights, height fog, and any volumetric pass in play --
 cloud/smoke below is CPU reference + standalone WGSL,
 not wired, no R9 number yet.
@@ -259,8 +268,8 @@ full-res march on GCN 1.0 is never the plan.
    spot lights (atlas) for hero interiors.
 4. Albedo set stream (terrain/set relight properly,
    per-vertex normals already there); hair shadow casting.
-5. Baked env probes / GI probe grid replacing sky-average
-   ambient; volumetrics for torch glow.
+5. Occlusion-aware probes (geometry visibility term);
+   volumetrics for torch glow.
 6. Separate static/dynamic shadow maps if the stagger
    shows; per-cascade caster culling (set tris are drawn
    whole into every redrawn cascade today).

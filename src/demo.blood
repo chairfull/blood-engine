@@ -834,3 +834,961 @@ test "demo chain gates, collectibles and objective" {
     let (taken, total) = demo_collectibles(w)
     assert taken == 1u64 && total == 2u64
 }
+
+// ---- Procedural town generation --------------------------------
+// Playable landing data, not just layout: street graph (nodes +
+// edges), lots, buildings with street-facing doors, lamps,
+// tables/props, NPC home/workplace assignments and dawn-refresh
+// data. Deterministic from seed for both styles. Host wiring:
+// town_tris + town_boxes + town_lamp_lights join the scene like
+// the authored village; town_apply_assignments puts NPCs on
+// home/work doors; town_validate is the landing gate (connected
+// streets, no footprint overlap, every door reachable).
+pub const TOWN_GRID: u64 = 0
+pub const TOWN_RADIAL: u64 = 1
+pub const TOWN_HOME: u64 = 0
+pub const TOWN_SHOP: u64 = 1
+pub const TOWN_INN: u64 = 2
+pub const TOWN_WORKSHOP: u64 = 3
+pub const TOWN_HALL: u64 = 4
+pub const TOWN_PROP_LAMP: u64 = 0
+pub const TOWN_PROP_TABLE: u64 = 1
+pub const TOWN_PROP_CRATE: u64 = 2
+pub const TOWN_PROP_BARREL: u64 = 3
+pub const TOWN_PROP_TREE: u64 = 4
+pub const TOWN_PROP_WELL: u64 = 5
+pub const TOWN_PROP_SIGN: u64 = 6
+pub const TOWN_PROP_STALL: u64 = 7
+
+pub struct TownNode { x: f64, z: f64 }
+pub struct TownStreet {
+    a: u64, b: u64        // node indices
+    width: f64
+    kind: u64             // 0 main/spoke, 1 lane/ring
+}
+pub struct TownLot {
+    x: f64, z: f64, w: f64, d: f64, yaw: f64
+    street: i64           // nearest street edge, -1 unset
+    building: i64         // building index, -1 = open lot
+}
+pub struct TownBuilding {
+    x: f64, z: f64, w: f64, d: f64, h: f64, yaw: f64
+    kind: u64
+    lot: u64
+    street: i64
+    door_x: f64, door_z: f64
+    door_dx: f64, door_dz: f64  // unit, building -> street
+    beds: u64             // residents it can house
+    slots: u64            // workplace slots
+}
+pub struct TownProp {
+    kind: u64, x: f64, z: f64, yaw: f64, scale: f64
+}
+pub struct TownAssignment {
+    npc: u64
+    kind: u64             // NPC_KIND_*
+    home: u64             // building index
+    work: u64             // building index
+    home_x: f64, home_z: f64   // home door point
+    work_x: f64, work_z: f64   // workplace door point
+}
+pub struct Town {
+    seed: u64, style: u64
+    cx: f64, cz: f64, radius: f64
+    spawn_x: f64, spawn_z: f64
+    day: u64
+    nodes: Vec<TownNode>
+    streets: Vec<TownStreet>
+    lots: Vec<TownLot>
+    buildings: Vec<TownBuilding>
+    props: Vec<TownProp>
+    assignments: Vec<TownAssignment>
+}
+
+fn town_rand(seed: u64, a: u64, b: u64) -> f64 {
+    hash2(seed ^ 0x70A11CE5u64, a.to_i64(), b.to_i64())
+}
+
+fn town_kind_dims(kind: u64, r: f64, r2: f64) -> (f64, f64, f64) {
+    if kind == TOWN_HALL { (10.5, 10.0, 8.5 + r * 2.0) }
+    else if kind == TOWN_INN { (10.0 + r, 9.5, 7.0 + r2 * 2.0) }
+    else if kind == TOWN_SHOP { (8.5 + r * 1.5, 8.5, 5.2 + r2 * 2.0) }
+    else if kind == TOWN_WORKSHOP { (9.0 + r * 1.5, 8.5, 5.0 + r2 * 1.6) }
+    else { (7.5 + r * 2.0, 7.5 + r2 * 1.5, 4.6 + r * 2.2) }
+}
+
+fn town_add_lot_building(mut town: Town, x: f64, z: f64,
+    lot_w: f64, lot_d: f64, door_dx: f64, door_dz: f64,
+    centre_dist: f64) {
+    let idx = town.lots.len()
+    let r = town_rand(town.seed, idx, 11u64)
+    let yaw = door_dx.atan2(door_dz)
+    town.lots.push(TownLot { x: x, z: z, w: lot_w, d: lot_d,
+        yaw: yaw, street: -1i64, building: -1i64 })
+    // Open lots become green/table space, never in the core.
+    if r < 0.13 && centre_dist > town.radius * 0.30 {
+        let kind = if r < 0.05 { TOWN_PROP_TABLE }
+            else { TOWN_PROP_TREE }
+        town.props.push(TownProp { kind: kind, x: x, z: z,
+            yaw: r * 6.28, scale: 1.0 + r * 4.0 })
+        return
+    }
+    let pick = town_rand(town.seed, idx, 23u64)
+    let core = centre_dist < town.radius * 0.42
+    let mid = centre_dist < town.radius * 0.72
+    let kind = if core {
+        if pick < 0.38 { TOWN_SHOP }
+        else if pick < 0.58 { TOWN_INN }
+        else if pick < 0.78 { TOWN_WORKSHOP }
+        else { TOWN_HOME }
+    } else if mid {
+        if pick < 0.18 { TOWN_SHOP }
+        else if pick < 0.42 { TOWN_WORKSHOP }
+        else { TOWN_HOME }
+    } else if pick < 0.08 { TOWN_WORKSHOP } else { TOWN_HOME }
+    let (w0, d0, h) = town_kind_dims(kind,
+        town_rand(town.seed, idx, 31u64),
+        town_rand(town.seed, idx, 37u64))
+    let w = std.num.min(w0, lot_w - 2.4)
+    let d = std.num.min(d0, lot_d - 2.4)
+    town.lots[idx].building = town.buildings.len().to_i64()
+    town.buildings.push(TownBuilding {
+        x: x, z: z, w: w, d: d, h: h, yaw: yaw, kind: kind,
+        lot: idx, street: -1i64,
+        door_x: x + door_dx * (d * 0.5 + 1.3),
+        door_z: z + door_dz * (d * 0.5 + 1.3),
+        door_dx: door_dx, door_dz: door_dz,
+        beds: if kind == TOWN_HOME || kind == TOWN_INN {
+            2u64 } else { 0u64 },
+        slots: if kind == TOWN_SHOP || kind == TOWN_WORKSHOP {
+            3u64 } else if kind == TOWN_INN { 4u64 }
+            else if kind == TOWN_HALL { 2u64 } else { 0u64 } })
+}
+
+// Convert nearest (or farthest) unprotected buildings until
+// `count` of `kind` exist. Guarantees the playable mix: hall,
+// inn, shops, workshops to work at, homes to sleep in.
+fn town_ensure_kind(mut town: Town, kind: u64, count: u64,
+    nearest: bool) {
+    let have: u64 = 0
+    for b in town.buildings {
+        if b.kind == kind { have = have + 1u64 }
+    }
+    while have < count {
+        let best: i64 = -1
+        let best_d: f64 = if nearest { 1000000.0 } else { -1.0 }
+        for i in 0..town.buildings.len() {
+            let b = town.buildings[i]
+            if b.kind == kind || b.kind == TOWN_HALL
+                || b.kind == TOWN_INN { continue }
+            if kind == TOWN_HOME && b.slots > 0u64 {
+                // Keep the commercial minimum, convert surplus.
+                let same: u64 = 0
+                for o in town.buildings {
+                    if o.kind == b.kind { same = same + 1u64 }
+                }
+                if same <= 2u64 { continue }
+            }
+            let dx = b.x - town.cx
+            let dz = b.z - town.cz
+            let dist = dx * dx + dz * dz
+            if (nearest && dist < best_d)
+                || (!nearest && dist > best_d) {
+                best_d = dist
+                best = i.to_i64()
+            }
+        }
+        if best < 0i64 { break }
+        let i = best.to_u64()
+        let (w0, d0, h) = town_kind_dims(kind,
+            town_rand(town.seed, i, 41u64),
+            town_rand(town.seed, i, 43u64))
+        let lot = town.lots[town.buildings[i].lot]
+        town.buildings[i].kind = kind
+        town.buildings[i].w = std.num.min(w0, lot.w - 2.4)
+        town.buildings[i].d = std.num.min(d0, lot.d - 2.4)
+        town.buildings[i].h = h
+        town.buildings[i].door_x = town.buildings[i].x
+            + town.buildings[i].door_dx
+                * (town.buildings[i].d * 0.5 + 1.3)
+        town.buildings[i].door_z = town.buildings[i].z
+            + town.buildings[i].door_dz
+                * (town.buildings[i].d * 0.5 + 1.3)
+        town.buildings[i].beds = if kind == TOWN_HOME
+            || kind == TOWN_INN { 2u64 } else { 0u64 }
+        town.buildings[i].slots = if kind == TOWN_SHOP
+            || kind == TOWN_WORKSHOP { 3u64 }
+            else if kind == TOWN_INN { 4u64 }
+            else if kind == TOWN_HALL { 2u64 } else { 0u64 }
+        have = have + 1u64
+    }
+}
+
+fn town_seg_nearest(town: Town, x: f64, z: f64)
+    -> (i64, f64, f64, f64) {
+    let best: i64 = -1
+    let best_d: f64 = 1000000.0
+    let best_x: f64 = x
+    let best_z: f64 = z
+    for i in 0..town.streets.len() {
+        let a = town.nodes[town.streets[i].a]
+        let b = town.nodes[town.streets[i].b]
+        let dx = b.x - a.x
+        let dz = b.z - a.z
+        let len2 = dx * dx + dz * dz
+        let t = if len2 < 0.0001 { 0.0 } else {
+            clampf(((x - a.x) * dx + (z - a.z) * dz) / len2,
+                0.0, 1.0) }
+        let px = a.x + dx * t
+        let pz = a.z + dz * t
+        let d = ((x - px) * (x - px)
+            + (z - pz) * (z - pz)).sqrt()
+        if d < best_d {
+            best_d = d
+            best = i.to_i64()
+            best_x = px
+            best_z = pz
+        }
+    }
+    (best, best_d, best_x, best_z)
+}
+
+fn town_finalise(mut town: Town, npc_count: u64) {
+    town_ensure_kind(mut town, TOWN_HALL, 1u64, true)
+    town_ensure_kind(mut town, TOWN_INN, 1u64, true)
+    town_ensure_kind(mut town, TOWN_SHOP, 3u64, true)
+    town_ensure_kind(mut town, TOWN_WORKSHOP, 3u64, true)
+    town_ensure_kind(mut town, TOWN_HOME, 8u64, false)
+    for i in 0..town.lots.len() {
+        let (s, _d, _x, _z) = town_seg_nearest(town,
+            town.lots[i].x, town.lots[i].z)
+        town.lots[i].street = s
+    }
+    for i in 0..town.buildings.len() {
+        let (s, _d, _x, _z) = town_seg_nearest(town,
+            town.buildings[i].door_x, town.buildings[i].door_z)
+        town.buildings[i].street = s
+        // Tables by commercial doors (sit/eat/social anchor),
+        // crates/barrels/stalls where goods move.
+        let b = town.buildings[i]
+        let px = b.door_dz
+        let pz = -b.door_dx
+        if b.kind == TOWN_INN || b.kind == TOWN_SHOP
+            || b.kind == TOWN_HALL {
+            town.props.push(TownProp { kind: TOWN_PROP_TABLE,
+                x: b.door_x + px * 3.4 + b.door_dx * 0.6,
+                z: b.door_z + pz * 3.4 + b.door_dz * 0.6,
+                yaw: b.yaw, scale: 1.0 })
+        }
+        if b.kind == TOWN_SHOP {
+            town.props.push(TownProp { kind: TOWN_PROP_STALL,
+                x: b.door_x - px * 3.6 + b.door_dx * 0.8,
+                z: b.door_z - pz * 3.6 + b.door_dz * 0.8,
+                yaw: b.yaw, scale: 1.0 })
+        }
+        if b.kind == TOWN_SHOP || b.kind == TOWN_WORKSHOP {
+            town.props.push(TownProp { kind: TOWN_PROP_CRATE,
+                x: b.door_x - px * 2.2, z: b.door_z - pz * 2.2,
+                yaw: b.yaw + 0.4, scale: 1.0 })
+            town.props.push(TownProp { kind: TOWN_PROP_BARREL,
+                x: b.door_x + px * 2.2, z: b.door_z + pz * 2.2,
+                yaw: b.yaw, scale: 1.0 })
+        }
+    }
+    // Well + entrance sign.
+    town.props.push(TownProp { kind: TOWN_PROP_WELL,
+        x: town.cx - 5.0, z: town.cz - 5.0, yaw: 0.0,
+        scale: 1.0 })
+    town.props.push(TownProp { kind: TOWN_PROP_SIGN,
+        x: town.spawn_x + 4.5, z: town.spawn_z - 2.0,
+        yaw: 0.0, scale: 1.0 })
+    // NPC homes/workplaces: pairs share a home, work slots are
+    // filled in building order, home is never the workplace.
+    let homes = Vec.new<u64>()
+    let work_slots = Vec.new<u64>()
+    for i in 0..town.buildings.len() {
+        if town.buildings[i].beds > 0u64
+            && town.buildings[i].kind == TOWN_HOME {
+            homes.push(i)
+        }
+        for _s in 0..town.buildings[i].slots {
+            work_slots.push(i)
+        }
+    }
+    let want = if npc_count == 0u64 { 24u64 } else { npc_count }
+    let count = std.num.min(want, std.num.min(
+        homes.len() * 2u64, work_slots.len()))
+    for i in 0..count {
+        let home = homes[(i / 2u64) % homes.len()]
+        let work = work_slots[i]
+        let kind = if town.buildings[work].kind == TOWN_HALL
+            || i % 9u64 == 8u64 { NPC_KIND_GUARD }
+            else if i % 3u64 == 2u64 { NPC_KIND_SOCIAL }
+            else { NPC_KIND_WORKER }
+        town.assignments.push(TownAssignment { npc: i,
+            kind: kind, home: home, work: work,
+            home_x: town.buildings[home].door_x,
+            home_z: town.buildings[home].door_z,
+            work_x: town.buildings[work].door_x,
+            work_z: town.buildings[work].door_z })
+    }
+}
+
+// Generate a town. radius ~54..160 m; grid pitch is fixed at
+// 36 m so radius picks 1..3 block rings, radial scales.
+pub fn town_generate(seed: u64, style: u64, cx: f64, cz: f64,
+    radius: f64, npc_count: u64) -> Town {
+    let town = Town { seed: seed, style: style, cx: cx, cz: cz,
+        radius: clampf(radius, 54.0, 160.0),
+        spawn_x: cx, spawn_z: cz + clampf(radius, 54.0, 160.0),
+        day: 0u64, nodes: Vec.new<TownNode>(),
+        streets: Vec.new<TownStreet>(), lots: Vec.new<TownLot>(),
+        buildings: Vec.new<TownBuilding>(),
+        props: Vec.new<TownProp>(),
+        assignments: Vec.new<TownAssignment>() }
+    if style == TOWN_RADIAL {
+        let r = town.radius
+        town.nodes.push(TownNode { x: cx, z: cz })
+        for ring in 0..2u64 {
+            let rr = if ring == 0u64 { r * 0.38 } else { r * 0.72 }
+            for s in 0..8u64 {
+                let a = s.to_f64() * 0.78539816
+                town.nodes.push(TownNode {
+                    x: cx + a.cos() * rr, z: cz + a.sin() * rr })
+            }
+        }
+        for s in 0..8u64 {
+            let next = (s + 1u64) % 8u64
+            town.streets.push(TownStreet { a: 0u64,
+                b: 1u64 + s, width: 9.0, kind: 0u64 })
+            town.streets.push(TownStreet { a: 1u64 + s,
+                b: 9u64 + s, width: 8.0, kind: 0u64 })
+            town.streets.push(TownStreet { a: 1u64 + s,
+                b: 1u64 + next, width: 8.0, kind: 1u64 })
+            town.streets.push(TownStreet { a: 9u64 + s,
+                b: 9u64 + next, width: 8.0, kind: 1u64 })
+            // Lamps on ring nodes, pushed off the carriageway.
+            let a = s.to_f64() * 0.78539816
+            for ring in 0..2u64 {
+                let rr = if ring == 0u64 { r * 0.38 + 5.5 }
+                    else { r * 0.72 + 5.5 }
+                town.props.push(TownProp {
+                    kind: TOWN_PROP_LAMP,
+                    x: cx + a.cos() * rr, z: cz + a.sin() * rr,
+                    yaw: a, scale: 1.0 })
+            }
+        }
+        for annulus in 0..2u64 {
+            let rr = if annulus == 0u64 { r * 0.55 }
+                else { r * 0.85 }
+            for s in 0..8u64 {
+                for sub in 0..2u64 {
+                    let frac = if sub == 0u64 { 0.28 }
+                        else { 0.72 }
+                    let a = (s.to_f64() + frac) * 0.78539816
+                    town_add_lot_building(mut town,
+                        cx + a.cos() * rr, cz + a.sin() * rr,
+                        rr * 0.34, 16.0, -a.cos(), -a.sin(), rr)
+                }
+            }
+        }
+    } else {
+        let half = std.num.min(3u64, std.num.max(1u64,
+            (town.radius / 36.0).floor().to_u64()))
+        let lines = half * 2u64 + 1u64
+        town.radius = half.to_f64() * 36.0
+        town.spawn_z = cz + town.radius
+        for iz in 0..lines {
+            for ix in 0..lines {
+                town.nodes.push(TownNode {
+                    x: cx + (ix.to_f64() - half.to_f64()) * 36.0,
+                    z: cz + (iz.to_f64() - half.to_f64()) * 36.0 })
+                if (ix + iz) % 2u64 == 0u64 {
+                    town.props.push(TownProp {
+                        kind: TOWN_PROP_LAMP,
+                        x: cx + (ix.to_f64() - half.to_f64())
+                            * 36.0 + 5.2,
+                        z: cz + (iz.to_f64() - half.to_f64())
+                            * 36.0 + 5.2,
+                        yaw: 0.0, scale: 1.0 })
+                }
+            }
+        }
+        for iz in 0..lines {
+            for ix in 0..lines {
+                if ix + 1u64 < lines {
+                    town.streets.push(TownStreet {
+                        a: iz * lines + ix,
+                        b: iz * lines + ix + 1u64,
+                        width: if iz == half { 10.0 }
+                            else { 8.0 },
+                        kind: if iz == half { 0u64 }
+                            else { 1u64 } })
+                }
+                if iz + 1u64 < lines {
+                    town.streets.push(TownStreet {
+                        a: iz * lines + ix,
+                        b: (iz + 1u64) * lines + ix,
+                        width: if ix == half { 10.0 }
+                            else { 8.0 },
+                        kind: if ix == half { 0u64 }
+                            else { 1u64 } })
+                }
+            }
+        }
+        for bz in 0..half * 2u64 {
+            for bx in 0..half * 2u64 {
+                let bcx = cx + (bx.to_f64() - half.to_f64())
+                    * 36.0 + 18.0
+                let bcz = cz + (bz.to_f64() - half.to_f64())
+                    * 36.0 + 18.0
+                for qz in 0..2u64 {
+                    for qx in 0..2u64 {
+                        let x = bcx + (qx.to_f64() - 0.5) * 13.5
+                        let z = bcz + (qz.to_f64() - 0.5) * 13.5
+                        let idx = town.lots.len()
+                        let face_x = town_rand(seed, idx,
+                            53u64) < 0.5
+                        let dx = if face_x {
+                            if qx == 0u64 { -1.0 } else { 1.0 }
+                        } else { 0.0 }
+                        let dz = if face_x { 0.0 }
+                            else if qz == 0u64 { -1.0 }
+                            else { 1.0 }
+                        let dcx = x - cx
+                        let dcz = z - cz
+                        town_add_lot_building(mut town, x, z,
+                            13.5, 13.5, dx, dz,
+                            (dcx * dcx + dcz * dcz).sqrt())
+                    }
+                }
+            }
+        }
+    }
+    town_finalise(mut town, npc_count)
+    town
+}
+
+// ---- Town validation: the playable-landing gate ---------------
+pub struct TownReport {
+    buildings: u64, lots: u64, streets: u64, nodes: u64
+    lamps: u64, tables: u64, homes: u64, workplaces: u64
+    assignments: u64, connected_nodes: u64
+    overlaps: u64, doors_ok: u64, doors_blocked: u64
+}
+
+fn town_point_in_building(b: TownBuilding, x: f64, z: f64,
+    pad: f64) -> bool {
+    let dx = x - b.x
+    let dz = z - b.z
+    let lx = dx * b.yaw.cos() - dz * b.yaw.sin()
+    let lz = dx * b.yaw.sin() + dz * b.yaw.cos()
+    let ax = if lx < 0.0 { -lx } else { lx }
+    let az = if lz < 0.0 { -lz } else { lz }
+    ax < b.w * 0.5 + pad && az < b.d * 0.5 + pad
+}
+
+fn town_buildings_overlap(a: TownBuilding, b: TownBuilding)
+    -> bool {
+    let dx = b.x - a.x
+    let dz = b.z - a.z
+    for (ax, az) in [(a.yaw.cos(), -a.yaw.sin()),
+        (a.yaw.sin(), a.yaw.cos()), (b.yaw.cos(), -b.yaw.sin()),
+        (b.yaw.sin(), b.yaw.cos())] {
+        let dist = dx * ax + dz * az
+        let adist = if dist < 0.0 { -dist } else { dist }
+        let ra = a.w * 0.5
+            * (ax * a.yaw.cos() - az * a.yaw.sin()).abs()
+            + a.d * 0.5
+            * (ax * a.yaw.sin() + az * a.yaw.cos()).abs()
+        let rb = b.w * 0.5
+            * (ax * b.yaw.cos() - az * b.yaw.sin()).abs()
+            + b.d * 0.5
+            * (ax * b.yaw.sin() + az * b.yaw.cos()).abs()
+        if adist >= ra + rb - 0.05 { return false }
+    }
+    true
+}
+
+pub fn town_validate(town: Town) -> TownReport {
+    let rep = TownReport { buildings: town.buildings.len(),
+        lots: town.lots.len(), streets: town.streets.len(),
+        nodes: town.nodes.len(), lamps: 0u64, tables: 0u64,
+        homes: 0u64, workplaces: 0u64,
+        assignments: town.assignments.len(),
+        connected_nodes: 0u64, overlaps: 0u64,
+        doors_ok: 0u64, doors_blocked: 0u64 }
+    for p in town.props {
+        if p.kind == TOWN_PROP_LAMP { rep.lamps = rep.lamps + 1u64 }
+        if p.kind == TOWN_PROP_TABLE {
+            rep.tables = rep.tables + 1u64
+        }
+    }
+    for b in town.buildings {
+        if b.kind == TOWN_HOME { rep.homes = rep.homes + 1u64 }
+        if b.slots > 0u64 { rep.workplaces = rep.workplaces + 1u64 }
+    }
+    // Street graph connectivity (BFS from node 0).
+    let seen = Vec.filled<u64>(town.nodes.len(), 0u64)
+    let stack = Vec.new<u64>()
+    if town.nodes.len() > 0u64 {
+        seen[0u64] = 1u64
+        stack.push(0u64)
+    }
+    while stack.len() > 0u64 {
+        let cur = stack[stack.len() - 1u64]
+        let _popped = try stack.pop()
+        rep.connected_nodes = rep.connected_nodes + 1u64
+        for e in town.streets {
+            let other = if e.a == cur { e.b }
+                else if e.b == cur { e.a } else { cur }
+            if other != cur && seen[other] == 0u64 {
+                seen[other] = 1u64
+                stack.push(other)
+            }
+        }
+    }
+    for i in 0..town.buildings.len() {
+        for j in i + 1u64..town.buildings.len() {
+            if town_buildings_overlap(town.buildings[i],
+                town.buildings[j]) {
+                rep.overlaps = rep.overlaps + 1u64
+            }
+        }
+    }
+    // Door reachable: outside every footprint, near a street,
+    // and the straight path door -> street crosses no building.
+    for b in town.buildings {
+        let (_s, dist, sx, sz) = town_seg_nearest(town,
+            b.door_x, b.door_z)
+        let ok = dist <= 13.0
+        for other in town.buildings {
+            if town_point_in_building(other, b.door_x,
+                b.door_z, 0.3) { ok = false }
+        }
+        for k in 1..9u64 {
+            let t = k.to_f64() / 9.0
+            let x = lerpf(b.door_x, sx, t)
+            let z = lerpf(b.door_z, sz, t)
+            for other in town.buildings {
+                if town_point_in_building(other, x, z, 0.35) {
+                    ok = false
+                }
+            }
+        }
+        if ok { rep.doors_ok = rep.doors_ok + 1u64 }
+        else { rep.doors_blocked = rep.doors_blocked + 1u64 }
+    }
+    rep
+}
+
+pub fn town_kind_name(kind: u64) -> str {
+    if kind == TOWN_SHOP { "shop" }
+    else if kind == TOWN_INN { "inn" }
+    else if kind == TOWN_WORKSHOP { "workshop" }
+    else if kind == TOWN_HALL { "hall" }
+    else { "home" }
+}
+
+// ---- Dawn refresh ---------------------------------------------
+// Data for the host's day rollover: restock commercial
+// buildings, reset tables, residents due home / workers due at
+// post. Deterministic per (seed, day, building); calling again
+// for the same day returns the same entries.
+pub struct TownDawnEntry {
+    building: u64
+    restock: u64
+    residents_home: u64
+    workers_due: u64
+    table_reset: bool
+    door_unlocked: bool
+}
+pub struct TownDawn {
+    day: u64
+    entries: Vec<TownDawnEntry>
+    total_restock: u64
+    tables_reset: u64
+    residents_home: u64
+}
+
+pub fn town_dawn_refresh(mut town: Town, day: u64) -> TownDawn {
+    town.day = day
+    let dawn = TownDawn { day: day,
+        entries: Vec.new<TownDawnEntry>(), total_restock: 0u64,
+        tables_reset: 0u64, residents_home: 0u64 }
+    for i in 0..town.buildings.len() {
+        let b = town.buildings[i]
+        let r = town_rand(town.seed + day * 1000003u64, i, 61u64)
+        let restock = if b.kind == TOWN_SHOP
+            || b.kind == TOWN_INN { 2u64 + (r * 4.0).floor().to_u64() }
+            else if b.kind == TOWN_WORKSHOP {
+                1u64 + (r * 3.0).floor().to_u64() }
+            else if b.kind == TOWN_HALL { 1u64 }
+            else if r < 0.5 { 1u64 } else { 0u64 }
+        let residents: u64 = 0
+        let workers: u64 = 0
+        for a in town.assignments {
+            if a.home == i { residents = residents + 1u64 }
+            if a.work == i { workers = workers + 1u64 }
+        }
+        let table = b.kind == TOWN_INN || b.kind == TOWN_SHOP
+            || b.kind == TOWN_HALL
+        if table { dawn.tables_reset = dawn.tables_reset + 1u64 }
+        dawn.total_restock = dawn.total_restock + restock
+        dawn.residents_home = dawn.residents_home + residents
+        dawn.entries.push(TownDawnEntry { building: i,
+            restock: restock, residents_home: residents,
+            workers_due: workers, table_reset: table,
+            door_unlocked: true })
+    }
+    dawn
+}
+
+// ---- Town scene wiring -----------------------------------------
+pub fn town_apply_assignments(mut world: NpcWorld,
+    tile: TerrainTile, town: Town) -> u64 {
+    let applied: u64 = 0
+    for a in town.assignments {
+        if a.npc >= world.npcs.len() { continue }
+        let npc = world.npcs[a.npc].clone()
+        npc.kind = a.kind
+        npc.home = v3(a.home_x,
+            tile_sample(tile, a.home_x, a.home_z), a.home_z)
+        npc.post = v3(a.work_x,
+            tile_sample(tile, a.work_x, a.work_z), a.work_z)
+        world.npcs[a.npc] = npc
+        applied = applied + 1u64
+    }
+    applied
+}
+
+pub fn town_lamp_lights(tile: TerrainTile, town: Town)
+    -> Vec<Light> {
+    let lights = Vec.new<Light>()
+    for p in town.props {
+        if p.kind != TOWN_PROP_LAMP { continue }
+        lights.push(light_point(
+            v3(p.x, tile_sample(tile, p.x, p.z) + 3.1, p.z),
+            col(1.0, 0.72, 0.38), 20.0, 15.0))
+    }
+    lights
+}
+
+// AABB colliders (exact for grid yaw, conservative for radial).
+pub fn town_boxes(tile: TerrainTile, town: Town)
+    -> Vec<PhysBox> {
+    let boxes = Vec.new<PhysBox>()
+    for b in town.buildings {
+        let gy = tile_sample(tile, b.x, b.z)
+        let c = b.yaw.cos().abs()
+        let s = b.yaw.sin().abs()
+        let hx = c * b.w * 0.5 + s * b.d * 0.5
+        let hz = s * b.w * 0.5 + c * b.d * 0.5
+        boxes.push(PhysBox {
+            min: v3(b.x - hx, gy - 0.5, b.z - hz),
+            max: v3(b.x + hx, gy + b.h, b.z + hz) })
+    }
+    boxes
+}
+
+fn town_wall_col(kind: u64, i: u64) -> Col {
+    if kind == TOWN_HALL { col(0.62, 0.58, 0.52) }
+    else if kind == TOWN_INN { col(0.56, 0.34, 0.22) }
+    else if kind == TOWN_SHOP { col(0.62, 0.45, 0.26) }
+    else if kind == TOWN_WORKSHOP { col(0.44, 0.38, 0.34) }
+    else if i % 3u64 == 0u64 { col(0.72, 0.62, 0.48) }
+    else if i % 3u64 == 1u64 { col(0.66, 0.48, 0.36) }
+    else { col(0.76, 0.72, 0.64) }
+}
+
+pub fn town_tris(tile: TerrainTile, town: Town) -> Vec<Tri> {
+    let tris = Vec.new<Tri>()
+    // Street slabs following ground height.
+    for e in town.streets {
+        let a = town.nodes[e.a]
+        let b = town.nodes[e.b]
+        let dx = b.x - a.x
+        let dz = b.z - a.z
+        let len = (dx * dx + dz * dz).sqrt()
+        let segs = std.num.max(1u64, (len / 6.0).ceil().to_u64())
+        let yaw = dx.atan2(dz)
+        for k in 0..segs {
+            let t = (k.to_f64() + 0.5) / segs.to_f64()
+            let x = lerpf(a.x, b.x, t)
+            let z = lerpf(a.z, b.z, t)
+            add_box(mut tris,
+                v3(x, tile_sample(tile, x, z) + 0.05, z),
+                v3(e.width, 0.10, len / segs.to_f64() + 0.15),
+                if e.kind == 0u64 { col(0.36, 0.30, 0.22) }
+                    else { col(0.32, 0.27, 0.20) }, yaw)
+        }
+    }
+    for i in 0..town.buildings.len() {
+        let b = town.buildings[i]
+        let gy = tile_sample(tile, b.x, b.z)
+        let wall = town_wall_col(b.kind, i)
+        add_box(mut tris, v3(b.x, gy + b.h * 0.5, b.z),
+            v3(b.w, b.h, b.d), wall, b.yaw)
+        add_box(mut tris, v3(b.x, gy + 0.3, b.z),
+            v3(b.w + 0.3, 0.6, b.d + 0.3),
+            col(0.30, 0.28, 0.26), b.yaw)
+        // Gable roof: two slabs, ridge along local z.
+        let ax = v3(b.yaw.cos(), 0.0, -b.yaw.sin())
+        let az = v3(b.yaw.sin(), 0.0, b.yaw.cos())
+        let roof = if b.kind == TOWN_HALL {
+            col(0.16, 0.20, 0.30) } else { col(0.36, 0.16, 0.10) }
+        for s in [-1.0f64, 1.0] {
+            add_obox(mut tris,
+                v3(b.x + ax.x * s * b.w * 0.26,
+                    gy + b.h + b.w * 0.20,
+                    b.z + ax.z * s * b.w * 0.26),
+                v3(ax.x * s * b.w * 0.34, -b.w * 0.24,
+                    ax.z * s * b.w * 0.34),
+                v3(0.0, 0.10, 0.0),
+                vscale(az, b.d * 0.56), roof)
+        }
+        // Door + lit windows on the street face.
+        let fx = b.x + b.door_dx * (b.d * 0.5 + 0.05)
+        let fz = b.z + b.door_dz * (b.d * 0.5 + 0.05)
+        add_box(mut tris, v3(fx, gy + 1.15, fz),
+            v3(1.2, 2.3, 0.10), col(0.10, 0.06, 0.04), b.yaw)
+        let rows = if b.h > 6.5 { 2u64 } else { 1u64 }
+        for row in 0..rows {
+            for k in 0..3u64 {
+                if k == 1u64 && row == 0u64 { continue }
+                let off = (k.to_f64() - 1.0) * b.w * 0.30
+                let lit = (i + row * 3u64 + k) % 4u64 != 0u64
+                add_box(mut tris,
+                    v3(fx + ax.x * off,
+                        gy + 1.9 + row.to_f64() * 2.4,
+                        fz + ax.z * off),
+                    v3(0.9, 1.1, 0.08),
+                    if lit { col(2.3, 1.45, 0.55) }
+                        else { col(0.04, 0.08, 0.16) }, b.yaw)
+            }
+        }
+        if b.slots > 0u64 {
+            add_box(mut tris,
+                v3(fx + ax.x * b.w * 0.38, gy + 2.7,
+                    fz + ax.z * b.w * 0.38),
+                v3(1.1, 0.7, 0.08), col(1.9, 1.25, 0.45), b.yaw)
+        }
+    }
+    for p in town.props {
+        let gy = tile_sample(tile, p.x, p.z)
+        if p.kind == TOWN_PROP_LAMP {
+            add_segment(mut tris, v3(p.x, gy, p.z),
+                v3(p.x, gy + 2.85, p.z), 0.09, 0.09, 0.06,
+                0.06, col(0.08, 0.07, 0.07))
+            add_box(mut tris, v3(p.x, gy + 3.1, p.z),
+                v3(0.42, 0.52, 0.42), col(2.6, 1.75, 0.75), 0.0)
+            add_box(mut tris, v3(p.x, gy + 3.46, p.z),
+                v3(0.62, 0.14, 0.62), col(0.10, 0.09, 0.09), 0.0)
+        } else if p.kind == TOWN_PROP_TABLE {
+            add_box(mut tris, v3(p.x, gy + 0.78, p.z),
+                v3(1.8, 0.10, 1.1), col(0.42, 0.28, 0.14),
+                p.yaw)
+            for sx in [-0.75f64, 0.75] {
+                for sz in [-0.4f64, 0.4] {
+                    let off = rot_y(v3(sx, 0.0, sz), p.yaw)
+                    add_box(mut tris,
+                        v3(p.x + off.x, gy + 0.38, p.z + off.z),
+                        v3(0.10, 0.76, 0.10),
+                        col(0.30, 0.19, 0.10), p.yaw)
+                }
+            }
+            // Benches both sides: sit/social spots.
+            for sz in [-0.85f64, 0.85] {
+                let off = rot_y(v3(0.0, 0.0, sz), p.yaw)
+                add_box(mut tris,
+                    v3(p.x + off.x, gy + 0.45, p.z + off.z),
+                    v3(1.8, 0.08, 0.32), col(0.38, 0.24, 0.12),
+                    p.yaw)
+            }
+        } else if p.kind == TOWN_PROP_CRATE {
+            add_box(mut tris, v3(p.x, gy + 0.4, p.z),
+                v3(0.8, 0.8, 0.8), col(0.52, 0.36, 0.18), p.yaw)
+        } else if p.kind == TOWN_PROP_BARREL {
+            add_segment(mut tris, v3(p.x, gy, p.z),
+                v3(p.x, gy + 1.0, p.z), 0.36, 0.36, 0.32,
+                0.32, col(0.34, 0.20, 0.10))
+        } else if p.kind == TOWN_PROP_TREE {
+            demo_tree(mut tris, tile, p.x, p.z, 0.0, 0.0,
+                p.scale)
+        } else if p.kind == TOWN_PROP_WELL {
+            add_segment(mut tris, v3(p.x, gy, p.z),
+                v3(p.x, gy + 1.0, p.z), 1.15, 1.15, 1.05,
+                1.05, col(0.36, 0.34, 0.32))
+            add_segment(mut tris, v3(p.x, gy + 0.92, p.z),
+                v3(p.x, gy + 1.02, p.z), 0.92, 0.92, 0.92,
+                0.92, col(0.02, 0.05, 0.10))
+        } else if p.kind == TOWN_PROP_SIGN {
+            for sx in [-1.9f64, 1.9] {
+                add_box(mut tris, v3(p.x + sx, gy + 1.7, p.z),
+                    v3(0.22, 3.4, 0.22), col(0.16, 0.10, 0.06),
+                    0.0)
+            }
+            add_box(mut tris, v3(p.x, gy + 3.05, p.z),
+                v3(4.4, 0.95, 0.14), col(0.20, 0.12, 0.07), 0.0)
+            add_box(mut tris, v3(p.x, gy + 3.05, p.z + 0.09),
+                v3(4.0, 0.65, 0.04), col(1.9, 1.25, 0.45), 0.0)
+        } else if p.kind == TOWN_PROP_STALL {
+            add_box(mut tris, v3(p.x, gy + 0.55, p.z),
+                v3(2.6, 1.1, 1.6), col(0.38, 0.24, 0.12), p.yaw)
+            add_box(mut tris, v3(p.x, gy + 2.55, p.z),
+                v3(3.0, 0.10, 2.0), col(0.72, 0.16, 0.12), p.yaw)
+            for sx in [-1.15f64, 1.15] {
+                for sz in [-0.7f64, 0.7] {
+                    let off = rot_y(v3(sx, 0.0, sz), p.yaw)
+                    add_segment(mut tris,
+                        v3(p.x + off.x, gy, p.z + off.z),
+                        v3(p.x + off.x, gy + 2.5, p.z + off.z),
+                        0.06, 0.06, 0.05, 0.05,
+                        col(0.16, 0.10, 0.06))
+                }
+            }
+        }
+    }
+    tris
+}
+
+test "town grid playable: connected, doors, homes, tables" {
+    let town = town_generate(7u64, TOWN_GRID, 0.0, 0.0, 90.0,
+        24u64)
+    let rep = town_validate(town)
+    assert rep.nodes == 25u64
+    assert rep.connected_nodes == rep.nodes
+    assert rep.lots == 64u64
+    assert rep.buildings > 40u64
+    assert rep.overlaps == 0u64
+    assert rep.doors_blocked == 0u64
+    assert rep.doors_ok == rep.buildings
+    assert rep.homes >= 8u64
+    assert rep.workplaces >= 6u64
+    assert rep.lamps >= 8u64
+    assert rep.tables >= 4u64
+    assert rep.assignments == 24u64
+    // Playable mix exists by kind.
+    let kinds = Vec.filled<u64>(5u64, 0u64)
+    for b in town.buildings {
+        kinds[b.kind] = kinds[b.kind] + 1u64
+        assert b.h > 4.0 && b.w > 5.0 && b.d > 5.0
+        assert b.street >= 0i64
+    }
+    assert kinds[TOWN_HALL] == 1u64
+    assert kinds[TOWN_INN] >= 1u64
+    assert kinds[TOWN_SHOP] >= 2u64
+    assert kinds[TOWN_WORKSHOP] >= 2u64
+    // Assignments: home != work, capacities respected, door
+    // points match the buildings they name.
+    let residents = Vec.filled<u64>(town.buildings.len(), 0u64)
+    let workers = Vec.filled<u64>(town.buildings.len(), 0u64)
+    for a in town.assignments {
+        assert a.home != a.work
+        assert town.buildings[a.home].kind == TOWN_HOME
+        assert town.buildings[a.work].slots > 0u64
+        assert a.home_x == town.buildings[a.home].door_x
+        assert a.work_z == town.buildings[a.work].door_z
+        residents[a.home] = residents[a.home] + 1u64
+        workers[a.work] = workers[a.work] + 1u64
+    }
+    for i in 0..town.buildings.len() {
+        assert residents[i] <= town.buildings[i].beds
+            || town.buildings[i].kind != TOWN_HOME
+        assert workers[i] <= town.buildings[i].slots
+    }
+    // Deterministic: same seed identical, other seed differs.
+    let again = town_generate(7u64, TOWN_GRID, 0.0, 0.0, 90.0,
+        24u64)
+    assert again.buildings.len() == town.buildings.len()
+    assert again.buildings[3u64].x == town.buildings[3u64].x
+    assert again.buildings[3u64].kind == town.buildings[3u64].kind
+    assert again.assignments[5u64].home
+        == town.assignments[5u64].home
+    let other = town_generate(8u64, TOWN_GRID, 0.0, 0.0, 90.0,
+        24u64)
+    let differs = other.buildings.len() != town.buildings.len()
+    for i in 0..std.num.min(other.buildings.len(),
+        town.buildings.len()) {
+        if other.buildings[i].kind != town.buildings[i].kind
+            || other.buildings[i].h != town.buildings[i].h {
+            differs = true
+        }
+    }
+    assert differs
+}
+
+test "town radial playable and dawn refresh deterministic" {
+    let town = town_generate(99u64, TOWN_RADIAL, 100.0, -50.0,
+        90.0, 20u64)
+    let rep = town_validate(town)
+    assert rep.nodes == 17u64
+    assert rep.connected_nodes == rep.nodes
+    assert rep.lots == 32u64
+    assert rep.buildings > 20u64
+    assert rep.overlaps == 0u64
+    assert rep.doors_blocked == 0u64
+    assert rep.assignments == 20u64
+    assert rep.tables >= 4u64
+    assert rep.lamps == 16u64
+    // Dawn: same day same data, next day restock moves,
+    // residents/workers totals match assignments.
+    let d1 = town_dawn_refresh(mut town, 1u64)
+    assert town.day == 1u64
+    assert d1.entries.len() == town.buildings.len()
+    assert d1.residents_home == 20u64
+    assert d1.tables_reset >= 4u64
+    assert d1.total_restock > 0u64
+    let workers_due: u64 = 0
+    for e in d1.entries {
+        workers_due = workers_due + e.workers_due
+        assert e.door_unlocked
+    }
+    assert workers_due == 20u64
+    let d1b = town_dawn_refresh(mut town, 1u64)
+    assert d1b.total_restock == d1.total_restock
+    for i in 0..d1.entries.len() {
+        assert d1b.entries[i].restock == d1.entries[i].restock
+    }
+    let d2 = town_dawn_refresh(mut town, 2u64)
+    let moved = d2.total_restock != d1.total_restock
+    for i in 0..d1.entries.len() {
+        if d2.entries[i].restock != d1.entries[i].restock {
+            moved = true
+        }
+    }
+    assert moved
+}
+
+test "town scene wiring: tris boxes lights npc assignment" {
+    let doc = stamp_doc_parse(move std.bytes.of_str(
+        "seed 1\nsize 400\nwater -10\npad 5 20 0 0 4 -120 -120 120 -120 120 120 -120 120\n"))
+    let tile = terrain_bake(doc, 65u64)
+    let town = town_generate(7u64, TOWN_GRID, 0.0, 0.0, 90.0,
+        12u64)
+    let tris = town_tris(tile, town)
+    assert tris.len() > 2000u64
+    let emissive: u64 = 0
+    for t in tris {
+        if t.ca.r > 1.05 { emissive = emissive + 1u64 }
+    }
+    assert emissive > 40u64
+    let boxes = town_boxes(tile, town)
+    assert boxes.len() == town.buildings.len()
+    for b in boxes {
+        assert b.max.x > b.min.x && b.max.z > b.min.z
+    }
+    let lights = town_lamp_lights(tile, town)
+    let rep = town_validate(town)
+    assert lights.len() == rep.lamps
+    let world = npc_world_from_tile(tile, 12u64, 777u64,
+        v3(town.spawn_x, 5.0, town.spawn_z))
+    let applied = town_apply_assignments(mut world, tile, town)
+    assert applied == 12u64
+    for a in town.assignments {
+        assert world.npcs[a.npc].kind == a.kind
+        assert world.npcs[a.npc].home.x == a.home_x
+        assert world.npcs[a.npc].post.z == a.work_z
+    }
+    assert town_kind_name(TOWN_INN) == "inn"
+}

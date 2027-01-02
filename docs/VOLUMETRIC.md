@@ -25,13 +25,20 @@ bloom. `play --volumetric off|low|med` (default low),
 2. **Integrate** (compute, 1 thread/column):
    front-to-back inscatter + transmittance over
    exponential depth slices, 0.5–128 m.
-3. **Post** (fullscreen): scene renders Rgba8Unorm
-   offscreen when volumetric is on; post samples scene
-   + depth (multisampled load when MSAA), trilinearly
-   reads the integrated column at scene depth,
-   `out = scene·T + inscatter` with a soft shoulder,
-   adds quarter-res bloom (soft threshold 0.72,
-   separable 5-tap blur, strength 0.45/0.55).
+3. **Post** (fullscreen): scene renders offscreen when
+   volumetric is on — Rgba8Unorm LDR by default, or
+   Rgba16Float linear HDR with `CANNIBAL_HDR=1` (opt-in:
+   grass/tree/world-UI/cloud passes write raw LDR-range
+   colour into the scene target and would shift under a
+   default-on tonemap move; Rgba16 MSAA unverified on
+   R9). Post samples scene + depth, trilinearly reads
+   the integrated column at scene depth,
+   `out = scene·T + inscatter`. LDR: soft shoulder, then
+   bloom. HDR: bloom from linear HDR (threshold
+   1.0–1.8 vs LDR 0.82–1.0), then ACES + exposure
+   (`CANNIBAL_EXPOSURE`, default 1) + gamma here; main
+   shader skips its in-shader ACES (params2.y sign).
+   Quarter-res bloom, separable 5-tap blur.
    World-tested UI draws in the scene pass (fogged
    naturally); top/screen UI draws after post, crisp.
 
@@ -55,10 +62,12 @@ Off = direct-to-surface render, zero post cost.
 
 ## Honest limits
 
-- Scene is LDR (ACES in the main shader), so bloom is
-  an LDR bright-pass: emissive/lamp cores near white
-  bloom, HDR values above 1 do not exist to bloom.
-  True HDR post is a separate refactor.
+- Default scene is LDR (ACES in the main shader), so
+  default bloom is an LDR bright-pass. HDR post exists
+  behind `CANNIBAL_HDR=1` (above); making it default
+  needs grass/tree/UI/cloud colour-space fixes + an R9
+  Rgba16-MSAA verdict. Volumetric off = direct LDR
+  always (no composite to tonemap in).
 - Sun shadow in inject is 1 cascade, 4 taps, no PCF
   radius/blend — shafts are soft by grid resolution.
 - Fog far is 128 m; beyond that the sky/horizon fade
@@ -68,6 +77,6 @@ Off = direct-to-surface render, zero post cost.
   (frustum/depth range) cuts history outside view.
 
 Ship gate: `validate-gpu` play arm forces volumetric
-med (offscreen scene + inject/integrate/bloom/post at
-64×64) and a standalone froxel arm runs
+med + HDR (Rgba16Float scene + inject/integrate/bloom/
+post at 64×64, MSAA picked against Rgba16Float) and a standalone froxel arm runs
 `bench-volumetric` shape at 64×64. No ship without it.
