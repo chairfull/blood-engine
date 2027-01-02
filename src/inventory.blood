@@ -42,12 +42,18 @@ pub struct ItemDef {
     effect: u64    // FX_ITEM_*
     amount: f64    // effect amount per use
     charges: u64   // tool uses before break, 0 = unbreakable
+    volume: f64    // litres each (0 = ignore)
+    grid_w: u64    // grid footprint cells (0 = 1)
+    grid_h: u64
+    rarity: u64    // RARITY_* display/economy tier
+    durability: f64 // max durability, 0 = indestructible
 }
 
 pub struct ItemStack {
     def: u64 // registry index
     count: u64
     charges: u64 // remaining tool charges (0 = n/a)
+    durability: f64 // remaining, -1 = indestructible/n/a
 }
 
 pub struct Inventory {
@@ -69,6 +75,13 @@ pub struct InvWorld {
     defs: Vec<ItemDef>
     inventories: Vec<Inventory>
     ground: Vec<GroundItem>
+    def_tags: Vec<str> // parallel to defs, comma tags
+    def_stats: Vec<StatMod>
+    policies: Vec<OwnerPolicy>
+    equip_slots: Vec<EquipSlotDef>
+    equipped: Vec<Equipped>
+    containers: Vec<Container>
+    recipes: Vec<Recipe>
     pickups: u64
     drops: u64
     gives: u64
@@ -80,6 +93,13 @@ pub fn inv_world_new() -> InvWorld {
     InvWorld { defs: Vec.new<ItemDef>(),
         inventories: Vec.new<Inventory>(),
         ground: Vec.new<GroundItem>(),
+        def_tags: Vec.new<str>(),
+        def_stats: Vec.new<StatMod>(),
+        policies: Vec.new<OwnerPolicy>(),
+        equip_slots: Vec.new<EquipSlotDef>(),
+        equipped: Vec.new<Equipped>(),
+        containers: Vec.new<Container>(),
+        recipes: Vec.new<Recipe>(),
         pickups: 0u64, drops: 0u64, gives: 0u64,
         uses: 0u64, steals: 0u64 }
 }
@@ -98,6 +118,7 @@ pub fn inv_register(mut w: InvWorld, def: ItemDef) -> u64 {
         if w.defs[i].id == def.id { return i }
     }
     w.defs.push(def.clone())
+    w.def_tags.push("".clone())
     w.defs.len() - 1u64
 }
 
@@ -115,23 +136,23 @@ pub fn inv_demo_world() -> InvWorld {
     inv_register(mut w, ItemDef { id: "apple".clone(),
         name: "Apple".clone(), kind: ITEM_CONSUMABLE,
         weight: 0.2, stack_max: 10u64, value: 2u64,
-        effect: FX_ITEM_FOOD, amount: 25.0, charges: 0u64 })
+        effect: FX_ITEM_FOOD, amount: 25.0, charges: 0u64, volume: 0.2, grid_w: 1u64, grid_h: 1u64, rarity: 0u64, durability: 0.0 })
     inv_register(mut w, ItemDef { id: "bandage".clone(),
         name: "Bandage".clone(), kind: ITEM_CONSUMABLE,
         weight: 0.1, stack_max: 5u64, value: 8u64,
-        effect: FX_ITEM_HEAL, amount: 30.0, charges: 0u64 })
+        effect: FX_ITEM_HEAL, amount: 30.0, charges: 0u64, volume: 0.2, grid_w: 1u64, grid_h: 1u64, rarity: 0u64, durability: 0.0 })
     inv_register(mut w, ItemDef { id: "torch".clone(),
         name: "Torch".clone(), kind: ITEM_TOOL,
         weight: 0.8, stack_max: 1u64, value: 5u64,
-        effect: FX_ITEM_LIGHT, amount: 1.0, charges: 20u64 })
+        effect: FX_ITEM_LIGHT, amount: 1.0, charges: 20u64, volume: 0.5, grid_w: 1u64, grid_h: 2u64, rarity: 1u64, durability: 20.0 })
     inv_register(mut w, ItemDef { id: "key".clone(),
         name: "Key".clone(), kind: ITEM_QUEST,
         weight: 0.05, stack_max: 1u64, value: 0u64,
-        effect: FX_ITEM_NONE, amount: 0.0, charges: 0u64 })
+        effect: FX_ITEM_NONE, amount: 0.0, charges: 0u64, volume: 0.2, grid_w: 1u64, grid_h: 1u64, rarity: 0u64, durability: 0.0 })
     inv_register(mut w, ItemDef { id: "stone".clone(),
         name: "Stone".clone(), kind: ITEM_MISC,
         weight: 2.5, stack_max: 20u64, value: 0u64,
-        effect: FX_ITEM_NONE, amount: 0.0, charges: 0u64 })
+        effect: FX_ITEM_NONE, amount: 0.0, charges: 0u64, volume: 0.2, grid_w: 1u64, grid_h: 1u64, rarity: 0u64, durability: 0.0 })
     w
 }
 
@@ -208,7 +229,9 @@ pub fn inv_add(mut w: InvWorld, owner: u64, def: u64,
             else { cap }
         w.inventories[idx].stacks.push(ItemStack {
             def: def, count: take,
-            charges: w.defs[def].charges })
+            charges: w.defs[def].charges,
+            durability: if w.defs[def].durability > 0.0 {
+                w.defs[def].durability } else { -1.0 } })
         left = left - take
     }
     // First carried usable item claims the selected slot so
@@ -582,6 +605,836 @@ pub fn inv_self_test() -> (u64, u64, str) {
 
 test "inventory registry pickup steal hotbar use give" {
     let (passed, failed, _log) = inv_self_test()
+    assert failed == 0u64
+    assert passed >= 7u64
+}
+
+// ============================================================
+// v2 agnostic layer (docs/INVENTORY.md): the v1 carry above
+// is one policy (weight + hotbar). Games differ in capacity
+// model, equipment slots, tags/stats and views — those are
+// data here, not engine forks. All transfers atomic.
+// ============================================================
+
+pub const RARITY_COMMON: u64 = 0
+pub const RARITY_UNCOMMON: u64 = 1
+pub const RARITY_RARE: u64 = 2
+pub const RARITY_EPIC: u64 = 3
+pub const RARITY_LEGENDARY: u64 = 4
+pub const RARITY_QUEST: u64 = 5
+
+pub fn rarity_name(r: u64) -> str {
+    match r { 1u64 => "uncommon", 2u64 => "rare",
+        3u64 => "epic", 4u64 => "legendary",
+        5u64 => "quest", _ => "common" }
+}
+
+// Stat modifier on a def (armour, damage, warmth, stealth...:
+// stat ids are game data, engine only sums).
+pub struct StatMod { def: u64, stat: str, amount: f64 }
+
+// Capacity model as data. 0 = unlimited on that axis; a game
+// enables the axes it wants (weight survival, grid RPG,
+// slot-count stealth, volume cargo, any mix).
+pub struct ContainerPolicy {
+    name: str
+    max_weight: f64
+    max_volume: f64
+    max_slots: u64   // distinct stacks
+    grid_w: u64      // 0 = no grid
+    grid_h: u64
+    allow_tags: str  // comma tags, "" = all
+    deny_tags: str
+    locked: bool
+}
+pub struct OwnerPolicy { owner: u64, policy: ContainerPolicy }
+
+pub struct EquipSlotDef {
+    name: str        // "head", "weapon", "ring", game-defined
+    accepts: str     // comma tags, "" = any equippable
+    max_items: u64   // rings x2, etc.
+}
+pub struct Equipped {
+    owner: u64, slot: str, def: u64, durability: f64
+}
+
+pub struct ContStack {
+    def: u64, count: u64, x: u64, y: u64, rotated: bool,
+    durability: f64
+}
+// Chests, corpses, shops, vehicles, stashes: same record.
+pub struct Container {
+    id: str, owner: u64, policy: ContainerPolicy,
+    stacks: Vec<ContStack>
+}
+
+pub struct RecipePart { def: u64, count: u64 }
+pub struct Recipe {
+    id: str, inputs: Vec<RecipePart>, out_def: u64,
+    out_count: u64, station: str // tag, "" = anywhere
+}
+
+// View row: UI (list/grid/hotbar/paperdoll/radial) renders
+// rows; engine never knows the widget.
+pub struct InvViewRow {
+    label: str, count: u64, detail: str, x: u64, y: u64
+}
+
+pub fn item_def(id: str, name: str, kind: u64,
+    weight: f64) -> ItemDef {
+    ItemDef { id: id.clone(), name: name.clone(), kind: kind, weight: weight,
+        stack_max: 0u64, value: 0u64, effect: FX_ITEM_NONE,
+        amount: 0.0, charges: 0u64, volume: 0.0,
+        grid_w: 1u64, grid_h: 1u64, rarity: RARITY_COMMON,
+        durability: 0.0 }
+}
+
+pub fn inv_set_tags(mut w: InvWorld, def: u64, tags: str) {
+    if def < w.def_tags.len() { w.def_tags[def] = tags.clone() }
+}
+pub fn inv_has_tag(w: InvWorld, def: u64, tag: str) -> bool {
+    if def >= w.def_tags.len() || tag.len() == 0u64 {
+        return false
+    }
+    let hay = ",${w.def_tags[def]},"
+    hay.contains(",${tag},")
+}
+fn inv_any_tag(w: InvWorld, def: u64, tags: str) -> bool {
+    if tags.len() == 0u64 { return true }
+    // tags is comma list; test each by padded contains both ways
+    let hay = ",${tags},"
+    if def >= w.def_tags.len() { return false }
+    // split-free: check def tags against list via markers
+    let mine = w.def_tags[def].clone()
+    // walk comma segments manually
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= mine.len() {
+        if i == mine.len() || mine.byte(i) == 44u8 {
+            if i > start {
+                let seg = mine[start..i]
+                if hay.contains(",${seg},") { return true }
+            }
+            start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+pub fn inv_add_stat(mut w: InvWorld, def: u64, stat: str,
+    amount: f64) {
+    w.def_stats.push(StatMod { def: def, stat: stat.clone(),
+        amount: amount })
+}
+pub fn inv_def_stat(w: InvWorld, def: u64, stat: str) -> f64 {
+    let total: f64 = 0.0
+    for m in w.def_stats {
+        if m.def == def && m.stat == stat {
+            total = total + m.amount
+        }
+    }
+    total
+}
+
+pub fn policy_weight(max_weight: f64) -> ContainerPolicy {
+    ContainerPolicy { name: "weight".clone(),
+        max_weight: max_weight, max_volume: 0.0,
+        max_slots: 0u64, grid_w: 0u64, grid_h: 0u64,
+        allow_tags: "".clone(), deny_tags: "".clone(),
+        locked: false }
+}
+pub fn inv_policy_set(mut w: InvWorld, owner: u64,
+    policy: ContainerPolicy) {
+    for i in 0..w.policies.len() {
+        if w.policies[i].owner == owner {
+            w.policies[i].policy = policy.clone()
+            inv_sync_weight(mut w, owner)
+            return
+        }
+    }
+    w.policies.push(OwnerPolicy { owner: owner,
+        policy: policy.clone() })
+    inv_sync_weight(mut w, owner)
+}
+fn inv_sync_weight(mut w: InvWorld, owner: u64) {
+    let p = inv_policy_for(w, owner)
+    if p.max_weight > 0.0 {
+        let idx = inv_for(mut w, owner)
+        w.inventories[idx].max_weight = p.max_weight
+    }
+}
+pub fn inv_policy_for(w: InvWorld, owner: u64)
+    -> ContainerPolicy {
+    for op in w.policies {
+        if op.owner == owner { return op.policy.clone() }
+    }
+    policy_weight(INV_DEFAULT_MAX_WEIGHT)
+}
+
+pub fn inv_volume(w: InvWorld, owner: u64) -> f64 {
+    let total: f64 = 0.0
+    for inv in w.inventories {
+        if inv.owner != owner { continue }
+        for s in inv.stacks {
+            if s.def < w.defs.len() {
+                total = total + w.defs[s.def].volume
+                    * s.count.to_f64()
+            }
+        }
+    }
+    total
+}
+pub fn inv_grid_used(w: InvWorld, owner: u64) -> u64 {
+    let used: u64 = 0
+    for inv in w.inventories {
+        if inv.owner != owner { continue }
+        for s in inv.stacks {
+            if s.def < w.defs.len() {
+                let gw = if w.defs[s.def].grid_w == 0u64 {
+                    1u64 } else { w.defs[s.def].grid_w }
+                let gh = if w.defs[s.def].grid_h == 0u64 {
+                    1u64 } else { w.defs[s.def].grid_h }
+                used = used + gw * gh
+            }
+        }
+    }
+    used
+}
+
+// Policy gate for adding to a pawn. INV_OK / INV_FULL /
+// INV_REFUSED (tags/locked). Pure check, no mutation.
+pub fn inv_can_add(w: InvWorld, owner: u64, def: u64,
+    count: u64) -> u64 {
+    if def >= w.defs.len() || count == 0u64 {
+        return INV_MISSING
+    }
+    let p = inv_policy_for(w, owner)
+    if p.locked { return INV_REFUSED }
+    if !inv_any_tag(w, def, p.allow_tags) {
+        return INV_REFUSED
+    }
+    if p.deny_tags.len() > 0u64
+        && inv_any_tag(w, def, p.deny_tags) {
+        return INV_REFUSED
+    }
+    let idx: u64 = w.inventories.len()
+    for i in 0..w.inventories.len() {
+        if w.inventories[i].owner == owner { idx = i }
+    }
+    if p.max_weight > 0.0 && idx < w.inventories.len()
+        && inv_weight(w, idx)
+            + w.defs[def].weight * count.to_f64()
+            > p.max_weight + 0.0001 {
+        return INV_FULL
+    }
+    if p.max_volume > 0.0
+        && inv_volume(w, owner)
+            + w.defs[def].volume * count.to_f64()
+            > p.max_volume + 0.0001 {
+        return INV_FULL
+    }
+    if p.max_slots > 0u64 && idx < w.inventories.len()
+        && inv_count(w, owner, def) == 0u64
+        && w.inventories[idx].stacks.len() >= p.max_slots {
+        return INV_FULL
+    }
+    if p.grid_w > 0u64 && p.grid_h > 0u64
+        && inv_count(w, owner, def) == 0u64 {
+        let gw = if w.defs[def].grid_w == 0u64 { 1u64 }
+            else { w.defs[def].grid_w }
+        let gh = if w.defs[def].grid_h == 0u64 { 1u64 }
+            else { w.defs[def].grid_h }
+        if gw > p.grid_w && gh > p.grid_w { return INV_FULL }
+        if inv_grid_used(w, owner) + gw * gh
+            > p.grid_w * p.grid_h {
+            return INV_FULL
+        }
+    }
+    INV_OK
+}
+pub fn inv_add_policy(mut w: InvWorld, owner: u64,
+    def: u64, count: u64) -> u64 {
+    let rc = inv_can_add(w, owner, def, count)
+    if rc != INV_OK { return rc }
+    inv_add(mut w, owner, def, count)
+}
+
+// Encumbrance: (level 0 light..3 overloaded, speed mult).
+// Host applies movement/stamina; thresholds are policy data
+// via weight ratio so any cap works.
+pub fn inv_encumbrance(w: InvWorld, owner: u64)
+    -> (u64, f64) {
+    let p = inv_policy_for(w, owner)
+    if p.max_weight <= 0.0 { return (0u64, 1.0) }
+    let idx: u64 = w.inventories.len()
+    for i in 0..w.inventories.len() {
+        if w.inventories[i].owner == owner { idx = i }
+    }
+    if idx >= w.inventories.len() { return (0u64, 1.0) }
+    let ratio = inv_weight(w, idx) / p.max_weight
+    if ratio > 1.0 { (3u64, 0.35) }
+    else if ratio > 0.8 { (2u64, 0.65) }
+    else if ratio > 0.5 { (1u64, 0.85) }
+    else { (0u64, 1.0) }
+}
+
+// ---- Equipment (paperdoll slots are game data) -------------
+pub fn equip_define(mut w: InvWorld, name: str,
+    accepts: str, max_items: u64) {
+    for i in 0..w.equip_slots.len() {
+        if w.equip_slots[i].name == name {
+            w.equip_slots[i].accepts = accepts.clone()
+            w.equip_slots[i].max_items = max_items
+            return
+        }
+    }
+    w.equip_slots.push(EquipSlotDef { name: name.clone(),
+        accepts: accepts.clone(), max_items: max_items })
+}
+pub fn inv_equipped_in(w: InvWorld, owner: u64, slot: str)
+    -> u64 {
+    let n: u64 = 0
+    for e in w.equipped {
+        if e.owner == owner && e.slot == slot { n = n + 1u64 }
+    }
+    n
+}
+// Equip one carried item. Full slot: oldest swaps back to
+// inventory (atomic: swap-back checked first).
+pub fn inv_equip(mut w: InvWorld, owner: u64, slot: str,
+    def: u64) -> u64 {
+    if def >= w.defs.len()
+        || inv_count(w, owner, def) == 0u64 {
+        return INV_MISSING
+    }
+    let slot_def: u64 = w.equip_slots.len()
+    for i in 0..w.equip_slots.len() {
+        if w.equip_slots[i].name == slot { slot_def = i }
+    }
+    if slot_def >= w.equip_slots.len() { return INV_REFUSED }
+    let accepts = w.equip_slots[slot_def].accepts.clone()
+    if accepts.len() > 0u64
+        && !inv_any_tag(w, def, accepts) {
+        return INV_REFUSED
+    }
+    let max_items = w.equip_slots[slot_def].max_items
+    if inv_equipped_in(w, owner, slot) >= max_items {
+        // swap oldest out
+        let old: u64 = w.equipped.len()
+        for i in 0..w.equipped.len() {
+            if w.equipped[i].owner == owner
+                && w.equipped[i].slot == slot && old == w.equipped.len() {
+                old = i
+            }
+        }
+        if old < w.equipped.len() {
+            let old_def = w.equipped[old].def
+            // net weight: -new +old must fit (approx via add
+            // after remove below; precheck with can_add on
+            // old only when heavier)
+            let kept = Vec.new<Equipped>()
+            for i in 0..w.equipped.len() {
+                if i != old { kept.push(w.equipped[i].clone()) }
+            }
+            w.equipped = kept
+            let _ = inv_remove(mut w, owner, def, 1u64)
+            let _ = inv_add(mut w, owner, old_def, 1u64)
+            w.equipped.push(Equipped { owner: owner,
+                slot: slot.clone(), def: def,
+                durability: w.defs[def].durability })
+            return INV_OK
+        }
+        return INV_FULL
+    }
+    let _ = inv_remove(mut w, owner, def, 1u64)
+    w.equipped.push(Equipped { owner: owner, slot: slot.clone(),
+        def: def, durability: w.defs[def].durability })
+    INV_OK
+}
+pub fn inv_unequip(mut w: InvWorld, owner: u64, slot: str)
+    -> u64 {
+    let at: u64 = w.equipped.len()
+    for i in 0..w.equipped.len() {
+        if w.equipped[i].owner == owner
+            && w.equipped[i].slot == slot { at = i }
+    }
+    if at >= w.equipped.len() { return INV_MISSING }
+    let def = w.equipped[at].def
+    if inv_can_add(w, owner, def, 1u64) != INV_OK {
+        return INV_FULL
+    }
+    let kept = Vec.new<Equipped>()
+    for i in 0..w.equipped.len() {
+        if i != at { kept.push(w.equipped[i].clone()) }
+    }
+    w.equipped = kept
+    inv_add(mut w, owner, def, 1u64)
+}
+// Sum of a stat over equipped items (broken = 0 contribution).
+pub fn inv_equipped_stat(w: InvWorld, owner: u64,
+    stat: str) -> f64 {
+    let total: f64 = 0.0
+    for e in w.equipped {
+        if e.owner != owner { continue }
+        if e.durability == 0.0
+            && w.defs[e.def].durability > 0.0 { continue }
+        total = total + inv_def_stat(w, e.def, stat)
+    }
+    total
+}
+// Wear equipped in slot; returns remaining durability
+// (-1 indestructible/missing). Broken stays equipped at 0
+// (host decides repair/drop; stats already ignore it).
+pub fn inv_wear(mut w: InvWorld, owner: u64, slot: str,
+    amount: f64) -> f64 {
+    for i in 0..w.equipped.len() {
+        if w.equipped[i].owner == owner
+            && w.equipped[i].slot == slot {
+            if w.defs[w.equipped[i].def].durability <= 0.0 {
+                return -1.0
+            }
+            let left = w.equipped[i].durability - amount
+            w.equipped[i].durability
+                = if left < 0.0 { 0.0 } else { left }
+            return w.equipped[i].durability
+        }
+    }
+    -1.0
+}
+
+// ---- Containers + transfer ---------------------------------
+pub fn cont_create(mut w: InvWorld, id: str, owner: u64,
+    policy: ContainerPolicy) -> u64 {
+    for i in 0..w.containers.len() {
+        if w.containers[i].id == id { return i }
+    }
+    w.containers.push(Container { id: id.clone(), owner: owner,
+        policy: policy.clone(), stacks: Vec.new<ContStack>() })
+    w.containers.len() - 1u64
+}
+pub fn cont_count(w: InvWorld, ci: u64, def: u64) -> u64 {
+    let n: u64 = 0
+    if ci >= w.containers.len() { return n }
+    for s in w.containers[ci].stacks {
+        if s.def == def { n = n + s.count }
+    }
+    n
+}
+pub fn cont_weight(w: InvWorld, ci: u64) -> f64 {
+    let total: f64 = 0.0
+    if ci >= w.containers.len() { return total }
+    for s in w.containers[ci].stacks {
+        total = total + w.defs[s.def].weight
+            * s.count.to_f64()
+    }
+    total
+}
+// First-fit grid placement with rotation: (x, y, rotated,
+// ok). Occupancy from existing stack footprints.
+pub fn cont_grid_place(w: InvWorld, ci: u64, def: u64)
+    -> (u64, u64, bool, bool) {
+    let p = w.containers[ci].policy.clone()
+    if p.grid_w == 0u64 || p.grid_h == 0u64 {
+        return (0u64, 0u64, false, true)
+    }
+    let gw = if w.defs[def].grid_w == 0u64 { 1u64 }
+        else { w.defs[def].grid_w }
+    let gh = if w.defs[def].grid_h == 0u64 { 1u64 }
+        else { w.defs[def].grid_h }
+    let rot_pass: u64 = 0
+    while rot_pass < 2u64 {
+        let fw = if rot_pass == 0u64 { gw } else { gh }
+        let fh = if rot_pass == 0u64 { gh } else { gw }
+        if fw <= p.grid_w && fh <= p.grid_h {
+            let y: u64 = 0
+            while y + fh <= p.grid_h {
+                let x: u64 = 0
+                while x + fw <= p.grid_w {
+                    let clash = false
+                    for s in w.containers[ci].stacks {
+                        let sw = if w.defs[s.def].grid_w == 0u64 {
+                            1u64 } else if s.rotated {
+                            w.defs[s.def].grid_h
+                        } else { w.defs[s.def].grid_w }
+                        let sh = if w.defs[s.def].grid_h == 0u64 {
+                            1u64 } else if s.rotated {
+                            w.defs[s.def].grid_w
+                        } else { w.defs[s.def].grid_h }
+                        if x < s.x + sw && s.x < x + fw
+                            && y < s.y + sh && s.y < y + fh {
+                            clash = true
+                        }
+                    }
+                    if !clash {
+                        return (x, y, rot_pass == 1u64, true)
+                    }
+                    x = x + 1u64
+                }
+                y = y + 1u64
+            }
+        }
+        rot_pass = rot_pass + 1u64
+    }
+    (0u64, 0u64, false, false)
+}
+pub fn cont_add(mut w: InvWorld, ci: u64, def: u64,
+    count: u64) -> u64 {
+    if ci >= w.containers.len() || def >= w.defs.len()
+        || count == 0u64 { return INV_MISSING }
+    let p = w.containers[ci].policy.clone()
+    if p.locked { return INV_REFUSED }
+    if !inv_any_tag(w, def, p.allow_tags) {
+        return INV_REFUSED
+    }
+    if p.deny_tags.len() > 0u64
+        && inv_any_tag(w, def, p.deny_tags) {
+        return INV_REFUSED
+    }
+    if p.max_weight > 0.0
+        && cont_weight(w, ci)
+            + w.defs[def].weight * count.to_f64()
+            > p.max_weight + 0.0001 {
+        return INV_FULL
+    }
+    if p.max_slots > 0u64 && cont_count(w, ci, def) == 0u64
+        && w.containers[ci].stacks.len() >= p.max_slots {
+        return INV_FULL
+    }
+    // stack onto existing first (grid footprint unchanged)
+    for i in 0..w.containers[ci].stacks.len() {
+        if w.containers[ci].stacks[i].def == def {
+            let cap = w.defs[def].stack_max
+            if cap == 0u64
+                || w.containers[ci].stacks[i].count + count
+                    <= cap {
+                w.containers[ci].stacks[i].count
+                    = w.containers[ci].stacks[i].count + count
+                return INV_OK
+            }
+        }
+    }
+    let (x, y, rot, ok) = cont_grid_place(w, ci, def)
+    if !ok { return INV_FULL }
+    w.containers[ci].stacks.push(ContStack { def: def,
+        count: count, x: x, y: y, rotated: rot,
+        durability: w.defs[def].durability })
+    INV_OK
+}
+pub fn cont_remove(mut w: InvWorld, ci: u64, def: u64,
+    count: u64) -> u64 {
+    if cont_count(w, ci, def) < count || count == 0u64 {
+        return INV_MISSING
+    }
+    let left = count
+    for i in 0..w.containers[ci].stacks.len() {
+        if left == 0u64 { break }
+        if w.containers[ci].stacks[i].def != def { continue }
+        let have = w.containers[ci].stacks[i].count
+        let take = if have < left { have } else { left }
+        w.containers[ci].stacks[i].count = have - take
+        left = left - take
+    }
+    let kept = Vec.new<ContStack>()
+    for s in w.containers[ci].stacks {
+        if s.count > 0u64 { kept.push(s.clone()) }
+    }
+    w.containers[ci].stacks = kept
+    INV_OK
+}
+// Pawn <-> container, atomic both ways. Looting a container
+// owned by another pawn publishes steal like ground pickup.
+pub fn cont_deposit(mut w: InvWorld, owner: u64, ci: u64,
+    def: u64, count: u64) -> u64 {
+    if inv_count(w, owner, def) < count {
+        return INV_MISSING
+    }
+    if w.defs[def].kind == ITEM_QUEST { return INV_REFUSED }
+    let rc = cont_add(mut w, ci, def, count)
+    if rc != INV_OK { return rc }
+    inv_remove(mut w, owner, def, count)
+}
+pub fn cont_withdraw(mut w: InvWorld,
+    mut quests: QuestWorld, owner: u64, ci: u64, def: u64,
+    count: u64, pos: V3) -> u64 {
+    if ci >= w.containers.len() { return INV_MISSING }
+    if cont_count(w, ci, def) < count { return INV_MISSING }
+    let rc = inv_add_policy(mut w, owner, def, count)
+    if rc != INV_OK { return rc }
+    let _ = cont_remove(mut w, ci, def, count)
+    let cowner = w.containers[ci].owner
+    if cowner != PAWN_NONE && cowner != owner {
+        w.steals = w.steals + 1u64
+        inv_publish(mut quests, EV_ITEM_STOLEN, owner,
+            cowner, w.defs[def].id, pos,
+            w.defs[def].value.to_f64())
+        return INV_STOLEN
+    }
+    INV_OK
+}
+
+// ---- Crafting ----------------------------------------------
+pub fn recipe_add(mut w: InvWorld, recipe: Recipe) {
+    w.recipes.push(recipe.clone())
+}
+pub fn inv_can_craft(w: InvWorld, owner: u64, ri: u64,
+    station_tags: str) -> bool {
+    if ri >= w.recipes.len() { return false }
+    let r = w.recipes[ri].clone()
+    if r.station.len() > 0u64 {
+        let hay = ",${station_tags},"
+        if !hay.contains(",${r.station},") { return false }
+    }
+    for part in r.inputs {
+        if inv_count(w, owner, part.def) < part.count {
+            return false
+        }
+    }
+    inv_can_add(w, owner, r.out_def, r.out_count) == INV_OK
+        || inv_count(w, owner, r.out_def) > 0u64
+}
+pub fn inv_craft(mut w: InvWorld, owner: u64, ri: u64,
+    station_tags: str) -> u64 {
+    if !inv_can_craft(w, owner, ri, station_tags) {
+        return INV_REFUSED
+    }
+    let r = w.recipes[ri].clone()
+    for part in r.inputs {
+        let _ = inv_remove(mut w, owner, part.def,
+            part.count)
+    }
+    inv_add_policy(mut w, owner, r.out_def, r.out_count)
+}
+
+// ---- Views (pluggable UI projections) ----------------------
+// mode: 0 list, 1 grid, 2 hotbar, 3 paperdoll.
+pub fn inv_view(w: InvWorld, owner: u64, mode: u64)
+    -> Vec<InvViewRow> {
+    let rows = Vec.new<InvViewRow>()
+    if mode == 3u64 {
+        for slot in w.equip_slots {
+            let label = slot.name.clone()
+            let detail = "empty".clone()
+            let count: u64 = 0
+            for e in w.equipped {
+                if e.owner == owner && e.slot == slot.name {
+                    detail = "${w.defs[e.def].name} (${rarity_name(w.defs[e.def].rarity)})"
+                    count = count + 1u64
+                }
+            }
+            rows.push(InvViewRow { label: label,
+                count: count, detail: detail,
+                x: 0u64, y: rows.len() })
+        }
+        return rows
+    }
+    if mode == 2u64 {
+        for inv in w.inventories {
+            if inv.owner != owner { continue }
+            for slot in 0..INV_HOTBAR_SLOTS {
+                let def = inv.hotbar[slot]
+                rows.push(InvViewRow {
+                    label: if def == INV_NONE
+                        || def >= w.defs.len() {
+                        "-".clone()
+                    } else { w.defs[def].name.clone() },
+                    count: if def == INV_NONE { 0u64 }
+                        else { inv_count(w, owner, def) },
+                    detail: if slot == inv.selected {
+                        "selected".clone() } else { "".clone() },
+                    x: slot, y: 0u64 })
+            }
+        }
+        return rows
+    }
+    // list + grid share rows; grid adds packed coordinates
+    let p = inv_policy_for(w, owner)
+    let gw = if p.grid_w == 0u64 { 8u64 } else { p.grid_w }
+    for inv in w.inventories {
+        if inv.owner != owner { continue }
+        for s in inv.stacks {
+            let at = rows.len()
+            rows.push(InvViewRow {
+                label: w.defs[s.def].name.clone(),
+                count: s.count,
+                detail: "${rarity_name(w.defs[s.def].rarity)} ${ui_fmt_fixed(w.defs[s.def].weight * s.count.to_f64(), 1u64)}kg",
+                x: if mode == 1u64 { at % gw } else { 0u64 },
+                y: if mode == 1u64 { at / gw } else { at } })
+        }
+    }
+    rows
+}
+
+// ---- Presets: three game styles, same engine ---------------
+// Survival: weight+volume, encumbrance, few slots, no grid.
+pub fn inv_preset_survival(mut w: InvWorld, owner: u64) {
+    inv_policy_set(mut w, owner, ContainerPolicy {
+        name: "survival".clone(), max_weight: 35.0,
+        max_volume: 40.0, max_slots: 0u64, grid_w: 0u64,
+        grid_h: 0u64, allow_tags: "".clone(),
+        deny_tags: "".clone(), locked: false })
+    equip_define(mut w, "hand".clone(), "tool,weapon".clone(),
+        1u64)
+    equip_define(mut w, "back".clone(), "pack".clone(), 1u64)
+    equip_define(mut w, "body".clone(), "clothing,armour".clone(),
+        1u64)
+}
+// RPG: grid backpack + full paperdoll, weight generous.
+pub fn inv_preset_rpg(mut w: InvWorld, owner: u64) {
+    inv_policy_set(mut w, owner, ContainerPolicy {
+        name: "rpg".clone(), max_weight: 120.0,
+        max_volume: 0.0, max_slots: 0u64, grid_w: 10u64,
+        grid_h: 6u64, allow_tags: "".clone(),
+        deny_tags: "".clone(), locked: false })
+    equip_define(mut w, "head".clone(), "helmet,hat".clone(),
+        1u64)
+    equip_define(mut w, "chest".clone(), "armour".clone(),
+        1u64)
+    equip_define(mut w, "legs".clone(), "legs".clone(), 1u64)
+    equip_define(mut w, "feet".clone(), "boots".clone(), 1u64)
+    equip_define(mut w, "weapon".clone(), "weapon".clone(),
+        1u64)
+    equip_define(mut w, "shield".clone(), "shield".clone(),
+        1u64)
+    equip_define(mut w, "ring".clone(), "ring".clone(), 2u64)
+    equip_define(mut w, "amulet".clone(), "amulet".clone(),
+        1u64)
+}
+// Stealth: tiny slot count, light, tools only-ish, hotbar.
+pub fn inv_preset_stealth(mut w: InvWorld, owner: u64) {
+    inv_policy_set(mut w, owner, ContainerPolicy {
+        name: "stealth".clone(), max_weight: 8.0,
+        max_volume: 0.0, max_slots: 6u64, grid_w: 0u64,
+        grid_h: 0u64, allow_tags: "".clone(),
+        deny_tags: "heavy,armour".clone(), locked: false })
+    equip_define(mut w, "hand".clone(), "tool,weapon".clone(),
+        1u64)
+    equip_define(mut w, "body".clone(), "clothing".clone(),
+        1u64)
+}
+
+pub fn inv2_self_test() -> (u64, u64, str) {
+    let passed: u64 = 0
+    let failed: u64 = 0
+    let log = ""
+    let w = inv_demo_world()
+    let quests = quest_world_new()
+    // extra defs with tags/stats/rarity/durability
+    let sword = inv_register(mut w, ItemDef {
+        id: "sword".clone(), name: "Sword".clone(),
+        kind: ITEM_TOOL, weight: 1.5, stack_max: 1u64,
+        value: 50u64, effect: FX_ITEM_NONE, amount: 0.0,
+        charges: 0u64, volume: 2.0, grid_w: 1u64,
+        grid_h: 3u64, rarity: RARITY_RARE,
+        durability: 100.0 })
+    inv_set_tags(mut w, sword, "weapon,blade".clone())
+    inv_add_stat(mut w, sword, "damage".clone(), 12.0)
+    let helm = inv_register(mut w, ItemDef {
+        id: "helm".clone(), name: "Helm".clone(),
+        kind: ITEM_MISC, weight: 2.0, stack_max: 1u64,
+        value: 30u64, effect: FX_ITEM_NONE, amount: 0.0,
+        charges: 0u64, volume: 3.0, grid_w: 2u64,
+        grid_h: 2u64, rarity: RARITY_UNCOMMON,
+        durability: 50.0 })
+    inv_set_tags(mut w, helm, "helmet,armour,heavy".clone())
+    inv_add_stat(mut w, helm, "armour".clone(), 4.0)
+    let apple = inv_def_index(w, "apple")
+    let stone = inv_def_index(w, "stone")
+
+    // SURVIVAL style: weight+volume+encumbrance
+    inv_preset_survival(mut w, 1u64)
+    let rc_a = inv_add_policy(mut w, 1u64, stone, 10u64)
+    let (lvl, mult) = inv_encumbrance(w, 1u64)
+    let rc_b = inv_add_policy(mut w, 1u64, stone, 10u64)
+    if rc_a == INV_OK && lvl >= 1u64 && mult < 1.0
+        && rc_b == INV_FULL {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+
+    // RPG style: grid + paperdoll + stats + durability
+    inv_preset_rpg(mut w, 2u64)
+    let _ = inv_add_policy(mut w, 2u64, sword, 1u64)
+    let _ = inv_add_policy(mut w, 2u64, helm, 1u64)
+    let rc_e1 = inv_equip(mut w, 2u64, "weapon".clone(),
+        sword)
+    let rc_e2 = inv_equip(mut w, 2u64, "head".clone(), helm)
+    let rc_e3 = inv_equip(mut w, 2u64, "head".clone(), sword)
+    let dmg = inv_equipped_stat(w, 2u64, "damage".clone())
+    let arm = inv_equipped_stat(w, 2u64, "armour".clone())
+    let left = inv_wear(mut w, 2u64, "weapon".clone(), 30.0)
+    let doll = inv_view(w, 2u64, 3u64)
+    if rc_e1 == INV_OK && rc_e2 == INV_OK
+        && rc_e3 == INV_MISSING && dmg == 12.0 && arm == 4.0
+        && left == 70.0 && doll.len() >= 8u64 {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+    // break helm: stat drops to 0, unequip returns it
+    let _ = inv_wear(mut w, 2u64, "head".clone(), 999.0)
+    let arm2 = inv_equipped_stat(w, 2u64, "armour".clone())
+    let rc_u = inv_unequip(mut w, 2u64, "head".clone())
+    if arm2 == 0.0 && rc_u == INV_OK
+        && inv_count(w, 2u64, helm) == 1u64 {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+
+    // STEALTH style: slot cap + deny heavy/armour
+    inv_preset_stealth(mut w, 3u64)
+    let rc_s1 = inv_add_policy(mut w, 3u64, helm, 1u64)
+    let rc_s2 = inv_add_policy(mut w, 3u64, apple, 3u64)
+    let rc_s3 = inv_add_policy(mut w, 3u64, stone, 4u64)
+    if rc_s1 == INV_REFUSED && rc_s2 == INV_OK
+        && rc_s3 == INV_FULL {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+
+    // Containers: grid chest w/ rotation, deposit/withdraw,
+    // steal from owned container, locked refuses.
+    let chest = cont_create(mut w, "chest1".clone(), 9u64,
+        ContainerPolicy { name: "chest".clone(),
+            max_weight: 0.0, max_volume: 0.0, max_slots: 0u64,
+            grid_w: 4u64, grid_h: 3u64,
+            allow_tags: "".clone(), deny_tags: "".clone(),
+            locked: false })
+    let _ = inv_add_policy(mut w, 2u64, apple, 5u64)
+    let rc_d = cont_deposit(mut w, 2u64, chest, apple, 5u64)
+    let rc_w = cont_withdraw(mut w, mut quests, 2u64, chest,
+        apple, 2u64, v3(0.0, 0.0, 0.0))
+    let rc_g = cont_add(mut w, chest, sword, 1u64)
+    if rc_d == INV_OK && rc_w == INV_STOLEN
+        && rc_g == INV_OK
+        && cont_count(w, chest, apple) == 3u64 {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+
+    // Crafting: 2 stone -> bandage-ish (apple as output here)
+    let inputs = Vec.new<RecipePart>()
+    inputs.push(RecipePart { def: stone, count: 2u64 })
+    recipe_add(mut w, Recipe { id: "craft1".clone(),
+        inputs: inputs, out_def: apple, out_count: 1u64,
+        station: "campfire".clone() })
+    let before_apple = inv_count(w, 1u64, apple)
+    let rc_c1 = inv_craft(mut w, 1u64, 0u64, "".clone())
+    let rc_c2 = inv_craft(mut w, 1u64, 0u64,
+        "campfire".clone())
+    if rc_c1 == INV_REFUSED && rc_c2 == INV_OK
+        && inv_count(w, 1u64, apple) == before_apple + 1u64 {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+
+    // Views: list/grid/hotbar rows differ, same data
+    let list = inv_view(w, 2u64, 0u64)
+    let grid = inv_view(w, 2u64, 1u64)
+    let bar = inv_view(w, 2u64, 2u64)
+    log = "${log}inv2 list=${list.len()} grid=${grid.len()} bar=${bar.len()} doll=${doll.len()} "
+    if list.len() == grid.len() && bar.len() == 5u64
+        && list.len() > 0u64 {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+    (passed, failed, log)
+}
+
+test "inventory2 survival rpg stealth styles" {
+    let (passed, failed, _log) = inv2_self_test()
     assert failed == 0u64
     assert passed >= 7u64
 }

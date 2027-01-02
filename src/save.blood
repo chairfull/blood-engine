@@ -433,6 +433,8 @@ pub fn save_serialize(doc: SaveDoc) -> str {
     "${body}checksum ${save_hex(save_hash_str(body))}\nend\n"
 }
 
+// Saturating like parse_u64: junk-save numbers must refuse
+// via checksum/structure, never trap integer_overflow.
 pub fn save_parse_i64(s: str) -> i64 {
     let value: i64 = 0
     let neg = false
@@ -440,7 +442,13 @@ pub fn save_parse_i64(s: str) -> i64 {
         let b = s.byte(i)
         if b == 45u8 { neg = true }
         else if b >= 48u8 && b <= 57u8 {
-            value = value * 10i64 + (b - 48u8).to_i64()
+            let digit = (b - 48u8).to_i64()
+            if value > (9223372036854775807i64 - digit)
+                / 10i64 {
+                value = 9223372036854775807i64
+            } else {
+                value = value * 10i64 + digit
+            }
         }
     }
     if neg { -value } else { value }
@@ -785,7 +793,8 @@ pub fn save_apply(doc: SaveDoc, mut player: Player,
         }
         if !present {
             quests.chronicle.push(e.clone())
-            if e.id >= quests.next_event_id {
+            if e.id >= quests.next_event_id
+                && e.id < PAWN_NONE {
                 quests.next_event_id = e.id + 1u64
             }
         }
@@ -1368,6 +1377,25 @@ pub fn save_slots_self_test() -> (u64, u64)
         passed = passed + 1u64
     } else { failed = failed + 1u64 }
     (passed, failed)
+}
+
+// Regression (batch2 audit): junk save with a >u64 number
+// trapped integer_overflow in parse_u64 before the checksum
+// refusal could run -- F9 on a corrupt save crashed play.
+test "save junk huge numbers refuse not trap" {
+    assert parse_u64("99999999999999999999999999")
+        == 18446744073709551615u64
+    assert parse_u64("18446744073709551615")
+        == 18446744073709551615u64
+    assert parse_u64("42") == 42u64
+    assert save_parse_i64("99999999999999999999999")
+        == 9223372036854775807i64
+    assert save_parse_i64("-99999999999999999999999")
+        == -9223372036854775807i64
+    let doc = save_parse(
+        "tick 99999999999999999999999999\n")
+    assert !doc.checksum_ok
+    assert doc.error == SAVE_ERR_MAGIC
 }
 
 test "save slots autosave ring integrity" {

@@ -871,15 +871,18 @@ fn cluster_key(eye: V3, target: V3, w: u64, h: u64,
     lights_sig: u64) -> u64 {
     let hash: u64 = (lights_sig ^ (w * 1000003u64 + h))
         % 2147483647u64
-    // 1 m eye cells + 2 m target cells: cluster lists are
-    // coarse froxels, 0.25 m keying re-uploaded 248 KB/frame
-    // while walking (R9 lights=64). Lists stay valid: a
-    // cluster may hold a light whose sphere no longer
-    // overlaps -- attenuation zeroes it in shader.
-    for q in [(eye.x).to_i64(), (eye.y).to_i64(),
-        (eye.z).to_i64(), (target.x * 0.5).to_i64(),
-        (target.y * 0.5).to_i64(),
-        (target.z * 0.5).to_i64()] {
+    // Eye 0.5 m cells + view DIRECTION quantized 1/32
+    // (~1.8deg, tile ~6.5deg). Was 1 m eye + 2 m target
+    // cells: target sits ~5 m out, so lists stayed stale
+    // through ~20deg of turn -- screen-space lists do NOT
+    // stay valid under rotation (R9: lights disappear
+    // turning, flicker boxes). Dirty-range upload keeps
+    // the finer key cheap.
+    let fwd = vnorm(vsub(target, eye))
+    for q in [(eye.x * 2.0).to_i64(), (eye.y * 2.0).to_i64(),
+        (eye.z * 2.0).to_i64(), (fwd.x * 32.0).to_i64(),
+        (fwd.y * 32.0).to_i64(),
+        (fwd.z * 32.0).to_i64()] {
         let u = if q < 0i64 { (-q).to_u64() * 2u64 + 1u64 }
             else { q.to_u64() * 2u64 }
         hash = (hash ^ (u % 2147483647u64)) * 1000003u64
@@ -2439,6 +2442,12 @@ fn shadow_cascade(layer: i32, world: vec3<f32>,
 // (shadow_blend_weight / shadow_far_fade).
 fn shadow_factor(world: vec3<f32>, n: vec3<f32>,
     view_z: f32) -> f32 {
+    // Night: sun term ~0, skip 12-36 compare taps/fragment
+    // (R9 demo dusk ts-main 4.44 ms).
+    if (max(g.sun_color.r,
+        max(g.sun_color.g, g.sun_color.b)) < 0.02) {
+        return 1.0;
+    }
     let splits = g.cascade_splits.xyz;
     let blend_frac = g.cascade_splits.w;
     // Per-fragment kernel rotation (IGN hash on world xz).
@@ -2565,6 +2574,11 @@ fn clustered_lighting(world: vec3<f32>, n: vec3<f32>,
         if (intensity <= 0.0) { continue; }
         let pos = light.pos_radius.xyz;
         let radius = light.pos_radius.w;
+        // Cheap sphere reject before LTC/spot math: cluster
+        // lists are conservative, most entries are far.
+        if (distance(world, pos) >= radius + 2.0) {
+            continue;
+        }
         var closest = pos;
         var factor = 1.0;
         let kind = light.params.x;
@@ -4595,7 +4609,11 @@ pub fn gpu_play_open(move scene: SceneDraw, display: u64, window: u64,
 // error fails -- this is the ship gate that would have
 // caught MSAA2-without-feature and grass writable storage
 // before the R9 did. Returns adapter+msaa label.
-pub fn gpu_validate_play(scene: SceneDraw) -> str
+// hdr arm: Rgba16Float scene + ACES post (opt-in in play).
+// LDR arm: Rgba8Unorm scene + legacy composite -- the
+// default play path; batch2 forced HDR only and left the
+// default ungated (audit), so validate runs both.
+pub fn gpu_validate_play(scene: SceneDraw, hdr: bool) -> str
     needs { bgpu.Gpu, std.Log, std.sys.Env }
     fails { bgpu.Error } {
     let instance = bgpu.Instance.from_env()
@@ -4610,12 +4628,13 @@ pub fn gpu_validate_play(scene: SceneDraw) -> str
     defer device.close()
     device.keep_errors()
     let format = bgpu_types.TextureFormat.Bgra8Unorm
-    // HDR arm forced (opt-in in play): scene Rgba16Float,
-    // MSAA picked against it, ACES in post exercised here.
+    let scene_format = if hdr {
+        bgpu_types.TextureFormat.Rgba16Float
+    } else { bgpu_types.TextureFormat.Rgba8Unorm }
     let val_lighting = scene.lighting.clone()
-    val_lighting.hdr_post = true
+    val_lighting.hdr_post = hdr
     let flags = adapter.get_texture_format_features(
-        bgpu_types.TextureFormat.Rgba16Float).flags
+        scene_format).flags
     let depth_flags = adapter.get_texture_format_features(
         bgpu_types.TextureFormat.Depth32Float).flags
     let msaa = gpu_msaa_pick(2u64, flags, depth_flags,
@@ -4638,13 +4657,14 @@ pub fn gpu_validate_play(scene: SceneDraw) -> str
         scene.lighting.shadow_far)
     // HDR sign in params2.y (offset 388): scene is a
     // borrow here, patch the packed bytes instead.
+    let hdr_sign: f64 = if hdr { -1.0 } else { 1.0 }
     let g0 = globals_bytes(scene, w, h, cascades,
         mat_identity(), 0.0)
-    gpu_write_f32(mut g0, 388u64, -1.0)
+    gpu_write_f32(mut g0, 388u64, hdr_sign)
     device.write_buffer(globals, 0u64, g0)
     let g1 = globals_bytes(scene, w, h, cascades,
         mat_identity(), 1.0)
-    gpu_write_f32(mut g1, 388u64, -1.0)
+    gpu_write_f32(mut g1, 388u64, hdr_sign)
     device.write_buffer(globals, GLOBALS_STRIDE, g1)
     let joints = device.create_buffer(
         size: GPU_MAX_JOINTS * 64u64,
@@ -4664,10 +4684,10 @@ pub fn gpu_validate_play(scene: SceneDraw) -> str
         mipmap_filter: .Linear,
         address_mode_u: .Repeat, address_mode_v: .Repeat)
     // Volumetric med forced: gate exercises froxel
-    // inject/integrate/bloom/post + HDR offscreen scene.
+    // inject/integrate/bloom/post + offscreen scene.
     let pp = gpu_play_pipelines(device, scene,
-        bgpu_types.TextureFormat.Rgba16Float, format, msaa,
-        true, w, h, 0u64, 1u64, globals, joints,
+        scene_format, format, msaa,
+        hdr, w, h, 0u64, 1u64, globals, joints,
         morph_weights, morph_ranges_buf, morph_entries_buf,
         albedo_view,
         eye_tex, sampler)?

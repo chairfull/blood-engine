@@ -965,10 +965,17 @@ pub fn cluster_assign(lights: Vec<Light>, eye: V3,
             let alpha = std.num.min(r / dist, 1.0).asin()
             let ax = vx.atan2(vz)
             let ay = vy.atan2(vz)
-            x_lo = (ax - alpha).tan() / tan_h
-            x_hi = (ax + alpha).tan() / tan_h
-            y_lo = (ay - alpha).tan() / tan_v
-            y_hi = (ay + alpha).tan() / tan_v
+            // tan() wraps past +-pi/2: a light beside the
+            // camera (ax+alpha > 90deg) got x_hi negative,
+            // inverting the tile range to empty -- light
+            // vanished from tiles it covers (R9 flicker
+            // boxes / lights disappearing on turn). Clamp
+            // angles inside the asymptote instead.
+            let lim = 1.53
+            x_lo = clampf(ax - alpha, -lim, lim).tan() / tan_h
+            x_hi = clampf(ax + alpha, -lim, lim).tan() / tan_h
+            y_lo = clampf(ay - alpha, -lim, lim).tan() / tan_v
+            y_hi = clampf(ay + alpha, -lim, lim).tan() / tan_v
         }
         if x_hi < -1.0 || x_lo > 1.0 || y_hi < -1.0
             || y_lo > 1.0 {
@@ -1297,6 +1304,15 @@ test "cluster assignment counts, culling and cap" {
     assert d.total > 256u64
     assert d.nonempty > 50u64
     assert d.max_per_cluster <= CLUSTER_PER_MAX
+    // Light beside the camera: angular interval crosses
+    // the tan asymptote; must still assign (was inverted
+    // tile range = empty, lights vanished on turn).
+    let side = Vec.new<Light>()
+    side.push(light_point(v3(6.0, 2.0, -1.0),
+        col(1.0, 1.0, 1.0), 10.0, 12.0))
+    let e = cluster_assign(side, eye, target, 62.0,
+        16.0 / 9.0)
+    assert e.culled == 0u64 && e.total > 0u64
     // Slice mapping is log: near slices are thin.
     assert cluster_slice_for_depth(0.5) == 0u64
     assert cluster_slice_for_depth(256.0)

@@ -1,0 +1,338 @@
+// Dynamic composed music (docs/MUSIC.md): state + intensity
+// drive stem layers, transitions bar-quantised, motifs
+// beat-quantised, harmonic progression generated, procedural
+// synth instruments as fallback when no stem assets exist.
+// Event-bus hooks map quest/stealth events to state/motifs.
+namespace atrium
+
+pub const MUSIC_EXPLORE: u64 = 0
+pub const MUSIC_STEALTH: u64 = 1
+pub const MUSIC_COMBAT: u64 = 2
+pub const MUSIC_QUEST: u64 = 3
+pub const MUSIC_SOCIAL: u64 = 4
+pub const MUSIC_STATES: u64 = 5
+
+pub const STEM_PAD: u64 = 0
+pub const STEM_BASS: u64 = 1
+pub const STEM_ARP: u64 = 2
+pub const STEM_PERC: u64 = 3
+pub const STEM_LEAD: u64 = 4
+pub const MUSIC_STEMS: u64 = 5
+
+pub const MOTIF_NONE: u64 = 0
+pub const MOTIF_QUEST: u64 = 1
+pub const MOTIF_DANGER: u64 = 2
+pub const MOTIF_HOME: u64 = 3
+pub const MOTIF_TRIUMPH: u64 = 4
+
+pub struct Music {
+    state: u64
+    pending: u64      // state waiting for next bar, 99 none
+    intensity: f64    // 0..1 within state
+    bpm: f64
+    beat: f64         // fractional beats elapsed
+    bar: u64
+    gains: Vec<f64>   // current stem gains
+    root_midi: f64    // key root, e.g. 45 = A2
+    minor: bool
+    prog: Vec<u64>    // chord degrees per bar, 4-bar loop
+    motif: u64        // queued motif, fires next beat
+    motif_at_beat: u64
+    notes_played: u64
+    transitions: u64
+    last_chord: u64
+}
+
+pub fn music_new() -> Music {
+    let m = Music {
+        state: MUSIC_EXPLORE, pending: 99, intensity: 0.3,
+        bpm: 84.0, beat: 0.0, bar: 0,
+        gains: Vec.new<f64>(), root_midi: 45.0, minor: true,
+        prog: Vec.new<u64>(), motif: MOTIF_NONE,
+        motif_at_beat: 0, notes_played: 0, transitions: 0,
+        last_chord: 0,
+    }
+    let i: u64 = 0
+    while i < MUSIC_STEMS { m.gains.push(0.0); i = i + 1 }
+    // i - VI - III - VII (minor) / I - V - vi - IV (major)
+    m.prog.push(0); m.prog.push(5); m.prog.push(2); m.prog.push(6)
+    m
+}
+
+// Target stem gain: state table x intensity. Stems are
+// layers of one composition, not separate tracks.
+pub fn music_stem_target(state: u64, stem: u64,
+    intensity: f64) -> f64 {
+    let t = clampf(intensity, 0.0, 1.0)
+    if state == MUSIC_EXPLORE {
+        if stem == STEM_PAD { return 0.7 }
+        if stem == STEM_ARP { return 0.25 + 0.35 * t }
+        if stem == STEM_BASS { return 0.2 * t }
+        return 0.0
+    }
+    if state == MUSIC_STEALTH {
+        if stem == STEM_PAD { return 0.45 }
+        if stem == STEM_BASS { return 0.35 + 0.3 * t }
+        if stem == STEM_PERC { return 0.15 * t }
+        return 0.0
+    }
+    if state == MUSIC_COMBAT {
+        if stem == STEM_PAD { return 0.35 }
+        if stem == STEM_BASS { return 0.8 }
+        if stem == STEM_ARP { return 0.5 }
+        if stem == STEM_PERC { return 0.55 + 0.45 * t }
+        if stem == STEM_LEAD { return 0.3 + 0.5 * t }
+        return 0.0
+    }
+    if state == MUSIC_QUEST {
+        if stem == STEM_PAD { return 0.6 }
+        if stem == STEM_ARP { return 0.45 }
+        if stem == STEM_LEAD { return 0.55 }
+        if stem == STEM_BASS { return 0.3 }
+        return 0.0
+    }
+    // social: warm, sparse, no perc
+    if stem == STEM_PAD { return 0.65 }
+    if stem == STEM_ARP { return 0.4 }
+    if stem == STEM_LEAD { return 0.35 }
+    0.0
+}
+
+pub fn music_set_state(mut m: Music, state: u64) {
+    if state >= MUSIC_STATES { return }
+    if state == m.state { m.pending = 99; return }
+    m.pending = state // applied at next bar line
+}
+
+pub fn music_set_intensity(mut m: Music, v: f64) {
+    m.intensity = clampf(v, 0.0, 1.0)
+}
+
+pub fn music_trigger_motif(mut m: Music, motif: u64) {
+    m.motif = motif
+    m.motif_at_beat = m.beat.to_u64() + 1 // next beat
+}
+
+// Scale degree -> semitones (natural minor / major).
+pub fn music_degree_semi(minor: bool, degree: u64) -> f64 {
+    let d = degree % 7
+    if minor {
+        if d == 0 { return 0.0 }
+        if d == 1 { return 2.0 }
+        if d == 2 { return 3.0 }
+        if d == 3 { return 5.0 }
+        if d == 4 { return 7.0 }
+        if d == 5 { return 8.0 }
+        return 10.0
+    }
+    if d == 0 { return 0.0 }
+    if d == 1 { return 2.0 }
+    if d == 2 { return 4.0 }
+    if d == 3 { return 5.0 }
+    if d == 4 { return 7.0 }
+    if d == 5 { return 9.0 }
+    11.0
+}
+
+pub fn music_midi_hz(midi: f64) -> f64 {
+    440.0 * ((midi - 69.0) * 0.0577622650466621).exp()
+}
+
+pub fn music_chord_degree(m: Music) -> u64 {
+    m.prog[m.bar % 4]
+}
+
+// Motif = short leitmotif phrase, scale degrees + beats.
+pub fn music_motif_note(motif: u64, idx: u64) -> (u64, f64) {
+    if motif == MOTIF_QUEST {
+        if idx == 0 { return (0, 1.0) }
+        if idx == 1 { return (4, 1.0) }
+        if idx == 2 { return (7, 2.0) }
+        return (99, 0.0)
+    }
+    if motif == MOTIF_DANGER {
+        if idx == 0 { return (1, 0.5) }
+        if idx == 1 { return (1, 0.5) }
+        if idx == 2 { return (0, 1.0) }
+        return (99, 0.0)
+    }
+    if motif == MOTIF_HOME {
+        if idx == 0 { return (4, 1.0) }
+        if idx == 1 { return (2, 1.0) }
+        if idx == 2 { return (0, 2.0) }
+        return (99, 0.0)
+    }
+    if motif == MOTIF_TRIUMPH {
+        if idx == 0 { return (0, 1.0) }
+        if idx == 1 { return (2, 1.0) }
+        if idx == 2 { return (4, 1.0) }
+        if idx == 3 { return (7, 2.0) }
+        return (99, 0.0)
+    }
+    (99, 0.0)
+}
+
+fn music_note(mut m: Music, mut mixer: Mixer, midi: f64,
+    gain: f64, secs: f64) {
+    if gain <= 0.01 { return }
+    let _id = audio_play_tone_prio(mut mixer,
+        music_midi_hz(midi), gain * 0.22, v3(0.0, 0.0, 0.0),
+        false, secs, PRIO_NORMAL, BUS_MUSIC)
+    m.notes_played = m.notes_played + 1
+}
+
+// Advance clock; on beat/bar boundaries schedule synth
+// fallback notes per stem gain. Stem assets, when present,
+// replace synth notes stem-for-stem (same gains/clock).
+pub fn music_tick(mut m: Music, mut mixer: Mixer, dt: f64) {
+    let prev_beat = m.beat.to_u64()
+    m.beat = m.beat + dt * m.bpm / 60.0
+    let beat = m.beat.to_u64()
+    // crossfade gains toward targets (~1 bar)
+    let k = clampf(dt * m.bpm / 240.0, 0.0, 1.0)
+    let s: u64 = 0
+    while s < MUSIC_STEMS {
+        let target = music_stem_target(m.state, s, m.intensity)
+        m.gains[s] = lerpf(m.gains[s], target, k)
+        s = s + 1
+    }
+    if beat == prev_beat { return }
+    let beat_in_bar = beat % 4
+    if beat_in_bar == 0 {
+        m.bar = beat / 4
+        if m.pending != 99 {
+            m.state = m.pending
+            m.pending = 99
+            m.transitions = m.transitions + 1
+            if m.state == MUSIC_COMBAT { m.bpm = 132.0 }
+            else if m.state == MUSIC_STEALTH { m.bpm = 72.0 }
+            else if m.state == MUSIC_SOCIAL { m.bpm = 76.0 }
+            else { m.bpm = 84.0 }
+        }
+        m.last_chord = music_chord_degree(m)
+        // pad: chord root+fifth, whole bar
+        let root = m.root_midi
+            + music_degree_semi(m.minor, m.last_chord)
+        let bar_secs = 240.0 / m.bpm
+        music_note(mut m, mut mixer, root + 12.0,
+            m.gains[STEM_PAD], bar_secs)
+        music_note(mut m, mut mixer, root + 19.0,
+            m.gains[STEM_PAD] * 0.7, bar_secs)
+    }
+    let chord = music_chord_degree(m)
+    let root = m.root_midi + music_degree_semi(m.minor, chord)
+    let beat_secs = 60.0 / m.bpm
+    if beat_in_bar == 0 || beat_in_bar == 2 {
+        music_note(mut m, mut mixer, root,
+            m.gains[STEM_BASS], beat_secs * 0.9)
+    }
+    // arp: chord tones cycling
+    let arp_deg = chord + (beat % 3) * 2
+    music_note(mut m, mut mixer,
+        root + 24.0 + music_degree_semi(m.minor, arp_deg % 7)
+            - music_degree_semi(m.minor, chord),
+        m.gains[STEM_ARP] * 0.8, beat_secs * 0.5)
+    if m.gains[STEM_PERC] > 0.05 {
+        let _id = audio_play_noise(mut mixer,
+            m.gains[STEM_PERC] * 0.12, v3(0.0, 0.0, 0.0),
+            false, 0.08, 12345)
+        m.notes_played = m.notes_played + 1
+    }
+    if m.motif != MOTIF_NONE && beat >= m.motif_at_beat {
+        let idx: u64 = 0
+        while idx < 4 {
+            let (deg, len) = music_motif_note(m.motif, idx)
+            if deg != 99 {
+                music_note(mut m, mut mixer,
+                    m.root_midi + 24.0
+                        + music_degree_semi(m.minor, deg),
+                    0.9, len * beat_secs)
+            }
+            idx = idx + 1
+        }
+        m.motif = MOTIF_NONE
+    }
+}
+
+// Event-bus hook: quest/stealth events -> state/motif.
+pub fn music_on_event(mut m: Music, ev: u64) {
+    if ev == EV_STEALTH_SPOTTED {
+        music_set_state(mut m, MUSIC_COMBAT)
+        music_trigger_motif(mut m, MOTIF_DANGER)
+    } else if ev == EV_STEALTH_SUSPICIOUS
+        || ev == EV_STEALTH_SEARCHING {
+        music_set_state(mut m, MUSIC_STEALTH)
+    } else if ev == EV_STEALTH_LOST {
+        music_set_state(mut m, MUSIC_EXPLORE)
+    } else if ev == EV_QUEST_DONE {
+        music_trigger_motif(mut m, MOTIF_TRIUMPH)
+        music_set_state(mut m, MUSIC_QUEST)
+    } else if ev == EV_QUEST_STAGE {
+        music_trigger_motif(mut m, MOTIF_QUEST)
+    } else if ev == EV_NPC_GREETED {
+        music_set_state(mut m, MUSIC_SOCIAL)
+    } else if ev == EV_AREA_ENTERED {
+        music_trigger_motif(mut m, MOTIF_HOME)
+    }
+}
+
+pub fn music_self_test() -> (u64, u64, str) {
+    let passed: u64 = 0
+    let failed: u64 = 0
+    let mixer = mixer_new()
+    let m = music_new()
+    // state change is bar-quantised, not instant
+    music_set_state(mut m, MUSIC_COMBAT)
+    music_tick(mut m, mut mixer, 0.1)
+    if m.state == MUSIC_EXPLORE && m.pending == MUSIC_COMBAT {
+        passed = passed + 1
+    } else { failed = failed + 1 }
+    // run past a bar: transition lands, bpm up, perc rises
+    let t: u64 = 0
+    while t < 400 {
+        music_tick(mut m, mut mixer, 1.0 / 60.0)
+        t = t + 1
+    }
+    if m.state == MUSIC_COMBAT && m.transitions == 1
+        && m.bpm > 120.0 { passed = passed + 1 }
+    else { failed = failed + 1 }
+    if m.gains[STEM_PERC] > 0.3 && m.notes_played > 10 {
+        passed = passed + 1
+    } else { failed = failed + 1 }
+    // motif fires on beat, then clears
+    music_trigger_motif(mut m, MOTIF_TRIUMPH)
+    let before = m.notes_played
+    let t2: u64 = 0
+    while t2 < 120 {
+        music_tick(mut m, mut mixer, 1.0 / 60.0)
+        t2 = t2 + 1
+    }
+    if m.motif == MOTIF_NONE && m.notes_played > before {
+        passed = passed + 1
+    } else { failed = failed + 1 }
+    // progression cycles 4 chords, degrees in scale
+    if music_degree_semi(true, 2) == 3.0
+        && music_degree_semi(false, 2) == 4.0
+        && m.prog.len() == 4 { passed = passed + 1 }
+    else { failed = failed + 1 }
+    // event hook: spotted -> combat pending + danger motif
+    let m2 = music_new()
+    music_on_event(mut m2, EV_STEALTH_SPOTTED)
+    if m2.pending == MUSIC_COMBAT
+        && m2.motif == MOTIF_DANGER { passed = passed + 1 }
+    else { failed = failed + 1 }
+    // explore has no perc/lead; combat perc scales intensity
+    if music_stem_target(MUSIC_EXPLORE, STEM_PERC, 1.0) == 0.0
+        && music_stem_target(MUSIC_COMBAT, STEM_PERC, 1.0)
+            > music_stem_target(MUSIC_COMBAT, STEM_PERC, 0.0) {
+        passed = passed + 1
+    } else { failed = failed + 1 }
+    (passed, failed,
+        "dynmusic states/stems/bar-quantise/motif/prog/event ")
+}
+
+test "dynamic music quantised transitions" {
+    let (passed, failed, _log) = music_self_test()
+    assert failed == 0u64
+    assert passed >= 7u64
+}

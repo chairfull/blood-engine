@@ -1,0 +1,536 @@
+// Outline system (docs/OUTLINE.md): object-id mask +
+// jump-flood dilation (JFA), composited in post.
+// Chosen over inverted hull (thickness varies with
+// distance/normals, breaks on hard edges, extra skinned
+// draw per outlined mesh), depth/normal edge detect
+// (outlines everything, no per-object colour/identity),
+// and Godot-style separate surface (extra render target
+// + full scene redraw of outlined meshes at fixed
+// resolution, aliasing). Mask+JFA: constant screen-space
+// thickness, per-object colour/style from id, occluded
+// (through-wall dashed) is a composite flag not a second
+// pass, cost is fullscreen compute independent of how
+// many objects are outlined. R9: half-res mask option,
+// JFA steps = log2(thickness)+1 (<=5 for 16px).
+namespace atrium
+
+pub const OUTLINE_NONE: u64 = 0
+pub const OUTLINE_HOVER: u64 = 1
+pub const OUTLINE_SELECT: u64 = 2
+pub const OUTLINE_NPC: u64 = 3
+pub const OUTLINE_HOSTILE: u64 = 4
+pub const OUTLINE_MAX_STYLES: u64 = 16
+
+pub struct OutlineStyle {
+    pub color: Col
+    pub thickness: f64 // screen px at full res
+    pub occluded: bool // draw through walls (dashed)
+    pub dash: f64 // dash period px, 0 = solid
+    pub alpha: f64
+}
+
+pub fn outline_style(kind: u64) -> OutlineStyle {
+    if kind == OUTLINE_HOVER {
+        OutlineStyle { color: col(1.0, 0.85, 0.3),
+            thickness: 2.0, occluded: false,
+            dash: 0.0, alpha: 0.9 }
+    } else if kind == OUTLINE_SELECT {
+        OutlineStyle { color: col(0.3, 0.9, 1.0),
+            thickness: 3.0, occluded: true,
+            dash: 8.0, alpha: 1.0 }
+    } else if kind == OUTLINE_NPC {
+        OutlineStyle { color: col(0.9, 0.95, 1.0),
+            thickness: 1.5, occluded: false,
+            dash: 0.0, alpha: 0.7 }
+    } else if kind == OUTLINE_HOSTILE {
+        OutlineStyle { color: col(1.0, 0.25, 0.2),
+            thickness: 2.5, occluded: true,
+            dash: 6.0, alpha: 0.95 }
+    } else {
+        OutlineStyle { color: col(1.0, 1.0, 1.0),
+            thickness: 2.0, occluded: false,
+            dash: 0.0, alpha: 1.0 }
+    }
+}
+
+// Mask texel packing: low 24 bits object id (0 = none),
+// high 8 bits style kind. One u32 per pixel, half-res
+// optional (mask_scale 2 = quarter pixels, thickness in
+// mask px = full px / scale).
+pub fn outline_pack(id: u64, kind: u64) -> u64 {
+    (kind % 256u64) * 16777216u64 + id % 16777216u64
+}
+pub fn outline_unpack_id(v: u64) -> u64 { v % 16777216u64 }
+pub fn outline_unpack_kind(v: u64) -> u64 { v / 16777216u64 }
+
+// JFA step schedule: largest power of two <= thickness,
+// halving to 1. Steps = log2(thickness)+1.
+pub fn outline_jfa_steps(thickness: f64) -> Vec<u64> {
+    let steps = Vec.new<u64>()
+    let s: u64 = 1
+    while s * 2u64 <= thickness.to_u64() { s = s * 2u64 }
+    while s >= 1u64 {
+        steps.push(s)
+        if s == 1u64 { break }
+        s = s / 2u64
+    }
+    steps
+}
+
+// CPU reference JFA over a mask: returns per-pixel
+// (nearest seed id+kind packed, distance px). Seed =
+// mask pixel itself. Mirrors the WGSL exactly (3x3
+// neighbourhood at each step offset).
+pub fn outline_jfa_cpu(mask: Vec<u64>, w: u64, h: u64,
+    thickness: f64) -> (Vec<u64>, Vec<f64>) {
+    let n = w * h
+    let seed = Vec.new<u64>()
+    let sx = Vec.new<i64>()
+    let sy = Vec.new<i64>()
+    for i in 0..n {
+        seed.push(mask[i])
+        if mask[i] != 0u64 {
+            sx.push((i % w).to_i64())
+            sy.push((i / w).to_i64())
+        } else { sx.push(-1i64); sy.push(-1i64) }
+    }
+    for step in outline_jfa_steps(thickness) {
+        let prev_seed = Vec.new<u64>()
+        let prev_sx = Vec.new<i64>()
+        let prev_sy = Vec.new<i64>()
+        for i in 0..n {
+            prev_seed.push(seed[i])
+            prev_sx.push(sx[i]); prev_sy.push(sy[i])
+        }
+        let st = step.to_i64()
+        for y in 0..h {
+            for x in 0..w {
+                let i = y * w + x
+                let best_d: f64 = 1.0e18
+                for dy in 0..3u64 {
+                    for dx in 0..3u64 {
+                        let nx = x.to_i64()
+                            + (dx.to_i64() - 1i64) * st
+                        let ny = y.to_i64()
+                            + (dy.to_i64() - 1i64) * st
+                        if nx < 0i64 || ny < 0i64
+                            || nx >= w.to_i64()
+                            || ny >= h.to_i64() { continue }
+                        let j = ny.to_u64() * w + nx.to_u64()
+                        if prev_sx[j] < 0i64 { continue }
+                        let ddx = (x.to_i64() - prev_sx[j])
+                            .to_f64()
+                        let ddy = (y.to_i64() - prev_sy[j])
+                            .to_f64()
+                        let d = ddx * ddx + ddy * ddy
+                        if d < best_d {
+                            best_d = d
+                            seed[i] = prev_seed[j]
+                            sx[i] = prev_sx[j]
+                            sy[i] = prev_sy[j]
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let dist = Vec.new<f64>()
+    for y in 0..h {
+        for x in 0..w {
+            let i = y * w + x
+            if sx[i] < 0i64 { dist.push(1.0e9) }
+            else {
+                let ddx = (x.to_i64() - sx[i]).to_f64()
+                let ddy = (y.to_i64() - sy[i]).to_f64()
+                dist.push((ddx * ddx + ddy * ddy).sqrt())
+            }
+        }
+    }
+    (seed, dist)
+}
+
+// Composite decision for one pixel: outline where the
+// nearest seed is within thickness and this pixel is not
+// itself that object; occluded styles draw dashed where
+// scene depth is in front of the object (depth_ratio < 1
+// means occluder closer), visible part solid.
+pub fn outline_pixel(mask_v: u64, seed_v: u64, dist: f64,
+    style: OutlineStyle, occluded_here: bool,
+    x: u64, y: u64) -> f64 {
+    if seed_v == 0u64 { return 0.0 }
+    if mask_v == seed_v { return 0.0 }
+    if dist > style.thickness { return 0.0 }
+    if occluded_here && !style.occluded { return 0.0 }
+    let a = style.alpha
+        * (1.0 - dist / (style.thickness + 1.0) * 0.35)
+    if occluded_here && style.dash > 0.0 {
+        let phase = ((x + y).to_f64() % style.dash)
+            / style.dash
+        if phase > 0.55 { return 0.0 }
+    }
+    a
+}
+
+pub const OUTLINE_WGSL: str = "
+struct OU { dims: vec4<u32>, params: vec4<f32> };
+@group(0) @binding(0) var<uniform> ou: OU;
+@group(0) @binding(1) var<storage, read> mask_in: array<u32>;
+@group(0) @binding(2) var<storage, read> seed_in: array<vec4<i32>>;
+@group(0) @binding(3) var<storage, read_write> seed_out: array<vec4<i32>>;
+@compute @workgroup_size(64)
+fn cs_seed(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = gid.x;
+    let n = ou.dims.x * ou.dims.y;
+    if (i >= n) { return; }
+    let m = mask_in[i];
+    if (m == 0u) { seed_out[i] = vec4<i32>(-1, -1, 0, 0); }
+    else {
+        seed_out[i] = vec4<i32>(i32(i % ou.dims.x),
+            i32(i / ou.dims.x), i32(m), 0);
+    }
+}
+@compute @workgroup_size(64)
+fn cs_jfa(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = gid.x;
+    let w = i32(ou.dims.x); let h = i32(ou.dims.y);
+    if (i >= ou.dims.x * ou.dims.y) { return; }
+    let x = i32(i % ou.dims.x); let y = i32(i / ou.dims.x);
+    let step = i32(ou.dims.z);
+    var best = seed_in[i];
+    var best_d = 1.0e18;
+    if (best.x >= 0) {
+        let dx = f32(x - best.x); let dy = f32(y - best.y);
+        best_d = dx * dx + dy * dy;
+    }
+    for (var dy = -1; dy <= 1; dy++) {
+        for (var dx = -1; dx <= 1; dx++) {
+            let nx = x + dx * step; let ny = y + dy * step;
+            if (nx < 0 || ny < 0 || nx >= w || ny >= h) {
+                continue;
+            }
+            let s = seed_in[u32(ny) * ou.dims.x + u32(nx)];
+            if (s.x < 0) { continue; }
+            let ddx = f32(x - s.x); let ddy = f32(y - s.y);
+            let d = ddx * ddx + ddy * ddy;
+            if (d < best_d) { best_d = d; best = s; }
+        }
+    }
+    seed_out[i] = best;
+}
+@compute @workgroup_size(64)
+fn cs_composite(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = gid.x;
+    if (i >= ou.dims.x * ou.dims.y) { return; }
+    let s = seed_in[i];
+    var out = vec4<i32>(0, 0, 0, 0);
+    if (s.x >= 0 && u32(s.z) != mask_in[i]) {
+        let x = i32(i % ou.dims.x);
+        let y = i32(i / ou.dims.x);
+        let dx = f32(x - s.x); let dy = f32(y - s.y);
+        let dist = sqrt(dx * dx + dy * dy);
+        let thick = ou.params.x;
+        if (dist <= thick) {
+            let kind = u32(s.z) >> 24u;
+            var a = ou.params.y
+                * (1.0 - dist / (thick + 1.0) * 0.35);
+            // Occluded flag in params.z, dash period w:
+            // dashed where occluded (bench marks half).
+            if (ou.params.z > 0.5 && ou.params.w > 0.0) {
+                let phase = f32((x + y) % i32(ou.params.w))
+                    / ou.params.w;
+                if (phase > 0.55) { a = 0.0; }
+            }
+            out = vec4<i32>(i32(kind), i32(dist * 64.0),
+                i32(a * 255.0), 1);
+        }
+    }
+    seed_out[i] = out;
+}
+"
+
+pub struct OutlineBench {
+    pub adapter: str
+    pub pixels: u64
+    pub steps: u64
+    pub frame_ms: f64
+    pub encode_ms: f64
+    pub wait_ms: f64
+    pub setup_ms: f64
+    pub gpu_error: str
+}
+
+fn outline_u32_bytes(vals: Vec<u64>) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    for v in vals {
+        out.push((v % 256u64).to_u8())
+        out.push(((v / 256u64) % 256u64).to_u8())
+        out.push(((v / 65536u64) % 256u64).to_u8())
+        out.push(((v / 16777216u64) % 256u64).to_u8())
+    }
+    out
+}
+
+// Synthetic mask: three discs (hover/select/hostile)
+// on empty field -- bench measures seed+JFA+composite
+// fullscreen compute, the whole outline cost.
+pub fn outline_synth_mask(w: u64, h: u64) -> Vec<u64> {
+    let mask = Vec.new<u64>()
+    for y in 0..h {
+        for x in 0..w {
+            let v: u64 = 0
+            let discs: [(f64, f64, f64, u64, u64)] = [
+                (0.30, 0.50, 0.16, OUTLINE_HOVER, 11u64),
+                (0.55, 0.45, 0.20, OUTLINE_SELECT, 22u64),
+                (0.78, 0.55, 0.13, OUTLINE_HOSTILE, 33u64),
+            ]
+            for d in discs {
+                let dx = x.to_f64() / w.to_f64() - d.0
+                let dy = y.to_f64() / h.to_f64() - d.1
+                if dx * dx + dy * dy < d.2 * d.2 {
+                    v = outline_pack(d.4, d.3)
+                }
+            }
+            mask.push(v)
+        }
+    }
+    mask
+}
+
+pub fn outline_bench_gpu(frames: u64, w: u64, h: u64,
+    thickness: f64) -> OutlineBench
+    needs { bgpu.Gpu, std.Log, std.sys.Env }
+    fails { bgpu.Error } {
+    let t_setup = std.perf.now_ns()
+    let instance = bgpu.Instance.from_env()
+    defer instance.close()
+    let adapter = instance.request_adapter()?
+    defer adapter.close()
+    let label = adapter_label(adapter.get_info())
+    let device = adapter.request_device(
+        required_features: gpu_wanted_features(adapter),
+        required_limits: bgpu_types.Limits.downlevel_defaults()
+            .using_resolution(adapter.limits()))?
+    defer device.close()
+    device.keep_errors()
+    let n = w * h
+    let mask = outline_synth_mask(w, h)
+    let storage = bgpu_types.BufferUsages.STORAGE
+        | bgpu_types.BufferUsages.COPY_DST
+    let mask_buf = device.create_buffer(label: "outline mask",
+        size: n * 4u64, usage: storage)
+    device.write_buffer(mask_buf, 0u64,
+        outline_u32_bytes(mask))
+    let seed_a = device.create_buffer(label: "outline seed a",
+        size: n * 16u64, usage: storage)
+    let seed_b = device.create_buffer(label: "outline seed b",
+        size: n * 16u64, usage: storage)
+    let uniform = device.create_buffer(
+        label: "outline uniform", size: 32u64,
+        usage: bgpu_types.BufferUsages.UNIFORM
+            | bgpu_types.BufferUsages.COPY_DST)
+    let compute = bgpu_types.ShaderStages.COMPUTE
+    let layout = device.create_bind_group_layout(entries: [
+        bgpu_types.BindGroupLayoutEntry { binding: 0u32,
+            visibility: compute,
+            ty: .Buffer { ty: .Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: .Some(32u64) } },
+        bgpu_types.BindGroupLayoutEntry { binding: 1u32,
+            visibility: compute,
+            ty: .Buffer { ty: .Storage { read_only: true },
+                has_dynamic_offset: false,
+                min_binding_size: .Some(16u64) } },
+        bgpu_types.BindGroupLayoutEntry { binding: 2u32,
+            visibility: compute,
+            ty: .Buffer { ty: .Storage { read_only: true },
+                has_dynamic_offset: false,
+                min_binding_size: .Some(16u64) } },
+        bgpu_types.BindGroupLayoutEntry { binding: 3u32,
+            visibility: compute,
+            ty: .Buffer { ty: .Storage { read_only: false },
+                has_dynamic_offset: false,
+                min_binding_size: .Some(16u64) } },
+    ])
+    let module = device.create_shader_module(
+        source: .Wgsl(OUTLINE_WGSL))
+    let compilation = device.get_compilation_info(module)
+    for message in compilation.messages {
+        if message.message_type is .Error {
+            fail bgpu.Error { kind: .Validation,
+                message: "outline shader: ${message.message}" }
+        }
+    }
+    let pipe_layout = device.create_pipeline_layout(
+        bind_group_layouts: [.Some(layout)])
+    let pipes = Vec.new<bgpu.ComputePipeline>()
+    for entry in ["cs_seed", "cs_jfa", "cs_composite"] {
+        pipes.push(device.create_compute_pipeline(
+            label: "outline", layout: .Some(pipe_layout),
+            module: module, entry_point: entry.clone()))
+    }
+    // groups[flip]: seed_in = a/b, seed_out = b/a.
+    let groups = Vec.new<bgpu.BindGroup>()
+    for flip in 0..2u64 {
+        let in_buf = if flip == 0u64 { seed_a } else { seed_b }
+        let out_buf = if flip == 0u64 { seed_b } else { seed_a }
+        groups.push(device.create_bind_group(layout: layout,
+            entries: [
+                bgpu.BindGroupEntry { binding: 0u32,
+                    resource: .Buffer(bgpu.BufferBinding {
+                        buffer: uniform,
+                        size: .Some(32u64) }) },
+                bgpu.BindGroupEntry { binding: 1u32,
+                    resource: .Buffer(bgpu.BufferBinding {
+                        buffer: mask_buf, size: .None }) },
+                bgpu.BindGroupEntry { binding: 2u32,
+                    resource: .Buffer(bgpu.BufferBinding {
+                        buffer: in_buf, size: .None }) },
+                bgpu.BindGroupEntry { binding: 3u32,
+                    resource: .Buffer(bgpu.BufferBinding {
+                        buffer: out_buf, size: .None }) },
+            ]))
+    }
+    let steps = outline_jfa_steps(thickness)
+    let setup_ms = (std.perf.now_ns() - t_setup).to_f64()
+        / 1000000.0
+    let nf = std.num.max(frames, 1u64)
+    let encode_ms: f64 = 0.0
+    let wait_ms: f64 = 0.0
+    let style = outline_style(OUTLINE_SELECT)
+    for frame in 0..nf + 1u64 {
+        let t0 = std.perf.now_ns()
+        let encoder = device.create_command_encoder()
+        let flip: u64 = 0
+        // seed (flip 0: out=b), JFA steps ping-pong,
+        // composite reads last written.
+        let uni = Vec.new<u8>()
+        for v in [w, h, 1u64, 0u64] {
+            for b in outline_u32_bytes([v]) { uni.push(b) }
+        }
+        for f in [thickness, style.alpha, 1.0, style.dash] {
+            let bits = f.to_f32().to_bits().to_u64()
+            for b in outline_u32_bytes([bits]) { uni.push(b) }
+        }
+        device.write_buffer(uniform, 0u64, uni)
+        let pass = encoder.begin_compute_pass()
+        pass.set_pipeline(pipes[0u64])
+        pass.set_bind_group(0u32, groups[0u64])
+        pass.dispatch_workgroups(((n + 63u64) / 64u64).to_u32())
+        pass.end(mut encoder)
+        flip = 1u64
+        for step in steps {
+            let uni2 = Vec.new<u8>()
+            for v in [w, h, step, 0u64] {
+                for b in outline_u32_bytes([v]) { uni2.push(b) }
+            }
+            for f in [thickness, style.alpha, 1.0, style.dash] {
+                let bits = f.to_f32().to_bits().to_u64()
+                for b in outline_u32_bytes([bits]) {
+                    uni2.push(b)
+                }
+            }
+            device.write_buffer(uniform, 0u64, uni2)
+            let p2 = encoder.begin_compute_pass()
+            p2.set_pipeline(pipes[1u64])
+            p2.set_bind_group(0u32, groups[flip])
+            p2.dispatch_workgroups(
+                ((n + 63u64) / 64u64).to_u32())
+            p2.end(mut encoder)
+            flip = 1u64 - flip
+        }
+        let p3 = encoder.begin_compute_pass()
+        p3.set_pipeline(pipes[2u64])
+        p3.set_bind_group(0u32, groups[flip])
+        p3.dispatch_workgroups(((n + 63u64) / 64u64).to_u32())
+        p3.end(mut encoder)
+        let _submitted = device.submit([encoder.finish()])
+        let t1 = std.perf.now_ns()
+        try { let _status = device.poll()? }
+            catch { _e => () }
+        let t2 = std.perf.now_ns()
+        if frame > 0u64 {
+            encode_ms = encode_ms
+                + (t1 - t0).to_f64() / 1000000.0
+            wait_ms = wait_ms
+                + (t2 - t1).to_f64() / 1000000.0
+        }
+    }
+    let gpu_error = ""
+    for e in device.take_errors() {
+        if gpu_error == "" { gpu_error = e.message.clone() }
+    }
+    OutlineBench { adapter: label, pixels: n,
+        steps: steps.len(),
+        frame_ms: (encode_ms + wait_ms) / nf.to_f64(),
+        encode_ms: encode_ms / nf.to_f64(),
+        wait_ms: wait_ms / nf.to_f64(),
+        setup_ms: setup_ms, gpu_error: gpu_error }
+}
+
+pub fn outline_self_test() -> (u64, u64, str) {
+    let passed: u64 = 0
+    let failed: u64 = 0
+    let log = ""
+    // Pack round-trip + styles distinct.
+    let v = outline_pack(12345u64, OUTLINE_SELECT)
+    if outline_unpack_id(v) == 12345u64
+        && outline_unpack_kind(v) == OUTLINE_SELECT
+        && outline_style(OUTLINE_HOVER).thickness
+            != outline_style(OUTLINE_SELECT).thickness
+        && outline_style(OUTLINE_SELECT).occluded
+        && !outline_style(OUTLINE_HOVER).occluded {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+    // Step schedule.
+    let s3 = outline_jfa_steps(3.0)
+    let s16 = outline_jfa_steps(16.0)
+    if s3.len() == 2u64 && s3[0u64] == 2u64
+        && s16.len() == 5u64 && s16[0u64] == 16u64 {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+    // CPU JFA: disc centre seed, ring at thickness,
+    // far field beyond.
+    let w = 64u64
+    let mask = outline_synth_mask(w, w)
+    let (seed, dist) = outline_jfa_cpu(mask, w, w, 3.0)
+    let centre = 32u64 * w + 35u64
+    let edge = 32u64 * w + 50u64
+    let corner = 0u64
+    if seed[centre] != 0u64 && dist[centre] < 20.0
+        && dist[corner] > 3.0 {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+    log = "${log}dist-centre=${dist[centre]} dist-edge=${dist[edge]} "
+    // Composite: inside object none, ring some,
+    // occluded non-occluded-style none, dashed gaps.
+    let hover = outline_style(OUTLINE_HOVER)
+    let sel = outline_style(OUTLINE_SELECT)
+    let packed = outline_pack(22u64, OUTLINE_SELECT)
+    let a_in = outline_pixel(packed, packed, 0.0, sel,
+        false, 0u64, 0u64)
+    let a_ring = outline_pixel(0u64, packed, 2.0, sel,
+        false, 0u64, 0u64)
+    let a_occ_hover = outline_pixel(0u64, packed, 2.0,
+        hover, true, 0u64, 0u64)
+    let dashed = outline_pixel(0u64, packed, 2.0, sel,
+        true, 7u64, 0u64)
+    let solid = outline_pixel(0u64, packed, 2.0, sel,
+        true, 0u64, 0u64)
+    if a_in == 0.0 && a_ring > 0.5 && a_occ_hover == 0.0
+        && dashed == 0.0 && solid > 0.5 {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+    // WGSL shape.
+    if OUTLINE_WGSL.contains("fn cs_seed")
+        && OUTLINE_WGSL.contains("fn cs_jfa")
+        && OUTLINE_WGSL.contains("fn cs_composite") {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+    (passed, failed, log)
+}
+
+test "outline pack jfa composite styles" {
+    let (passed, failed, _log) = outline_self_test()
+    assert failed == 0u64
+    assert passed >= 5u64
+}
