@@ -2195,8 +2195,10 @@ fn play_ui_hud(font: UiFont, ptr: UiPointer, hud_ms: f64,
     combat: CombatState, inv_line: str)
     -> Vec<UiPlaced> {
     let out = Vec.new<UiPlaced>()
+    let fps = if hud_ms > 0.0 { 1000.0 / hud_ms }
+        else { 0.0 }
     let ms_label = ui_label(
-        "${ui_fmt_fixed(hud_ms, 1u64)} ms", 22.0)
+        "${ui_fmt_fixed(hud_ms, 1u64)} ms ${ui_fmt_fixed(fps, 0u64)} fps", 22.0)
     ms_label.r = 0.55; ms_label.g = 1.0; ms_label.b = 0.65
     ms_label.weight = 1.25
     // Rolling frame graph: 64 bottom-aligned bars, 33 ms full.
@@ -4249,8 +4251,29 @@ pub fn play_loop(mut doc: StampDoc, mut tile: TerrainTile, w: u64,
             play_prompt(player, pawns, world)
         // Outline hover = prompt NPC (talk target); select
         // = last talked/possessed. PAWN_NONE = no outline.
-        let hover_npc = if p_action == ACT_TALK {
-            p_npc } else { PAWN_NONE }
+        // Hover outline: nearest NPC in view cone within
+        // 15 m (talk prompt alone was 3.5 m, read as absent).
+        let hover_npc = if p_action == ACT_TALK { p_npc }
+            else {
+                let fwd = vnorm(vsub(target, eye))
+                let best: u64 = PAWN_NONE
+                let best_score: f64 = 0.92
+                for i in 0..world.npcs.len() {
+                    if world.npcs[i].dead
+                        || world.npcs[i].possessed { continue }
+                    let to = vsub(v3(world.npcs[i].pos.x,
+                        world.npcs[i].pos.y + 1.0,
+                        world.npcs[i].pos.z), eye)
+                    let dist = vlen(to)
+                    if dist < 0.5 || dist > 15.0 { continue }
+                    let score = vdot(vscale(to, 1.0 / dist), fwd)
+                    if score > best_score {
+                        best_score = score
+                        best = i
+                    }
+                }
+                best
+            }
         let prompt_anchor = v3(p_anchor.x,
             p_anchor.y + if p_action == ACT_TALK { 2.75 }
                 else if p_action == ACT_DISMOUNT { 1.35 }

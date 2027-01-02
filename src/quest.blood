@@ -1164,8 +1164,11 @@ pub fn quest_tracker_ui_at(w: QuestWorld, font: UiFont,
     ui_emit_root(mut d, font, panel, ptr)
     let (ox, oy) = ui_anchor_origin(UI_ANCHOR_TR, 16.0,
         d.root_w, d.root_h, screen_w, screen_h)
+    // Left of minimap panel (196 px) -- both anchored TR
+    // overlapped in play.
     out.push(UiPlaced {
-        surface: ui_surface_screen(ox, oy, UI_DEPTH_TOP),
+        surface: ui_surface_screen(ox - 196.0, oy,
+            UI_DEPTH_TOP),
         draw: d })
     out
 }
