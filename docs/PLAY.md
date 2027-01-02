@@ -94,6 +94,8 @@ day/night with `--time H [--cycle]` (docs/LIGHTING.md).
 Camera far plane is 2500 m, so terrain/sky read to
 kilometre range but shadows end at 140 m and clustered
 lights at 256 m -- past that, day factor + sky only.
+Volumetric fog/light shafts + bloom are in play:
+`--volumetric off|low|med` (default low, docs/VOLUMETRIC.md).
 Volumetric clouds are in play: `--clouds off|low|med`
 (default low = quarter-res 16-step march, med = half-res
 32-step), composited premultiplied after sky, terrain

@@ -1210,7 +1210,7 @@ pub fn gpu_render(scene: SceneDraw, w: u64, h: u64, frames: u64,
         bgpu_types.Extent3d { width: 512u32,
             height: 256u32, depth_or_array_layers: 1 })
 
-    let (_shadow_array_view, shadow_layer_views,
+    let (shadow_array_view, shadow_layer_views,
         shadow_group_layout, shadow_group) = shadow_array(device)
     let (lights_buf, cluster_buf, lighting_layout,
         lighting_group) = lighting_buffers(device)
@@ -3040,6 +3040,22 @@ pub linear struct GpuPlay {
     grass_tier: u64
     pub bytes_grass: u64
     pub gpu_error: str
+    // Volumetric froxel fog + bloom post (froxel.blood).
+    // vol_tier 99 = off: scene renders direct to surface,
+    // zero post cost. On: scene renders Rgba8Unorm
+    // offscreen, post composites fog+bloom to surface.
+    pub vol_tier: u64
+    scene_format: bgpu_types.TextureFormat
+    vol: FroxelGpu
+    ui_post_pipeline: bgpu.RenderPipeline
+    pub ms_vol: f64
+    pub bytes_vol: u64
+    prev_eye: V3
+    prev_fwd: V3
+    prev_right: V3
+    prev_up: V3
+    prev_tan: f64
+    prev_aspect: f64
 }
 
 
@@ -3180,11 +3196,13 @@ fn gpu_play_targets(device: bgpu.Device,
         device.drop(tex)
         .Some(view)
     } else { .None }
+    // Depth is TEXTURE_BINDING (not transient): froxel
+    // post samples it to pick the integrated slice.
     let depth_tex = device.create_texture(label: "play depth",
         size: size, sample_count: msaa,
         format: bgpu_types.TextureFormat.Depth32Float,
         usage: bgpu_types.TextureUsages.RENDER_ATTACHMENT
-            | bgpu_types.TextureUsages.TRANSIENT_ATTACHMENT)
+            | bgpu_types.TextureUsages.TEXTURE_BINDING)
     let depth_view = device.create_view(depth_tex)
     device.drop(depth_tex)
     (msaa_view, depth_view)
@@ -3221,14 +3239,17 @@ struct PlayPipelines {
     cloud_comp_group: Vec<bgpu.BindGroup>
     msaa_view: Option<bgpu.TextureView>
     depth_view: bgpu.TextureView
+    vol: FroxelGpu
+    ui_post_pipeline: bgpu.RenderPipeline
 }
 
 // Every play pipeline/bindgroup, shared by gpu_play_open
 // and validate-gpu: the gate must create the EXACT objects
 // play creates, or it proves nothing (black-screen class).
 fn gpu_play_pipelines(device: bgpu.Device, scene: SceneDraw,
-    format: bgpu_types.TextureFormat, msaa: u32,
-    w: u64, h: u64, cloud_tier: u64,
+    format: bgpu_types.TextureFormat,
+    surface_format: bgpu_types.TextureFormat, msaa: u32,
+    w: u64, h: u64, cloud_tier: u64, vol_tier: u64,
     globals: bgpu.Buffer, joints: bgpu.Buffer,
     morph_weights: bgpu.Buffer, morph_ranges_buf: bgpu.Buffer,
     morph_entries_buf: bgpu.Buffer,
@@ -3323,7 +3344,7 @@ fn gpu_play_pipelines(device: bgpu.Device, scene: SceneDraw,
                 resource: .Buffer(bgpu.BufferBinding {
                     buffer: morph_entries_buf, size: .None }) },
         ])
-    let (_shadow_array_view, shadow_layer_views,
+    let (shadow_array_view, shadow_layer_views,
         shadow_group_layout, shadow_group) = shadow_array(device)
     let (lights_buf, cluster_buf, lighting_layout,
         lighting_group) = lighting_buffers(device)
@@ -3516,6 +3537,32 @@ fn gpu_play_pipelines(device: bgpu.Device, scene: SceneDraw,
             cull_mode: .None },
         depth_stencil: .Some(ui_depth_top),
         multisample: bgpu_types.MultisampleState { count: msaa })
+    // UI top/screen batches in the froxel post pass:
+    // surface format, no depth attachment, no MSAA.
+    // (World-tested batch stays in the scene pass.)
+    let ui_post_blend = bgpu_types.ColorTargetState {
+        format: surface_format,
+        blend: .Some(bgpu_types.BlendState {
+            color: bgpu_types.BlendComponent {
+                src_factor: .SrcAlpha,
+                dst_factor: .OneMinusSrcAlpha,
+                operation: .Add },
+            alpha: bgpu_types.BlendComponent {
+                src_factor: .One,
+                dst_factor: .OneMinusSrcAlpha,
+                operation: .Add } }) }
+    let ui_post_pipeline = device.create_render_pipeline(
+        label: "ui post top",
+        layout: .Some(ui_pipe_layout),
+        vertex: bgpu.VertexState { module: ui_module,
+            entry_point: "vs_ui",
+            buffers: [.Some(.{ array_stride: UI_VERT_SIZE,
+                attributes: ui_attributes.clone() })] },
+        fragment: .Some(bgpu.FragmentState { module: ui_module,
+            entry_point: "fs_ui",
+            targets: [.Some(ui_post_blend)] }),
+        primitive: bgpu_types.PrimitiveState {
+            cull_mode: .None })
     let ui_vertices = device.create_buffer(
         label: "ui quad arena",
         size: UI_MAX_QUADS * 4u64 * UI_VERT_SIZE,
@@ -3621,6 +3668,9 @@ fn gpu_play_pipelines(device: bgpu.Device, scene: SceneDraw,
         cloud_sampler)
     let (msaa_view, depth_view) = gpu_play_targets(device, format,
         msaa, w, h)
+    let vol = froxel_gpu_create(device, vol_tier,
+        surface_format, msaa, w, h, lights_buf, cluster_buf,
+        shadow_array_view, depth_view)?
     PlayPipelines {
         group: group,
         shadow_group: shadow_group,
@@ -3652,12 +3702,15 @@ fn gpu_play_pipelines(device: bgpu.Device, scene: SceneDraw,
         cloud_comp_group: cloud_comp_group,
         msaa_view: msaa_view,
         depth_view: depth_view,
+        vol: vol,
+        ui_post_pipeline: ui_post_pipeline,
     }
 }
 
 pub fn gpu_play_open(move scene: SceneDraw, display: u64, window: u64,
     backend: u64, w: u64, h: u64, uncapped: bool,
-    npc_count: u64, cloud_tier: u64, msaa_want: u64) -> GpuPlay
+    npc_count: u64, cloud_tier: u64, msaa_want: u64,
+    vol_tier: u64) -> GpuPlay
     needs { bgpu.Gpu, std.Log, std.sys.Env } fails { bgpu.Error } {
     // Backend seam: display/window are Xlib handles, or
     // wl_display*/wl_surface* for the native Wayland backend.
@@ -3813,8 +3866,13 @@ pub fn gpu_play_open(move scene: SceneDraw, display: u64, window: u64,
         min_filter: .Linear, mipmap_filter: .Linear,
         address_mode_u: .Repeat,
         address_mode_v: .Repeat)
-    let pp = gpu_play_pipelines(device, scene, format, msaa,
-        w, h, cloud_tier, globals, joints, morph_weights,
+    let scene_format = if vol_tier < 99u64 {
+        bgpu_types.TextureFormat.Rgba8Unorm
+    } else { format }
+    let pp = gpu_play_pipelines(device, scene, scene_format,
+        format, msaa,
+        w, h, cloud_tier, vol_tier, globals, joints,
+        morph_weights,
         morph_ranges_buf, morph_entries_buf, albedo_view,
         eye_tex, sampler)?
     let group = pp.group
@@ -3847,6 +3905,8 @@ pub fn gpu_play_open(move scene: SceneDraw, display: u64, window: u64,
     let cloud_comp_group = pp.cloud_comp_group
     let msaa_view = pp.msaa_view
     let depth_view = pp.depth_view
+    let vol = pp.vol
+    let ui_post_pipeline = pp.ui_post_pipeline
     // Shared quantised pose cache for the NPC clip (joints.blood),
     // same path as bench-gpu-crowd.
     let joint_prep = if scene.character is .Some(ch) {
@@ -3918,6 +3978,14 @@ pub fn gpu_play_open(move scene: SceneDraw, display: u64, window: u64,
         grass_pipe: Vec.new<bgpu.RenderPipeline>(),
         grass_count: 0u64, grass_tier: 99u64,
         bytes_grass: 0u64, gpu_error: "",
+        vol_tier: vol_tier, scene_format: scene_format,
+        vol: vol, ms_vol: 0.0, bytes_vol: 0u64,
+        prev_eye: v3(0.0, 0.0, 0.0),
+        prev_fwd: v3(0.0, 0.0, -1.0),
+        prev_right: v3(1.0, 0.0, 0.0),
+        prev_up: v3(0.0, 1.0, 0.0),
+        prev_tan: 0.6, prev_aspect: 1.0,
+        ui_post_pipeline: ui_post_pipeline,
     }
 }
 
@@ -3991,8 +4059,11 @@ pub fn gpu_validate_play(scene: SceneDraw) -> str
         mag_filter: .Linear, min_filter: .Linear,
         mipmap_filter: .Linear,
         address_mode_u: .Repeat, address_mode_v: .Repeat)
-    let pp = gpu_play_pipelines(device, scene, format, msaa,
-        w, h, 0u64, globals, joints, morph_weights,
+    // Volumetric med forced: gate exercises froxel
+    // inject/integrate/bloom/post + offscreen scene path.
+    let pp = gpu_play_pipelines(device, scene,
+        bgpu_types.TextureFormat.Rgba8Unorm, format, msaa,
+        w, h, 0u64, 1u64, globals, joints, morph_weights,
         morph_ranges_buf, morph_entries_buf, albedo_view,
         eye_tex, sampler)?
     // Resolve/colour target + one frame through every pass.
@@ -4040,24 +4111,33 @@ pub fn gpu_validate_play(scene: SceneDraw) -> str
     }
     let colour = if pp.msaa_view is .Some(view) {
         bgpu.RenderPassColorAttachment { view: view,
-            resolve_target: .Some(target_view),
+            resolve_target: .Some(pp.vol.scene_view[0u64]),
             ops: bgpu_types.Operations {
                 load: .Clear(bgpu_types.Color {
                     r: 0.0, g: 0.0, b: 0.0, a: 1.0 }),
                 store: .Discard } }
     } else {
-        bgpu.RenderPassColorAttachment { view: target_view,
+        bgpu.RenderPassColorAttachment {
+            view: pp.vol.scene_view[0u64],
             ops: bgpu_types.Operations {
                 load: .Clear(bgpu_types.Color {
                     r: 0.0, g: 0.0, b: 0.0, a: 1.0 }) } }
     }
+    // Froxel compute before main (shadow maps drawn above).
+    let vol_cam = froxel_cam(scene.eye, scene.target,
+        scene.fov_deg, 1.0)
+    device.write_buffer(pp.vol.uniform[0u64], 0u64,
+        froxel_uniform_bytes(1u64, vol_cam, vol_cam,
+            scene.lighting, cascades, 0.0, w, h, true,
+            scene.far))
+    froxel_encode_compute(mut pp.vol, mut encoder)
     let pass = encoder.begin_render_pass(
         color_attachments: [.Some(colour)],
         depth_stencil_attachment: .Some(
             bgpu.RenderPassDepthStencilAttachment {
                 view: pp.depth_view,
                 depth_ops: .Some(bgpu_types.Operations {
-                    load: .Clear(1.0), store: .Discard }) }))
+                    load: .Clear(1.0) }) }))
     pass.set_bind_group(0u32, pp.group, [0u32, 0u32, 0u32])
     pass.set_bind_group(1u32, pp.shadow_group)
     pass.set_bind_group(2u32, pp.lighting_group)
@@ -4095,11 +4175,25 @@ pub fn gpu_validate_play(scene: SceneDraw) -> str
     pass.set_vertex_buffer(0u32, pp.ui_vertices)
     pass.set_index_buffer(pp.ui_indices, .Uint32)
     pass.draw_indexed(0u64..6u64)
-    pass.set_pipeline(pp.ui_pipeline_top)
-    pass.set_bind_group(0u32, pp.ui_group,
-        [UI_UNIFORM_STRIDE.to_u32()])
-    pass.draw_indexed(0u64..6u64)
     pass.end(mut encoder)
+    froxel_encode_bloom(mut pp.vol, device, mut encoder, w, h)
+    let post = encoder.begin_render_pass(
+        color_attachments: [.Some(
+            bgpu.RenderPassColorAttachment {
+                view: target_view,
+                ops: bgpu_types.Operations {
+                    load: .Clear(bgpu_types.Color {
+                        r: 0.0, g: 0.0, b: 0.0, a: 1.0 }) } })])
+    post.set_pipeline(pp.vol.post_pipe[0u64])
+    post.set_bind_group(0u32, pp.vol.post_group[0u64])
+    post.draw(0u64..3u64)
+    post.set_pipeline(pp.ui_post_pipeline)
+    post.set_bind_group(0u32, pp.ui_group,
+        [UI_UNIFORM_STRIDE.to_u32()])
+    post.set_vertex_buffer(0u32, pp.ui_vertices)
+    post.set_index_buffer(pp.ui_indices, .Uint32)
+    post.draw_indexed(0u64..6u64)
+    post.end(mut encoder)
     let _submitted = device.submit([encoder.finish()])
     try { let _status = device.poll()? } catch { _e => () }
     let errors = device.take_errors()
@@ -4236,7 +4330,7 @@ pub fn gpu_play_set_grass(mut g: GpuPlay,
             module: render_module,
             entry_point: "fs_grass",
             targets: [.Some(bgpu_types.ColorTargetState {
-                format: g.format })] }),
+                format: g.scene_format })] }),
         primitive: bgpu_types.PrimitiveState {
             cull_mode: .None },
         depth_stencil: .Some(bgpu_types.DepthStencilState {
@@ -4277,6 +4371,7 @@ pub fn gpu_play_resize(mut g: GpuPlay, w: u64, h: u64)
         g.cloud_tier, g.cloud_comp_layout, g.cloud_sampler)
     g.cloud_view = cv
     g.cloud_comp_group = cg
+    froxel_gpu_resize(mut g.vol, g.device, w, h, g.depth_view)
 }
 
 // One presented frame. Surface hiccups (timeout/occluded/
@@ -4496,15 +4591,18 @@ pub fn gpu_play_frame(mut g: GpuPlay, eye: V3, target: V3,
         }
     }
     let surface_view = g.device.create_view(frame.texture())
+    let scene_target = if g.vol_tier < 99u64 {
+        g.vol.scene_view[0u64]
+    } else { surface_view }
     let colour = if g.msaa_view is .Some(view) {
         bgpu.RenderPassColorAttachment { view: view,
-            resolve_target: .Some(surface_view),
+            resolve_target: .Some(scene_target),
             ops: bgpu_types.Operations {
                 load: .Clear(bgpu_types.Color {
                     r: 0.0, g: 0.0, b: 0.0, a: 1.0 }),
                 store: .Discard } }
     } else {
-        bgpu.RenderPassColorAttachment { view: surface_view,
+        bgpu.RenderPassColorAttachment { view: scene_target,
             ops: bgpu_types.Operations {
                 load: .Clear(bgpu_types.Color {
                     r: 0.0, g: 0.0, b: 0.0, a: 1.0 }) } }
@@ -4604,6 +4702,35 @@ pub fn gpu_play_frame(mut g: GpuPlay, eye: V3, target: V3,
     }
     g.ms_shadow = g.ms_shadow
         + (std.perf.now_ns() - t_shadow).to_f64() / 1000000.0
+    // Froxel inject+integrate (after shadow passes: sun
+    // shafts sample this frame's cascade maps).
+    let t_vol = std.perf.now_ns()
+    if g.vol_tier < 99u64 {
+        let cam = froxel_cam(eye, target, g.scene.fov_deg,
+            g.w.to_f64() / g.h.to_f64())
+        let prev = FroxelCam { eye: g.prev_eye,
+            fwd: g.prev_fwd, right: g.prev_right,
+            up: g.prev_up, tan_half: g.prev_tan,
+            aspect: g.prev_aspect }
+        if g.frame_no == 0u64 { prev = cam }
+        let uni = froxel_uniform_bytes(g.vol_tier, cam, prev,
+            g.scene.lighting, cascades,
+            g.frame_no.to_f64() / 60.0, g.w, g.h, true,
+            g.scene.far)
+        g.bytes_uploaded = g.bytes_uploaded + uni.len()
+        g.bytes_vol = g.bytes_vol + uni.len()
+        g.write_calls = g.write_calls + 1u64
+        g.device.write_buffer(g.vol.uniform[0u64], 0u64, uni)
+        froxel_encode_compute(mut g.vol, mut encoder)
+        g.prev_eye = cam.eye
+        g.prev_fwd = cam.fwd
+        g.prev_right = cam.right
+        g.prev_up = cam.up
+        g.prev_tan = cam.tan_half
+        g.prev_aspect = cam.aspect
+    }
+    g.ms_vol = g.ms_vol
+        + (std.perf.now_ns() - t_vol).to_f64() / 1000000.0
     // Volumetric cloud march into quarter/half-res target.
     let t_cloud = std.perf.now_ns()
     // Low tier marches alternate frames (distant layer, 1
@@ -4668,7 +4795,7 @@ pub fn gpu_play_frame(mut g: GpuPlay, eye: V3, target: V3,
             bgpu.RenderPassDepthStencilAttachment {
                 view: g.depth_view,
                 depth_ops: .Some(bgpu_types.Operations {
-                    load: .Clear(1.0), store: .Discard }) }))
+                    load: .Clear(1.0) }) }))
     pass.set_bind_group(0u32, g.group, [0u32, 0u32, 0u32])
     pass.set_bind_group(1u32, g.shadow_group)
     pass.set_bind_group(2u32, g.lighting_group)
@@ -4822,6 +4949,12 @@ pub fn gpu_play_frame(mut g: GpuPlay, eye: V3, target: V3,
         pass.set_vertex_buffer(0u32, g.ui_vertices)
         pass.set_index_buffer(g.ui_indices, .Uint32)
         for batch in 0..UI_BATCHES {
+            // Volumetric on: world-tested batch in scene
+            // pass; top/screen batches after post (crisp,
+            // unfogged HUD).
+            if g.vol_tier < 99u64 && batch > 0u64 {
+                continue
+            }
             pass.set_pipeline(if batch == 0u64 {
                 g.ui_pipeline_tested
             } else { g.ui_pipeline_top })
@@ -4841,6 +4974,49 @@ pub fn gpu_play_frame(mut g: GpuPlay, eye: V3, target: V3,
         }
     }
     pass.end(mut encoder)
+    if g.vol_tier < 99u64 {
+        let t_post = std.perf.now_ns()
+        froxel_encode_bloom(mut g.vol, g.device, mut encoder,
+            g.w, g.h)
+        let post = encoder.begin_render_pass(
+            color_attachments: [.Some(
+                bgpu.RenderPassColorAttachment {
+                    view: surface_view,
+                    ops: bgpu_types.Operations {
+                        load: .Clear(bgpu_types.Color {
+                            r: 0.0, g: 0.0, b: 0.0,
+                            a: 1.0 }) } })])
+        post.set_pipeline(g.vol.post_pipe[0u64])
+        post.set_bind_group(0u32, g.vol.post_group[0u64])
+        post.draw(0..3)
+        if !placed.is_empty() {
+            post.set_vertex_buffer(0u32, g.ui_vertices)
+            post.set_index_buffer(g.ui_indices, .Uint32)
+            for batch in 1..UI_BATCHES {
+                post.set_pipeline(g.ui_post_pipeline)
+                post.set_bind_group(0u32, g.ui_group,
+                    [(UI_UNIFORM_STRIDE * batch).to_u32()])
+                for pi in 0..placed.len() {
+                    let surf = placed[pi].surface
+                    let want = if surf.screen { 2u64 }
+                        else if surf.depth == UI_DEPTH_TOP {
+                            1u64
+                        } else { 0u64 }
+                    if want != batch { continue }
+                    let slot = g.ui_slots[pi]
+                    if slot.count == 0u64 { continue }
+                    let idx_end = (slot.off + slot.count)
+                        * 6u64
+                    post.draw_indexed(
+                        slot.off * 6u64..idx_end)
+                }
+            }
+        }
+        post.end(mut encoder)
+        g.ms_vol = g.ms_vol
+            + (std.perf.now_ns() - t_post).to_f64()
+                / 1000000.0
+    }
     let t_end = std.perf.now_ns()
     g.ms_ui = g.ms_ui + (t_end - t_ui).to_f64() / 1000000.0
     g.ms_main = g.ms_main
@@ -4865,7 +5041,7 @@ pub fn gpu_play_frame(mut g: GpuPlay, eye: V3, target: V3,
 pub fn gpu_breakdown(g: GpuPlay) -> str {
     let n = if g.frame_no > 0u64 {
         g.frame_no.to_f64() } else { 1.0 }
-    "gpu-upload ${g.ms_upload / n} gpu-shadow ${g.ms_shadow / n} gpu-cloud ${g.ms_cloud / n} gpu-main ${g.ms_main / n} gpu-ui ${g.ms_ui / n} gpu-wait ${g.ms_wait / n} ms upload-bytes/frame ${g.bytes_uploaded.to_f64() / n} write-calls/frame ${g.write_calls.to_f64() / n} up-globals ${g.bytes_globals.to_f64() / n} up-joints ${g.bytes_joints.to_f64() / n} up-morph ${g.bytes_morph.to_f64() / n} up-dyn ${g.bytes_dyn.to_f64() / n} up-ui ${g.bytes_ui.to_f64() / n} up-cloud ${g.bytes_cloud.to_f64() / n} up-lights ${g.bytes_lights.to_f64() / n}"
+    "gpu-upload ${g.ms_upload / n} gpu-shadow ${g.ms_shadow / n} gpu-cloud ${g.ms_cloud / n} gpu-vol ${g.ms_vol / n} gpu-main ${g.ms_main / n} gpu-ui ${g.ms_ui / n} gpu-wait ${g.ms_wait / n} ms upload-bytes/frame ${g.bytes_uploaded.to_f64() / n} write-calls/frame ${g.write_calls.to_f64() / n} up-globals ${g.bytes_globals.to_f64() / n} up-joints ${g.bytes_joints.to_f64() / n} up-morph ${g.bytes_morph.to_f64() / n} up-dyn ${g.bytes_dyn.to_f64() / n} up-ui ${g.bytes_ui.to_f64() / n} up-cloud ${g.bytes_cloud.to_f64() / n} up-vol ${g.bytes_vol.to_f64() / n} up-lights ${g.bytes_lights.to_f64() / n}"
 }
 
 // Replace the static set triangles (streaming residency
@@ -5063,6 +5239,22 @@ test "gpu and ui shaders validate and write spirv 1.0" {
         (.Vertex, "vs_grass"), (.Fragment, "fs_grass")])
     if grr != "ok" { assert grr == "ok" }
     assert !grass_wgsl_render().contains("read_write")
+    let fi = shader_audit(froxel_inject_wgsl(),
+        [(.Compute, "cs_inject")])
+    if fi != "ok" { assert fi == "ok" }
+    let fg = shader_audit(froxel_integrate_wgsl(),
+        [(.Compute, "cs_integrate")])
+    if fg != "ok" { assert fg == "ok" }
+    for msaa_variant in [true, false] {
+        let fp = shader_audit(froxel_post_wgsl(msaa_variant),
+            [(.Vertex, "vs_post"), (.Fragment, "fs_post")])
+        if fp != "ok" { assert fp == "ok" }
+    }
+    let fb = shader_audit(FROXEL_BLOOM_WGSL,
+        [(.Vertex, "vs_bloom"),
+         (.Fragment, "fs_bloom_bright"),
+         (.Fragment, "fs_bloom_blur")])
+    if fb != "ok" { assert fb == "ok" }
     // MSAA pick: X4-only depth must not yield 2 (black screen).
     let x4 = bgpu_types.TextureFormatFeatureFlags.MULTISAMPLE_X4
         | bgpu_types.TextureFormatFeatureFlags.MULTISAMPLE_RESOLVE
