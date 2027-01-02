@@ -149,10 +149,13 @@ pub struct Window {
     code_u: u32
     code_x: u32
     code_t: u32
-    code_alt_l: u32
-    code_alt_r: u32
+    code_i: u32
     code_tab: u32
     lock_wanted: bool
+    // HARD RULE (alt-tab): focus loss unlocks the cursor
+    // immediately and clears held input; nothing re-grabs
+    // until the user clicks / Esc-toggles while focused.
+    focused: bool
     gc: u64            // loading-frame GC (0 = none / dummy)
     load_active: bool  // redraw loading frame on Expose
     load_frac: f64
@@ -186,6 +189,7 @@ pub struct WinInput {
     use_item: bool // U rising edge (R is combat reload)
     drop_item: bool // X rising edge
     give_item: bool // T rising edge
+    toggle_inventory: bool // I / Tab rising edge
     quit: bool
     resized: bool
     mouse_dx: f64
@@ -207,6 +211,7 @@ pub fn win_input_new() -> WinInput {
         toggle_profile: false, save_game: false,
         load_game: false, hotbar: 0u64, use_item: false,
         drop_item: false, give_item: false,
+        toggle_inventory: false,
         quit: false, resized: false,
         mouse_dx: 0.0, mouse_dy: 0.0,
         mouse_x: 0.0, mouse_y: 0.0,
@@ -306,6 +311,7 @@ pub fn window_open(w: u64, h: u64, title: str)
             win.win = wl.surface
             win.wl = move wl
             win.lock_wanted = true
+            win.focused = false
             win.load_active = true
             win.load_frac = 0.02
             win.load_label = "Opening window"
@@ -363,9 +369,13 @@ pub fn window_open_x11(w: u64, h: u64, title: str)
         let _ = X11Lib.close_display(fp[X_CLOSE], dpy)
         return (.None, "XCreateSimpleWindow failed")
     }
-    // KeyPress|KeyRelease|ButtonPress|PointerMotion|
-    // StructureNotify|Exposure
-    let mask: i64 = 1 + 2 + 4 + 8 + 64 + 131072 + 32768 + 2097152
+    // KeyPress|KeyRelease|ButtonPress|ButtonRelease|
+    // PointerMotion|Exposure|VisibilityChange|
+    // StructureNotify|FocusChange. Focus/visibility are
+    // the alt-tab unlock path -- without them the grab
+    // outlives focus (cursor trapped in another app).
+    let mask: i64 = 1 + 2 + 4 + 8 + 64 + 32768 + 65536
+        + 131072 + 2097152
     let _ = X11Lib.select_input(fp[X_SELECT], dpy, win, mask)
     let _ = X11Lib.store_name(fp[X_NAME], dpy, win, c_bytes(title))
     let wm_delete = X11Lib.intern_atom(fp[X_ATOM], dpy,
@@ -410,10 +420,9 @@ pub fn window_open_x11(w: u64, h: u64, title: str)
         code_u: X11Lib.keysym_to_keycode(kc, dpy, 0x75u64),
         code_x: X11Lib.keysym_to_keycode(kc, dpy, 0x78u64),
         code_t: X11Lib.keysym_to_keycode(kc, dpy, 0x74u64),
-        code_alt_l: X11Lib.keysym_to_keycode(kc, dpy, 0xffe9u64),
-        code_alt_r: X11Lib.keysym_to_keycode(kc, dpy, 0xffeau64),
+        code_i: X11Lib.keysym_to_keycode(kc, dpy, 0x69u64),
         code_tab: X11Lib.keysym_to_keycode(kc, dpy, 0xff09u64),
-        lock_wanted: true,
+        lock_wanted: true, focused: true,
         gc: X11Lib.create_gc(fp[X_CREATE_GC], dpy, win,
             0u64, 0u64),
         load_active: true, load_frac: 0.02,
@@ -446,8 +455,8 @@ pub fn window_none(w: u64, h: u64) -> Window {
         code_1: 0u32, code_2: 0u32, code_3: 0u32,
         code_4: 0u32, code_5: 0u32, code_r: 0u32,
         code_u: 0u32, code_x: 0u32, code_t: 0u32,
-        code_alt_l: 0u32, code_alt_r: 0u32, code_tab: 0u32,
-        lock_wanted: false,
+        code_i: 0u32, code_tab: 0u32,
+        lock_wanted: false, focused: false,
         gc: 0u64, load_active: false, load_frac: 0.0,
         load_label: "",
         prev_keys: Vec.filled<u8>(32u64, 0u8), action_held: 0u64,
@@ -548,6 +557,9 @@ pub fn window_loading_done(mut win: Window) {
 }
 
 pub fn window_grab(mut win: Window) needs { X11Lib, WlLib, std.Unsafe } {
+    // Never grab without focus: an alt-tabbed window that
+    // re-locks steals the cursor from the app in front.
+    if !win.focused { win.grabbed = false; return }
     if win.backend == WINDOW_BACKEND_WAYLAND {
         win.grabbed = wayland_grab(mut win.wl)
         return
@@ -567,6 +579,7 @@ pub fn window_grab(mut win: Window) needs { X11Lib, WlLib, std.Unsafe } {
 }
 
 pub fn window_ungrab(mut win: Window) needs { X11Lib, WlLib, std.Unsafe } {
+    if win.backend == WINDOW_BACKEND_NONE { return }
     if win.backend == WINDOW_BACKEND_WAYLAND {
         wayland_ungrab(mut win.wl)
         win.grabbed = false
@@ -578,6 +591,41 @@ pub fn window_ungrab(mut win: Window) needs { X11Lib, WlLib, std.Unsafe } {
         win.grabbed = false
     }
     let _ = X11Lib.flush(win.fp[X_FLUSH], win.dpy)
+}
+
+// Clear every held/pending input bit. Focus loss must not
+// leave WASD stuck on, a queued E/F/I edge, or a mouse
+// delta that spins the camera on return.
+pub fn win_input_clear(mut input: WinInput) {
+    input.w = false; input.a = false
+    input.s = false; input.d = false
+    input.shift = false; input.space = false
+    input.ctrl = false
+    input.toggle_fly = false; input.toggle_view = false
+    input.cycle_outfit = false; input.toggle_lock = false
+    input.interact = false; input.possess = false
+    input.reload = false; input.toggle_profile = false
+    input.save_game = false; input.load_game = false
+    input.hotbar = 0u64; input.use_item = false
+    input.drop_item = false; input.give_item = false
+    input.toggle_inventory = false
+    input.mouse_dx = 0.0; input.mouse_dy = 0.0
+    input.mouse_down = false; input.click = false
+}
+
+// HARD RULE: alt-tab / focus loss unlocks the cursor NOW.
+// lock_wanted drops too, so FocusIn / pointer-enter / the
+// next poll can never silently re-grab; only an explicit
+// click or Esc while focused re-locks (play loop).
+pub fn window_focus_lost(mut win: Window, mut input: WinInput)
+    needs { X11Lib, WlLib, std.Unsafe } {
+    win.focused = false
+    win.lock_wanted = false
+    window_ungrab(mut win)
+    win.grabbed = false
+    win.action_held = 0u64
+    win.prev_keys = Vec.filled<u8>(32u64, 0u8)
+    win_input_clear(mut input)
 }
 
 pub fn window_close(move win: Window) needs { X11Lib, WlLib, std.Unsafe } {
@@ -650,6 +698,7 @@ pub fn win_input_step_input(input: WinInput, first: bool)
         step.mouse_dy = 0.0
         step.toggle_view = false
         step.toggle_fly = false
+        step.toggle_inventory = false
         step.reload = false
         step.click = false
     }
@@ -684,6 +733,7 @@ fn latch_into(mut win: Window, mut input: WinInput,
     else if idx == 16u64 { input.use_item = true }
     else if idx == 17u64 { input.drop_item = true }
     else if idx == 18u64 { input.give_item = true }
+    else if idx == 19u64 { input.toggle_inventory = true }
 }
 fn action_index(win: Window, keycode: u32) -> u64 {
     if keycode == win.code_v { return 0u64 }
@@ -705,6 +755,8 @@ fn action_index(win: Window, keycode: u32) -> u64 {
     if keycode == win.code_u { return 16u64 }
     if keycode == win.code_x { return 17u64 }
     if keycode == win.code_t { return 18u64 }
+    if keycode == win.code_i { return 19u64 }
+    if keycode == win.code_tab { return 19u64 }
     99u64
 }
 
@@ -712,8 +764,26 @@ pub fn window_poll(mut win: Window, mut input: WinInput)
     needs { X11Lib, WlLib, std.Unsafe } {
     if win.backend == WINDOW_BACKEND_WAYLAND {
         wayland_poll(mut win.wl, mut input)
-        // Seat pointer may bind after window_open's grab.
-        if win.lock_wanted && !win.grabbed {
+        let s0 = wl_shared_snapshot(win.wl)
+        if s0.focus_lost {
+            // Keyboard leave (alt-tab): unlock hard, clear
+            // input, never auto re-grab on return.
+            window_focus_lost(mut win, mut input)
+            wl_clear_focus_flags(mut win.wl)
+        } else if s0.unlock_pending {
+            // Compositor unlocked us (not a focus loss):
+            // cursor is free, lock_wanted drops, focus
+            // stays so a click can re-lock.
+            win.lock_wanted = false
+            win.grabbed = false
+            input.mouse_dx = 0.0; input.mouse_dy = 0.0
+            wl_clear_focus_flags(mut win.wl)
+        } else {
+            win.focused = s0.focused
+        }
+        // Seat pointer may bind after window_open's grab;
+        // only while focused and lock still wanted.
+        if win.focused && win.lock_wanted && !win.grabbed {
             win.grabbed = wayland_grab(mut win.wl)
         }
         let s = wl_shared_snapshot(win.wl)
@@ -784,24 +854,21 @@ pub fn window_poll(mut win: Window, mut input: WinInput)
             if ev_i32(ev, 84u64) == 1i32 {
                 input.mouse_down = false
             }
-        } else if kind == 9i32 { // FocusIn: re-assert if wanted
-            if win.lock_wanted && !win.grabbed {
-                window_grab(mut win)
-            }
+        } else if kind == 9i32 { // FocusIn
+            // Focus regained: do NOT re-grab. Alt-tab back
+            // must land with a free cursor; click/Esc locks.
+            win.focused = true
         } else if kind == 10i32 || kind == 18i32 {
-            // FocusOut / UnmapNotify (alt-tab, minimise): HARD
-            // RULE unlock. lock_wanted=false so FocusIn does
-            // not re-grab; click in window re-locks (play).
-            win.lock_wanted = false
-            window_ungrab(mut win)
-            input.w = false
-            input.a = false
-            input.s = false
-            input.d = false
-            input.shift = false
-            input.space = false
-            input.ctrl = false
-            input.mouse_down = false
+            // FocusOut / UnmapNotify (alt-tab, minimise):
+            // unlock cursor immediately, clear held input.
+            window_focus_lost(mut win, mut input)
+        } else if kind == 15i32 { // VisibilityNotify
+            // state@64: 2 = fully obscured (another window
+            // covers us whole -- alt-tab without FocusOut
+            // on some WMs). Partial stays focused.
+            if ev_i32(ev, 64u64) == 2i32 {
+                window_focus_lost(mut win, mut input)
+            }
         } else if kind == 12i32 { // Expose
             if win.load_active {
                 let frac = win.load_frac
@@ -833,6 +900,15 @@ pub fn window_poll(mut win: Window, mut input: WinInput)
     // swallowed under grab/XWayland (user Jan 1: V/O dead).
     // Held keys read straight from the bitmap; action keys use
     // rising-edge detection against last frame's bitmap.
+    if !win.focused {
+        // XQueryKeymap reads the PHYSICAL keyboard: while
+        // alt-tabbed, WASD typed into another app would
+        // walk the player. Unfocused = no held keys, no
+        // action edges, no mouse delta. Period.
+        win_input_clear(mut input)
+        let _ = X11Lib.flush(win.fp[X_FLUSH], win.dpy)
+        return
+    }
     let keys = Vec.filled<u8>(32u64, 0u8)
     let _ = X11Lib.query_keymap(win.fp[X_KEYMAP], win.dpy,
         mut keys)
@@ -883,16 +959,9 @@ pub fn window_poll(mut win: Window, mut input: WinInput)
         keymap_down(keys, win.code_x))
     latch_into(mut win, mut input, 18u64,
         keymap_down(keys, win.code_t))
-    // Alt+Tab hard unlock fallback: under XWayland grab the
-    // FocusOut may never arrive; the keymap still shows the
-    // chord. Unlock before WM switch completes.
-    if win.grabbed
-        && (keymap_down(keys, win.code_alt_l)
-            || keymap_down(keys, win.code_alt_r))
-        && keymap_down(keys, win.code_tab) {
-        win.lock_wanted = false
-        window_ungrab(mut win)
-    }
+    latch_into(mut win, mut input, 19u64,
+        keymap_down(keys, win.code_i)
+            || keymap_down(keys, win.code_tab))
     win.prev_keys = keys
     let _ = X11Lib.flush(win.fp[X_FLUSH], win.dpy)
 }
@@ -1022,4 +1091,40 @@ test "loading layout clamps, fills monotonic, stays in window" {
     let dummy = window_none(800u64, 600u64)
     assert dummy.dpy == 0u64 && dummy.gc == 0u64
     assert !dummy.load_active
+}
+
+test "focus loss unlocks cursor and clears input hard" {
+    provide { std.Unsafe } {
+    provide { X11Lib, WlLib } {
+        let win = window_none(800u64, 600u64)
+        let input = win_input_new()
+        win.focused = true
+        win.grabbed = true
+        win.lock_wanted = true
+        win.action_held = 12345u64
+        input.w = true
+        input.click = true
+        input.mouse_dx = 40.0
+        input.toggle_lock = true
+        window_focus_lost(mut win, mut input)
+        assert !win.focused
+        assert !win.grabbed
+        assert !win.lock_wanted
+        assert win.action_held == 0u64
+        assert !input.w && !input.click && !input.toggle_lock
+        assert input.mouse_dx == 0.0
+        // Grab refuses while unfocused (alt-tab hard rule).
+        window_grab(mut win)
+        assert !win.grabbed
+        // Inventory key is latch index 19, survives zero-step.
+        let input2 = win_input_new()
+        input2.toggle_inventory = true
+        win_input_after_steps(mut input2, 0u64)
+        assert input2.toggle_inventory
+        let s0 = win_input_step_input(input2, true)
+        assert s0.toggle_inventory
+        let s1 = win_input_step_input(input2, false)
+        assert !s1.toggle_inventory
+    }
+    }
 }

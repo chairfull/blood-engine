@@ -1,7 +1,7 @@
 // Actor memory, gossip, town chronicle, door faces
 // (docs/MEMORY.md). Spine over the quest event bus:
 //
-//   registry   43 event types: salience/decay/valence/flags
+//   registry   46 event types: salience/decay/valence/flags
 //   memory     sparse per actor, cap 64, witnessed or hearsay
 //   gossip     retelling over time, mutation per hop:
 //              confidence falls, valence exaggerates, detail
@@ -25,7 +25,7 @@ pub const GOSSIP_FIRST_DELAY: u64 = 300   // 5 s after seeing
 pub const GOSSIP_RETELL_DELAY: u64 = 900  // 15 s between tells
 pub const GOSSIP_RETRY_DELAY: u64 = 120
 
-// ---- Event type registry (43 types: stealth 15-26, inventory 27-29, memory 30-43) ---------------------------
+// ---- Event type registry (46 types: stealth 15-26, inventory 27-29, memory 30-43, courtship 44-46) ---------------------------
 
 pub struct EventTypeInfo {
     salience: f64   // base, before proximity falloff
@@ -89,6 +89,9 @@ pub fn event_type_info(kind: u64) -> EventTypeInfo {
         41u64 => info(0.90, 0.004, -0.8, true, true, true),
         42u64 => info(0.65, 0.006, 0.7, true, true, true),
         43u64 => info(1.00, 0.002, -0.6, true, true, true),
+        44u64 => info(0.65, 0.006, 0.6, true, true, true),
+        45u64 => info(0.55, 0.008, 0.0, true, true, false),
+        46u64 => info(0.45, 0.010, 0.0, true, false, false),
         _ => info(0.15, 0.010, 0.0, false, false, false),
     }
 }
@@ -140,52 +143,79 @@ pub fn actor_memory_store(mut w: QuestWorld, owner: u64,
     ev: GameEvent, salience: f64, event_id: u64, source: u64,
     hops: u64, confidence: f64, valence: f64,
     event_tick: u64) -> bool {
+    actor_memory_store_scan(mut w, owner, ev, salience,
+        event_id, source, hops, confidence, valence,
+        event_tick, Vec.new<u64>(), false).0
+}
+
+// Store core. With use_indices, `indices` must list every
+// memory index the owner currently has (gossip groups by
+// owner once per step and tracks appends); the scan then
+// touches only that owner's <= MEMORY_CAP memories
+// instead of all memories -- gossip at 1000 persons was
+// 22-54 ms/step on the VM from this scan alone. Without
+// indices it scans everything (witness hook path).
+// Returns (stored, appended index or PAWN_NONE).
+fn actor_memory_store_scan(mut w: QuestWorld, owner: u64,
+    ev: GameEvent, salience: f64, event_id: u64, source: u64,
+    hops: u64, confidence: f64, valence: f64,
+    event_tick: u64, indices: Vec<u64>,
+    use_indices: bool) -> (bool, u64) {
     let sal = clampf(salience, 0.0, 1.0)
-    if sal < 0.02 { return false }
-    for i in 0..w.memories.len() {
-        let m = w.memories[i].clone()
-        if m.owner == owner && m.event_id == event_id {
-            if confidence <= m.confidence
-                && sal <= memory_salience_at(m.clone(), w.tick) {
-                return false
-            }
-            m.name = ev.name.clone()
-            m.place = ev.place.clone()
-            m.tick = w.tick
-            m.salience = std.num.max(sal,
-                memory_salience_at(m.clone(), w.tick))
-            m.source = source
-            m.hops = hops
-            m.confidence = std.num.max(confidence,
-                m.confidence)
-            m.valence = valence
-            m.next_tell = w.tick + GOSSIP_FIRST_DELAY
-            w.memories[i] = m
-            return true
+    if sal < 0.02 { return (false, PAWN_NONE) }
+    // One pass: dedupe hit, owner count, weakest owned.
+    let dupe = w.memories.len()
+    let owned: u64 = 0
+    let weak = w.memories.len()
+    let weak_s: f64 = 1000000.0
+    let scan_n = if use_indices { indices.len() }
+        else { w.memories.len() }
+    for oi in 0..scan_n {
+        let i = if use_indices { indices[oi] } else { oi }
+        if i >= w.memories.len() { continue }
+        let m = w.memories[i]
+        if m.owner != owner { continue }
+        owned = owned + 1u64
+        if m.event_id == event_id && dupe >= w.memories.len() {
+            dupe = i
         }
+        let eff = memory_salience_at(m.clone(), w.tick)
+            * m.confidence
+        if eff < weak_s { weak_s = eff; weak = i }
     }
-    if memory_count_owner(w, owner) >= MEMORY_CAP {
-        let weak: u64 = w.memories.len()
-        let weak_s: f64 = 1000000.0
-        for i in 0..w.memories.len() {
-            if w.memories[i].owner != owner { continue }
-            let s = memory_salience_at(
-                w.memories[i].clone(), w.tick)
-                * w.memories[i].confidence
-            if s < weak_s { weak_s = s; weak = i }
+    if dupe < w.memories.len() {
+        let m = w.memories[dupe].clone()
+        if confidence <= m.confidence
+            && sal <= memory_salience_at(m.clone(), w.tick) {
+            return (false, PAWN_NONE)
         }
+        m.name = ev.name.clone()
+        m.place = ev.place.clone()
+        m.tick = w.tick
+        m.salience = std.num.max(sal,
+            memory_salience_at(m.clone(), w.tick))
+        m.source = source
+        m.hops = hops
+        m.confidence = std.num.max(confidence,
+            m.confidence)
+        m.valence = valence
+        m.next_tell = w.tick + GOSSIP_FIRST_DELAY
+        w.memories[dupe] = m
+        return (true, PAWN_NONE)
+    }
+    if owned >= MEMORY_CAP {
         if weak >= w.memories.len()
             || sal * confidence <= weak_s {
-            return false
+            return (false, PAWN_NONE)
         }
         w.memories[weak] = memory_make(owner, ev, sal,
             event_id, source, hops, confidence, valence,
             event_tick, w.tick)
-        return true
+        return (true, PAWN_NONE)
     }
     w.memories.push(memory_make(owner, ev, sal, event_id,
         source, hops, confidence, valence, event_tick, w.tick))
-    true
+    (true, w.memories.len() - 1u64)
 }
 
 fn memory_make(owner: u64, ev: GameEvent, salience: f64,
@@ -297,23 +327,33 @@ pub fn memory_merge_npc_save(mut w: QuestWorld,
     stored
 }
 
-// Bark from the strongest memory only. No memory -> "" (the
-// caller stays silent; there is no canned fallback line).
-pub fn memory_bark(w: QuestWorld, owner: u64) -> str {
+// Bark from the strongest memory only, attributed to the
+// rememberer with reason BARK_MEMORY. No memory -> an
+// invalid (empty) Bark: the caller stays silent; there
+// is no canned fallback line and no orphan bark.
+pub fn memory_bark_attributed(w: QuestWorld, owner: u64)
+    -> Bark {
     let i = memory_strongest(w, owner)
-    if i >= w.memories.len() { return "" }
+    if i >= w.memories.len() {
+        return bark_new(PAWN_NONE, BARK_REASON_NONE, "")
+    }
     let m = w.memories[i].clone()
     let what = if m.name != "" { m.name.clone() }
         else { event_kind_name(m.kind) }
     let where = if m.place != "" { " at ${m.place}" }
         else { "" }
-    if m.hops == 0u64 {
+    let line = if m.hops == 0u64 {
         "I saw ${event_kind_name(m.kind)}: ${what}${where}."
     } else if m.confidence >= 0.55 {
         "Heard about ${event_kind_name(m.kind)}: ${what}${where}."
     } else {
         "Maybe ${event_kind_name(m.kind)}: ${what}?"
     }
+    bark_new(owner, BARK_MEMORY, line)
+}
+
+pub fn memory_bark(w: QuestWorld, owner: u64) -> str {
+    memory_bark_attributed(w, owner).line
 }
 
 // ---- Gossip propagation with mutation -------------------------
@@ -336,12 +376,76 @@ fn gossip_seed(event_id: u64, teller: u64, listener: u64,
 
 pub fn memory_gossip_step(mut w: QuestWorld,
     contacts: Vec<Witness>) -> u64 {
+    // Index once per step (soak lane): memories grouped
+    // by owner (counting sort, stable in index order so
+    // strongest-pick ties match the old full scan) and
+    // contacts in a 4 m spatial hash. The old step was
+    // O(tellers x memories + tellers x contacts) plus a
+    // contacts clone per teller. Snapshot indices stay
+    // valid through the step: memories stored mid-step
+    // have next_tell in the future (ineligible), and a
+    // replaced slot fails the owner check below.
+    let max_owner: u64 = 0
+    for m in w.memories {
+        if m.owner != PAWN_NONE && m.owner > max_owner {
+            max_owner = m.owner
+        }
+    }
+    let grouped = max_owner
+        <= w.memories.len() * 4u64 + 4096u64
+    let starts = Vec.new<u64>()
+    let order = Vec.new<u64>()
+    if grouped {
+        for _i in 0..max_owner + 2u64 { starts.push(0u64) }
+        for m in w.memories {
+            if m.owner <= max_owner {
+                starts[m.owner + 1u64]
+                    = starts[m.owner + 1u64] + 1u64
+            }
+        }
+        for i in 1u64..starts.len() {
+            starts[i] = starts[i] + starts[i - 1u64]
+        }
+        for _i in 0..w.memories.len() { order.push(0u64) }
+        let cursor = starts.clone()
+        for i in 0..w.memories.len() {
+            let owner = w.memories[i].owner
+            if owner <= max_owner {
+                order[cursor[owner]] = i
+                cursor[owner] = cursor[owner] + 1u64
+            }
+        }
+    }
+    let packed = Vec.new<u64>()
+    for i in 0..contacts.len() {
+        let cx = clampf(
+            (contacts[i].pos.x / 4.0).floor() + 524288.0,
+            0.0, 1048575.0).to_u64()
+        let cz = clampf(
+            (contacts[i].pos.z / 4.0).floor() + 524288.0,
+            0.0, 1048575.0).to_u64()
+        packed.push((cx << 40u64) | (cz << 20u64) | i)
+    }
+    packed.sort_by_key(|x: u64| -> u64 { x })
+    // Memories appended mid-step, per owner, so the
+    // listener-indexed store scan stays complete.
+    let appended_owner = Vec.new<u64>()
+    let appended_idx = Vec.new<u64>()
     let told: u64 = 0
-    for teller in contacts.clone() {
+    for teller in contacts {
         // Strongest eligible memory of this teller.
         let pick: u64 = w.memories.len()
         let pick_s: f64 = 0.0
-        for i in 0..w.memories.len() {
+        let scan_from: u64 = 0
+        let scan_to = w.memories.len()
+        if grouped && teller.owner <= max_owner {
+            scan_from = starts[teller.owner]
+            scan_to = starts[teller.owner + 1u64]
+        }
+        for oi in scan_from..scan_to {
+            let i = if grouped && teller.owner <= max_owner {
+                order[oi] } else { oi }
+            if i >= w.memories.len() { continue }
             let m = w.memories[i].clone()
             if m.owner != teller.owner { continue }
             if m.hops >= GOSSIP_MAX_HOPS { continue }
@@ -357,16 +461,71 @@ pub fn memory_gossip_step(mut w: QuestWorld,
         if pick >= w.memories.len() { continue }
         let m = w.memories[pick].clone()
         // Nearest listener: not self, not the remembered
-        // actor, inside talk radius.
+        // actor, inside talk radius. Spatial candidates
+        // when radius fits the hash; ties keep the old
+        // first-in-contacts winner.
         let listener: u64 = PAWN_NONE
+        let listener_idx = contacts.len()
         let listener_d: f64 = 1000000.0
-        for c in contacts.clone() {
-            if c.owner == teller.owner { continue }
-            if c.owner == m.who { continue }
-            let d = vlen(vsub(c.pos, teller.pos))
-            if d <= teller.radius && d < listener_d {
-                listener_d = d
-                listener = c.owner
+        if teller.radius >= 0.0 && teller.radius <= 12.0 {
+            let ring = (teller.radius / 4.0).ceil().to_i64()
+            let ccx = clampf(
+                (teller.pos.x / 4.0).floor() + 524288.0,
+                0.0, 1048575.0).to_i64()
+            let ccz = clampf(
+                (teller.pos.z / 4.0).floor() + 524288.0,
+                0.0, 1048575.0).to_i64()
+            for dcx in 0..(ring * 2i64 + 1i64).to_u64() {
+                for dcz in 0..(ring * 2i64 + 1i64).to_u64() {
+                    let gx = ccx + dcx.to_i64() - ring
+                    let gz = ccz + dcz.to_i64() - ring
+                    if gx < 0i64 || gz < 0i64
+                        || gx > 1048575i64
+                        || gz > 1048575i64 { continue }
+                    let prefix = (gx.to_u64() << 40u64)
+                        | (gz.to_u64() << 20u64)
+                    let lo: u64 = 0
+                    let hi = packed.len()
+                    while lo < hi {
+                        let mid = (lo + hi) / 2u64
+                        if packed[mid] < prefix {
+                            lo = mid + 1u64
+                        } else { hi = mid }
+                    }
+                    let k = lo
+                    while k < packed.len()
+                        && (packed[k] >> 20u64)
+                            == (prefix >> 20u64) {
+                        let ci = packed[k] & 1048575u64
+                        let c = contacts[ci]
+                        if c.owner != teller.owner
+                            && c.owner != m.who {
+                            let d = vlen(vsub(c.pos,
+                                teller.pos))
+                            if d <= teller.radius
+                                && (d < listener_d
+                                    || (d == listener_d
+                                        && ci < listener_idx)) {
+                                listener_d = d
+                                listener = c.owner
+                                listener_idx = ci
+                            }
+                        }
+                        k = k + 1u64
+                    }
+                }
+            }
+        } else {
+            for ci in 0..contacts.len() {
+                let c = contacts[ci]
+                if c.owner == teller.owner { continue }
+                if c.owner == m.who { continue }
+                let d = vlen(vsub(c.pos, teller.pos))
+                if d <= teller.radius && d < listener_d {
+                    listener_d = d
+                    listener = c.owner
+                    listener_idx = ci
+                }
             }
         }
         if listener == PAWN_NONE {
@@ -394,9 +553,28 @@ pub fn memory_gossip_step(mut w: QuestWorld,
             kind: m.kind, name: name, actor: m.who,
             target: PAWN_NONE, place: place, pos: m.pos,
             tick: w.tick, value: 0.0 }
-        let stored = actor_memory_store(mut w, listener, ev,
+        // Listener's own indices only: snapshot group
+        // plus mid-step appends for this listener.
+        let lindices = Vec.new<u64>()
+        if grouped && listener <= max_owner {
+            for oi in starts[listener]
+                ..starts[listener + 1u64] {
+                lindices.push(order[oi])
+            }
+        }
+        for ai in 0..appended_owner.len() {
+            if appended_owner[ai] == listener {
+                lindices.push(appended_idx[ai])
+            }
+        }
+        let (stored, appended) = actor_memory_store_scan(
+            mut w, listener, ev,
             sal, m.event_id, teller.owner, m.hops + 1u64,
-            conf, valence, m.event_tick)
+            conf, valence, m.event_tick, lindices, grouped)
+        if appended != PAWN_NONE {
+            appended_owner.push(listener)
+            appended_idx.push(appended)
+        }
         let mm = w.memories[pick].clone()
         mm.next_tell = w.tick + GOSSIP_RETELL_DELAY
         w.memories[pick] = mm
@@ -690,10 +868,15 @@ fn mural_raster_quad(mut f: Frame, q: UiQuad, ox: f64,
 
 // ---- Door registry + face grammar -----------------------------
 // Face = household identity x status tier, readable at a
-// glance: colour band + knocker shape + panel pattern name
-// the household (exact below 192 households), material +
-// lintel pips name the status (0..5). Same household, rising
-// status: colour/knocker stay, material/pips change.
+// glance: colour band + knocker shape + panel pattern
+// count name the household exactly (pattern is a count,
+// drawn modulo 4 panel styles), material + lintel pips
+// name the status (0..5 here; household status is the
+// 0..3 subset, see hh_door_layers). Same household,
+// rising status: identity stays, material/pips change.
+// Wreath is live household state, never derived from the
+// id: door_face alone leaves it false, door_face_wreath
+// and the household sync supply the real value.
 
 pub const DOOR_STATUS_MAX: u64 = 5
 
@@ -739,7 +922,8 @@ pub fn door_register(mut reg: DoorRegistry, name: str,
         household: household, status: st, pos: pos })
 }
 
-pub fn door_face(household: u64, status: u64) -> DoorFace {
+pub fn door_face_wreath(household: u64, status: u64,
+    wreath: bool) -> DoorFace {
     let st = std.num.min(status, DOOR_STATUS_MAX)
     let colour = household % 8u64
     let r: f64 = 0.30
@@ -760,15 +944,19 @@ pub fn door_face(household: u64, status: u64) -> DoorFace {
     DoorFace {
         household: household, status: st, material: st,
         colour: colour, knocker: (household / 8u64) % 6u64,
-        pattern: (household / 48u64) % 4u64, pips: st,
-        wreath: household % 3u64 == 0u64,
+        pattern: household / 48u64, pips: st,
+        wreath: wreath,
         r: clampf(r * lift, 0.0, 1.0),
         g: clampf(g * lift, 0.0, 1.0),
         b: clampf(b * lift, 0.0, 1.0) }
 }
 
-// Read a face back: (household, status). Household exact for
-// ids < 192 (colour 8 x knocker 6 x pattern 4); status exact.
+pub fn door_face(household: u64, status: u64) -> DoorFace {
+    door_face_wreath(household, status, false)
+}
+
+// Read a face back: (household, status), exact for every
+// household id (colour 8 x knocker 6 x pattern count).
 pub fn door_face_decode(face: DoorFace) -> (u64, u64) {
     (face.pattern * 48u64 + face.knocker * 8u64
         + face.colour, face.pips)
@@ -855,7 +1043,7 @@ pub fn memory_self_test() -> (u64, u64, str) {
     let failed: u64 = 0
     let log = ""
 
-    // Registry: 43 types, all named, roundtrip names.
+    // Registry: 46 types, all named, roundtrip names.
     let named: u64 = 0
     for kind in 1u64..EV_KIND_COUNT + 1u64 {
         if event_kind_from_name(event_kind_name(kind))
@@ -864,8 +1052,8 @@ pub fn memory_self_test() -> (u64, u64, str) {
         }
     }
     mem_check(mut passed, mut failed, mut log,
-        "registry 43 types named+roundtrip (${named})",
-        named == 43u64 && EV_KIND_COUNT == 44u64)
+        "registry 46 types named+roundtrip (${named})",
+        named == 46u64 && EV_KIND_COUNT == 47u64)
 
     // Witnessed store + chronicle append via the bus.
     let w = quest_world_new()
@@ -1022,6 +1210,16 @@ test "memory cap mutation opinion append-only" {
 }
 
 test "door face decode sweep" {
+    // Identity exact past the old 192 cap too.
+    for household in [0u64, 191u64, 192u64, 500u64,
+        4097u64] {
+        let (hh, st) = door_face_decode(
+            door_face(household, 3u64))
+        assert hh == household && st == 3u64
+    }
+    // Wreath is state, not id arithmetic.
+    assert !door_face(3u64, 1u64).wreath
+    assert door_face_wreath(3u64, 1u64, true).wreath
     for household in 0u64..192u64 {
         for status in 0u64..6u64 {
             let (hh, st) = door_face_decode(
@@ -1147,4 +1345,19 @@ test "memory opinion recompute after load" {
     // (+0.4 x ~0.8): net strongly negative, deterministic.
     assert opinions[0u64] < -20.0
     assert opinions[0u64] == opinions[1u64]
+}
+
+test "memory bark attributed to rememberer" {
+    let w = quest_world_new()
+    w.player_actor = 1u64
+    w.witnesses.push(Witness { owner: 2u64,
+        pos: v3(2.0, 0.0, 0.0), radius: 30.0 })
+    // No memory: invalid bark, silence -- no orphan.
+    assert !bark_valid(memory_bark_attributed(w, 2u64))
+    quest_publish(mut w, event_new(EV_HELP, 1u64, "cart",
+        "pad", v3(0.0, 0.0, 0.0), 0u64))
+    let b = memory_bark_attributed(w, 2u64)
+    assert bark_valid(b) && b.source == 2u64
+    assert b.reason == BARK_MEMORY && b.line != ""
+    assert memory_bark(w, 2u64) == b.line
 }

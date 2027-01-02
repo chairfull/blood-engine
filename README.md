@@ -67,11 +67,18 @@ Inventory: item registry, per-pawn carry (NPCs included),
 pickup/drop/give, hotbar 1-5, consumable/tool use, weight
 cap, ownership/steal events on the quest bus, save lines
 (`inv-test`; docs/INVENTORY.md).
-Household: door-face grammar (paint/bands/studs/knocker/
-wreath/lamp/bar/threshold), rota snow-clearing as visible
-work, courting by deeds with family veto, fixed-order
-sleep reckoning (`household-test`, `shot-household`;
-docs/HOUSEHOLD.md).
+Household: door layers (unique identity/status paint/
+lock/knock/enter previews consistent), rota snow-
+clearing as visible work, courting by deeds with family
+veto, rival traces + search pairs (peripheral witnesses
+included), per-person gift likes/dislikes discoverable
+by dialogue, attributed barks (source + reason, no
+orphans), fixed-order sleep reckoning
+(`household-test`, `shot-household`; docs/HOUSEHOLD.md).
+Soak: seeded town through 30/100 sleep reckonings
+(household+NPC+memory distributions, bounded/no-NaN
+asserts) + tick scale at 50/200/500/1000 persons
+(`soak`; docs/SOAK.md).
 Interiors: portal-room demo house in play — shell with door/
 windows, furnished living/kitchen/bedroom, seamless enter,
 interior lamps, portal occlusion culling, resident NPC home
@@ -82,6 +89,12 @@ froxel assignment), day/night sun cycle, sky-probe ambient
 (`bench-lights`, `play --lights N --time H`); see
 `docs/LIGHTING.md`.
 
+Murals: seeded procedural wall-mural candidates for
+household/town walls (status/story motifs, figure row,
+story ticks), pick-by-eye gallery (`mural-list`,
+`shot-mural`; docs/MURAL.md). Counterweight pulley/platform
+is a labelled STUB prototype (`counterweight-test`,
+`shot-counterweight`; docs/COUNTERWEIGHT.md).
 Editor: stamp edit verbs, `play --watch` hot reload,
 `shot-diff` QA gate, `inspect` scene JSON
 (docs/EDITOR.md).

@@ -20,8 +20,15 @@ bloom. `play --volumetric off|low|med` (default low),
    same LTC-approx closest point as the surface),
    sky ambient. Temporal: last frame's inject grid is
    reprojected into this frame's froxels and blended
-   (0.80 low / 0.85 med), with per-frame jitter so
-   accumulation resolves slice banding.
+   (0.87 low / 0.90 med, history clamped to a band
+   around current). Jitter is a static per-froxel hash
+   (no time term): the old golden-ratio time jitter
+   sawtoothed ~4 Hz through the steep near-lamp
+   gradient -- lamp shimmer, worse closer. Lamp
+   attenuation is prefiltered by froxel cell footprint
+   for the same reason; cluster assignment carries a
+   +1 m margin (shaders cull exact) so cached lists
+   can't pop a lamp at a tile/slice edge.
 2. **Integrate** (compute, 1 thread/column):
    front-to-back inscatter + transmittance over
    exponential depth slices, 0.5–128 m.

@@ -1,7 +1,8 @@
 # Bake open test character via MPFB2 + CC0 system assets.
 # Usage: blender --background --python make_mpfb_character.py -- \
 #   <mpfb2.zip> <system_assets_dir> <male|female> <out.glb>
-# Output GLB: body (skin texture), eyes, hair, 3 outfit suits +
+# Output GLB: body (skin texture), eyes, eyebrows,
+# eyelashes, hair, 3 outfit suits +
 # shoes as separate skinned meshes, materials named outfit0/1/2
 # (engine discards non-active outfit), 53-bone game_engine rig,
 # procedural walk clip. CC0 provenance: docs/CHARACTERS.md.
@@ -37,11 +38,27 @@ def add(path, name, asset_type="Clothes"):
     obj.name = name
     return obj
 
-add(os.path.join(assets, "eyes/low-poly/low-poly.mhclo"),
-    "eyes", "Eyes")
+def add_named(path, name, asset_type, mat_name):
+    obj = add(path, name, asset_type)
+    # Material names are the engine's classification
+    # contract (looks.blood mat_kind): MPFB defaults like
+    # "body.low-poly" carry no eye/hair/brow/lash signal.
+    for slot in obj.material_slots:
+        if slot.material:
+            slot.material.name = mat_name
+    return obj
+
+add_named(os.path.join(assets, "eyes/low-poly/low-poly.mhclo"),
+    "eyes", "Eyes", "eyes")
+add_named(os.path.join(
+    assets, "eyebrows/eyebrow001/eyebrow001.mhclo"),
+    "eyebrows", "Eyebrows", "eyebrows")
+add_named(os.path.join(
+    assets, "eyelashes/eyelashes01/eyelashes01.mhclo"),
+    "eyelashes", "Eyelashes", "eyelashes")
 hair = "short01" if male else "bob01"
-add(os.path.join(assets, "hair", hair, hair + ".mhclo"),
-    "hair", "Hair")
+add_named(os.path.join(assets, "hair", hair, hair + ".mhclo"),
+    "hair", "Hair", "hair")
 suits = (["male_casualsuit01", "male_casualsuit02",
           "male_elegantsuit01"] if male else
          ["female_casualsuit01", "female_casualsuit02",

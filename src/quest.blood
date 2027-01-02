@@ -72,7 +72,12 @@ pub const EV_DEPARTURE: u64 = 40
 pub const EV_DOOR_FORCED: u64 = 41
 pub const EV_CELEBRATION: u64 = 42
 pub const EV_DEATH: u64 = 43
-pub const EV_KIND_COUNT: u64 = 44
+// Courtship/rivalry (src/household.blood traces + search
+// pairs publish here so witnesses/gossip/quests see them).
+pub const EV_COURT_GIFT: u64 = 44
+pub const EV_RIVAL_TRACE: u64 = 45
+pub const EV_SEARCH_PAIR: u64 = 46
+pub const EV_KIND_COUNT: u64 = 47
 
 pub fn event_kind_name(kind: u64) -> str {
     match kind {
@@ -100,6 +105,9 @@ pub fn event_kind_name(kind: u64) -> str {
         38u64 => "lie", 39u64 => "arrival",
         40u64 => "departure", 41u64 => "door_forced",
         42u64 => "celebration", 43u64 => "death",
+        44u64 => "court_gift",
+        45u64 => "rival_trace",
+        46u64 => "search_pair",
         _ => "none",
     }
 }
@@ -150,6 +158,9 @@ pub fn event_kind_from_name(name: str) -> u64 {
     else if name == "door_forced" { EV_DOOR_FORCED }
     else if name == "celebration" { EV_CELEBRATION }
     else if name == "death" { EV_DEATH }
+    else if name == "court_gift" { EV_COURT_GIFT }
+    else if name == "rival_trace" { EV_RIVAL_TRACE }
+    else if name == "search_pair" { EV_SEARCH_PAIR }
     else { EV_NONE }
 }
 
@@ -239,6 +250,10 @@ pub struct Effect {
     place: str    // spawn/schedule place
     value: f64    // set value / schedule hour
     tick: u64
+    source: u64   // bark speaker pawn id (PAWN_NONE =
+                  // cast from the triggering event,
+                  // BARK_SOURCE_PLAYER = player_actor)
+    reason: u64   // bark BARK_* (NONE = cast likewise)
 }
 
 pub fn effect_kind_name(kind: u64) -> str {
@@ -383,7 +398,11 @@ pub struct QuestWorld {
     inside: Vec<Inside>
     errors: Vec<str>
     last_bark: str
+    last_bark_tick: u64
     barks: u64
+    last_bark_source: u64 // speaker pawn id, PAWN_NONE none
+    last_bark_reason: u64 // BARK_*
+    orphan_barks: u64 // dropped unattributed bark effects
 }
 
 pub fn quest_world_new() -> QuestWorld {
@@ -401,7 +420,10 @@ pub fn quest_world_new() -> QuestWorld {
         chronicle: Vec.new<ChronicleEntry>(),
         next_event_id: 1u64, gossip_told: 0u64,
         inside: Vec.new<Inside>(), errors: Vec.new<str>(),
-        last_bark: "", barks: 0u64 }
+        last_bark: "", last_bark_tick: 0u64, barks: 0u64,
+        last_bark_source: PAWN_NONE,
+        last_bark_reason: BARK_REASON_NONE,
+        orphan_barks: 0u64 }
 }
 
 // ---- Flags -----------------------------------------------------
@@ -471,8 +493,30 @@ fn quest_drain(mut w: QuestWorld) {
     }
 }
 
+// Pending deliveries are host-drained like effects
+// (quest_drain_deliveries). Undrained, they are capped:
+// at DELIVERIES_CAP the oldest half drops, so a host
+// that never drains cannot grow this without bound
+// (soak lane: play registers 3 subscribers and, before
+// this, nothing ever removed a delivery).
+pub const DELIVERIES_CAP: u64 = 8192
+
+pub fn quest_drain_deliveries(mut w: QuestWorld)
+    -> Vec<Delivery> {
+    let out = w.deliveries.clone()
+    w.deliveries = Vec.new<Delivery>()
+    out
+}
+
 fn quest_dispatch(mut w: QuestWorld, ev: GameEvent) {
     w.events.push(ev.clone())
+    if w.deliveries.len() >= DELIVERIES_CAP {
+        let kept = Vec.new<Delivery>()
+        for i in DELIVERIES_CAP / 2u64..w.deliveries.len() {
+            kept.push(w.deliveries[i])
+        }
+        w.deliveries = kept
+    }
     for s in w.subs {
         if s.kind_mask == 0u64
             || (s.kind_mask & (1u64 << ev.kind)) != 0u64 {
@@ -545,7 +589,14 @@ fn pred_passive_ok(w: QuestWorld, pred: Predicate) -> bool {
 
 // ---- Effects ---------------------------------------------------
 
-fn quest_apply_effect(mut w: QuestWorld, fx: Effect) {
+// Bark casting: an authored `by <id|player> reason <name>`
+// wins; otherwise the bark is cast to the actor of the
+// event that fired the stage/storylet, with the firing
+// reason. A bark that still has no source or no reason
+// is an orphan: dropped, counted, never queued for the
+// host to pin on an arbitrary NPC.
+fn quest_apply_effect_ctx(mut w: QuestWorld, fx: Effect,
+    hint_source: u64, hint_reason: u64) {
     let e = fx.clone()
     e.tick = w.tick
     if e.kind == FX_UNLOCK || e.kind == FX_SET {
@@ -553,17 +604,53 @@ fn quest_apply_effect(mut w: QuestWorld, fx: Effect) {
     } else if e.kind == FX_LOCK {
         quest_flag_set(mut w, e.name, 0.0)
     } else if e.kind == FX_BARK {
+        if e.source == BARK_SOURCE_PLAYER {
+            e.source = w.player_actor
+        } else if e.source == PAWN_NONE {
+            e.source = hint_source
+        }
+        if e.reason == BARK_REASON_NONE {
+            e.reason = hint_reason
+        }
+        if e.source == PAWN_NONE
+            || e.source == BARK_SOURCE_PLAYER
+            || e.reason == BARK_REASON_NONE
+            || e.text == "" {
+            w.orphan_barks = w.orphan_barks + 1u64
+            return
+        }
         w.last_bark = e.text.clone()
+        w.last_bark_tick = w.tick
+        w.last_bark_source = e.source
+        w.last_bark_reason = e.reason
         w.barks = w.barks + 1u64
     }
     w.effects.push(e)
     w.effects_done = w.effects_done + 1u64
 }
 
-fn quest_apply_effects(mut w: QuestWorld, effects: Vec<Effect>) {
+fn quest_apply_effect(mut w: QuestWorld, fx: Effect) {
+    quest_apply_effect_ctx(mut w, fx, PAWN_NONE,
+        BARK_REASON_NONE)
+}
+
+fn quest_apply_effects_ctx(mut w: QuestWorld,
+    effects: Vec<Effect>, hint_source: u64,
+    hint_reason: u64) {
     for fx in effects {
-        quest_apply_effect(mut w, fx.clone())
+        quest_apply_effect_ctx(mut w, fx.clone(),
+            hint_source, hint_reason)
     }
+}
+
+fn quest_apply_effects(mut w: QuestWorld, effects: Vec<Effect>) {
+    quest_apply_effects_ctx(mut w, effects, PAWN_NONE,
+        BARK_REASON_NONE)
+}
+
+pub fn quest_last_bark(w: QuestWorld) -> Bark {
+    bark_new(w.last_bark_source, w.last_bark_reason,
+        w.last_bark)
 }
 
 // Host side: take pending effects (bark/spawn/schedule/...).
@@ -621,7 +708,8 @@ pub fn quest_done_count(w: QuestWorld) -> u64 {
 
 // Advance one quest past its current stage: completion
 // effects fire, quest_stage/quest_done events enqueue.
-fn quest_advance(mut w: QuestWorld, si: u64) {
+fn quest_advance(mut w: QuestWorld, si: u64,
+    bark_source: u64) {
     let def = w.quests[w.states[si].quest].clone()
     let stage = w.states[si].stage
     if stage >= def.stages.len() { return }
@@ -630,7 +718,8 @@ fn quest_advance(mut w: QuestWorld, si: u64) {
     w.states[si].count = 0u64
     w.states[si].transitions
         = w.states[si].transitions + 1u64
-    quest_apply_effects(mut w, effects)
+    quest_apply_effects_ctx(mut w, effects, bark_source,
+        BARK_QUEST_STAGE)
     if w.states[si].stage >= def.stages.len() {
         w.states[si].done = true
         w.states[si].active = false
@@ -658,7 +747,7 @@ fn quest_event_quests(mut w: QuestWorld, ev: GameEvent) {
         if pred_event_ok(w, pred, ev.clone()) {
             w.states[si].count = w.states[si].count + 1u64
             if w.states[si].count >= pred.count {
-                quest_advance(mut w, si)
+                quest_advance(mut w, si, ev.actor)
             }
         }
     }
@@ -680,7 +769,7 @@ fn quest_eval_passive(mut w: QuestWorld) {
             if stage >= def.stages.len() { continue }
             if pred_passive_ok(w,
                 def.stages[stage].pred.clone()) {
-                quest_advance(mut w, si)
+                quest_advance(mut w, si, w.player_actor)
                 moved = true
             }
         }
@@ -723,7 +812,8 @@ fn quest_event_storylets(mut w: QuestWorld, ev: GameEvent) {
     w.storylets[best].fired = s.fired + 1u64
     w.storylets[best].last_tick = w.tick
     w.storylets[best].has_fired = true
-    quest_apply_effects(mut w, s.effects.clone())
+    quest_apply_effects_ctx(mut w, s.effects.clone(),
+        ev.actor, BARK_STORYLET)
     quest_enqueue(mut w, event_new(EV_STORYLET, ev.actor,
         s.id, ev.place, ev.pos, w.tick))
 }
@@ -1044,28 +1134,21 @@ pub fn quest_tracker_ui_at(w: QuestWorld, font: UiFont,
     from: V3, has_from: bool) -> Vec<UiPlaced> {
     let out = Vec.new<UiPlaced>()
     let lines = quest_tracker_lines(w)
-    if has_from {
-        for item in w.items {
-            if item.taken { continue }
-            let dx = item.pos.x - from.x
-            let dz = item.pos.z - from.z
-            let d = (dx * dx + dz * dz).sqrt()
-            lines.push("! ${item.name} ${ui_fmt_fixed(d, 0u64)} m")
-            break
-        }
-    }
+    // Item distance lives on the world marker only; repeating it
+    // here was the same text twice (docs/TEXT.md).
+    let _ = from
+    let _ = has_from
     if lines.is_empty() { return out }
     let kids = Vec.new<UiNode>()
-    let head = ui_label("QUESTS", 15.0)
-    head.r = 1.0; head.g = 0.85; head.b = 0.55
-    head.weight = 1.2
-    kids.push(head)
     for line in lines {
         let lbl = ui_label(line, 15.0)
         lbl.r = 0.92; lbl.g = 0.94; lbl.b = 0.96
         kids.push(lbl)
     }
-    if w.last_bark != "" {
+    // Bark fades after 5 s like the nameplate copy; it used to
+    // sit in the tracker forever.
+    if w.last_bark != ""
+        && w.tick < w.last_bark_tick + 300u64 {
         let bark = ui_label(w.last_bark, 14.0)
         bark.r = 1.0; bark.g = 0.88; bark.b = 0.60
         kids.push(bark)
@@ -1208,11 +1291,31 @@ fn parse_effects(words: Vec<str>, at: u64)
         let verb = words[i]
         i = i + 1u64
         let fx = Effect { kind: FX_BARK, text: "", name: "",
-            place: "", value: 0.0, tick: 0u64 }
+            place: "", value: 0.0, tick: 0u64,
+            source: PAWN_NONE, reason: BARK_REASON_NONE }
         if verb == "bark" {
             fx.kind = FX_BARK
             if i < words.len() {
                 fx.text = words[i].clone(); i = i + 1u64
+            }
+            // Optional attribution: by <id|player>
+            // reason <name>, either order. Omitted = cast
+            // from the triggering event at apply time.
+            while i + 1u64 < words.len()
+                && words[i] != "do" {
+                if words[i] == "by" {
+                    fx.source = if words[i + 1u64]
+                        == "player" {
+                        BARK_SOURCE_PLAYER
+                    } else {
+                        parse_u64(words[i + 1u64])
+                    }
+                    i = i + 2u64
+                } else if words[i] == "reason" {
+                    fx.reason = bark_reason_from_name(
+                        words[i + 1u64])
+                    i = i + 2u64
+                } else { break }
             }
         } else if verb == "spawn" {
             fx.kind = FX_SPAWN
@@ -2202,4 +2305,53 @@ test "playable loop 10-minute town talk quest gossip sleep save" {
     let (passed, failed, _log) = playable_loop_replay()
     assert failed == 0u64
     assert passed >= 7u64
+}
+
+test "quest bark attribution cast explicit orphan" {
+    // Implicit cast: stage bark spoken by the actor of
+    // the event that completed the stage.
+    let w = quest_doc_parse(
+        "flag gate 0\nquest q autostart title \"Q\"\nstage a objective \"greet\" when npc_greeted do bark \"open\"\n",
+        Vec.new<Anchor>())
+    w.player_actor = 1u64
+    quest_publish(mut w, event_new(EV_NPC_GREETED, 7u64,
+        "", "", v3(0.0, 0.0, 0.0), 0u64))
+    assert w.last_bark == "open"
+    assert w.last_bark_source == 7u64
+    assert w.last_bark_reason == BARK_QUEST_STAGE
+    assert bark_valid(quest_last_bark(w))
+    let fx = quest_drain_effects(mut w)
+    assert fx.len() == 1u64 && fx[0u64].source == 7u64
+    assert fx[0u64].reason == BARK_QUEST_STAGE
+    // Explicit by/reason wins over the triggering actor;
+    // by player resolves to player_actor.
+    let w2 = quest_doc_parse(
+        "quest q autostart title \"Q\"\nstage a objective \"x\" when custom name=go do bark \"mine\" by player reason dialogue do bark \"hers\" by 9 reason memory\n",
+        Vec.new<Anchor>())
+    w2.player_actor = 3u64
+    quest_publish(mut w2, event_new(EV_CUSTOM, 7u64,
+        "go", "", v3(0.0, 0.0, 0.0), 0u64))
+    let fx2 = quest_drain_effects(mut w2)
+    assert fx2.len() == 2u64
+    assert fx2[0u64].source == 3u64
+    assert fx2[0u64].reason == BARK_DIALOGUE
+    assert fx2[1u64].source == 9u64
+    assert fx2[1u64].reason == BARK_MEMORY
+    // Orphan: passive stage, no player actor to cast to.
+    // Dropped and counted, never queued or shown.
+    let w3 = quest_doc_parse(
+        "flag mood 1\nquest q autostart title \"Q\"\nstage a objective \"x\" when flag mood do bark \"nobody\"\n",
+        Vec.new<Anchor>())
+    quest_tick(mut w3)
+    assert w3.orphan_barks == 1u64
+    assert w3.barks == 0u64 && w3.last_bark == ""
+    assert quest_drain_effects(mut w3).is_empty()
+    // Storylet bark cast to the triggering actor.
+    let w4 = quest_doc_parse(
+        "storylet s salience 0.5 cooldown 0 when look_at target=sign do bark \"seen\"\n",
+        Vec.new<Anchor>())
+    quest_publish(mut w4, event_new(EV_LOOK_AT, 5u64,
+        "sign", "", v3(0.0, 0.0, 0.0), 0u64))
+    assert w4.last_bark_source == 5u64
+    assert w4.last_bark_reason == BARK_STORYLET
 }

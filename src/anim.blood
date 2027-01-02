@@ -1073,23 +1073,25 @@ fn anim_loco_clips_derived(source: Vec<GltfChannel>,
         w_pos.push(end.x); w_pos.push(end.y)
         w_pos.push(end.z)
     }
-    clips.push(anim_clip_build("walk",
+    clips.push(anim_clip_stride_match(anim_clip_build("walk",
         anim_channels_clone(source), dur,
         ANIM_WALK_SPEED, walk_stride, 0u64, 0.0,
-        ANIM_WALK_SPEED, w_times, w_pos, w_in_pose, n))
+        ANIM_WALK_SPEED, w_times, w_pos, w_in_pose, n),
+        rig, scale))
     // Run: faster cycle, boosted amplitude.
     let run_dur = dur * 0.62
     let run_stride = ANIM_RUN_SPEED * run_dur / scale
     let run_end = vadd(rest_root,
         vscale(rig.forward, run_stride))
-    clips.push(anim_clip_build("run",
+    clips.push(anim_clip_stride_match(anim_clip_build("run",
         anim_channels_timescale(
             anim_channels_amplitude(source, 1.22),
             0.62),
         run_dur, ANIM_RUN_SPEED, run_stride, 0u64, 0.0,
         ANIM_RUN_SPEED, [0.0f64, run_dur],
         [rest_root.x, rest_root.y, rest_root.z,
-         run_end.x, run_end.y, run_end.z], false, n))
+         run_end.x, run_end.y, run_end.z], false, n),
+        rig, scale))
     // Strafe: same leg cycle, lateral root track; the body
     // facing vs velocity split is what reads as strafing.
     for side in 0..2u64 {
@@ -1216,7 +1218,9 @@ fn anim_authored_clip(model: GltfModel, rig: AnimRig,
     let clip = anim_clip_build(name, channels.clone(),
         dur, node_speed, stride, phase_mode, node_x, node_y,
         root_times, root_pos, authored_root, rig.n)
-    if !ground_feet || !rig.valid { return clip }
+    if !ground_feet || !rig.valid {
+        return anim_clip_stride_match(clip, rig, scale)
+    }
     // Sit/drive origin contract: ground under the seat,
     // feet on the floor. Some authored sit clips are
     // seat-origin (ankles below zero); shift the root
@@ -1230,7 +1234,9 @@ fn anim_authored_clip(model: GltfModel, rig: AnimRig,
     let rest_min = std.num.min(rig.rest_pos[rig.ankle_l].y,
         rig.rest_pos[rig.ankle_r].y)
     let offset = rest_min - ankle_min
-    if offset.abs() <= rig.height * 0.08 { return clip }
+    if offset.abs() <= rig.height * 0.08 {
+        return anim_clip_stride_match(clip, rig, scale)
+    }
     let shift = clampf(offset, -rig.height * 0.6,
         rig.height * 0.6)
     let found = false
@@ -1253,10 +1259,10 @@ fn anim_authored_clip(model: GltfModel, rig: AnimRig,
                 rt.x, rt.y + shift, rt.z],
             comps: 3u64 })
     }
-    anim_clip_build(name, channels, dur, node_speed,
-        stride, phase_mode, node_x, node_y,
+    anim_clip_stride_match(anim_clip_build(name, channels,
+        dur, node_speed, stride, phase_mode, node_x, node_y,
         clip.root_times.clone(), clip.root_pos.clone(),
-        authored_root, rig.n)
+        authored_root, rig.n), rig, scale)
 }
 
 // Locomotion set: authored clips where the bake has them,
@@ -2255,6 +2261,58 @@ pub fn anim_layer_look(rig: AnimRig, pose: AnimPose,
     layer
 }
 
+// Turn/accel lean additive layer: roll into the turn
+// (roll > 0 = body top toward model right) plus forward
+// pitch lean (pitch > 0 = top toward model forward),
+// distributed hips/spine/neck/head so legs stay planted
+// and foot IK (applied after) still owns the ankles.
+// World delta converted to local per node, like look.
+pub fn anim_layer_lean(rig: AnimRig, pose: AnimPose,
+    roll: f64, pitch: f64) -> AnimLayer {
+    let layer = anim_layer_new(rig.n, 1.0)
+    if !rig.valid { return layer }
+    let r = clampf(roll, -0.25, 0.25)
+    let p = clampf(pitch, -0.15, 0.18)
+    if r.abs() < 0.0005 && p.abs() < 0.0005 {
+        return layer
+    }
+    // Roll about forward: positive angle tilts up toward
+    // -right (right-hand rule), so negate for roll-right.
+    let delta = anim_q_mul(
+        anim_q_axis(rig.forward, -r),
+        anim_q_axis(rig.right, p))
+    let (_pos, wq) = anim_fk_new(rig, pose)
+    let spine_count: u64 = 0
+    for node in rig.spine {
+        if node != rig.hips && node != rig.head
+            && node != rig.neck {
+            spine_count = spine_count + 1u64
+        }
+    }
+    for node in 0..rig.n {
+        let share = if node == rig.hips { 0.20 }
+            else if node == rig.head { 0.20 }
+            else if node == rig.neck { 0.15 }
+            else if anim_is_ancestor(rig, node, rig.head) {
+                if spine_count > 0u64 {
+                    0.45 / spine_count.to_f64()
+                } else { 0.45 }
+            } else { 0.0 }
+        if share <= 0.0001 { continue }
+        let parent_q = if rig.parent[node] >= 0i64 {
+            let pu = rig.parent[node].to_u64()
+            anim_q_flat(wq, pu)
+        } else { anim_q_identity() }
+        let local = anim_q_mul(anim_q_inv(parent_q),
+            anim_q_mul(anim_q_frac(delta, share), parent_q))
+        for c in 0..4u64 {
+            layer.dq[node * 4u64 + c] = local[c]
+        }
+        layer.mask[node] = 1.0
+    }
+    layer
+}
+
 // Head forward in model space for a pose (look proof).
 pub fn anim_head_forward(rig: AnimRig, pose: AnimPose) -> V3 {
     let (_pos, wq) = anim_fk_new(rig, pose)
@@ -2490,6 +2548,71 @@ pub fn anim_clip_contacts(clip: AnimClip, rig: AnimRig)
         }
     }
     (phase_l, phase_r)
+}
+
+// Measured stride of an in-place forward clip, model units
+// per cycle: each ankle's forward travel range over the
+// cycle is one step length (front plant to back lift), and
+// a cycle is two steps. 0 when the legs do not swing.
+pub fn anim_clip_measured_stride(clip: AnimClip,
+    rig: AnimRig) -> f64 {
+    if !rig.valid || clip.duration <= 0.01 { return 0.0 }
+    let pose = anim_pose_new(rig.n)
+    let min_l: f64 = 1000000.0
+    let max_l: f64 = -1000000.0
+    let min_r: f64 = 1000000.0
+    let max_r: f64 = -1000000.0
+    for k in 0..64u64 {
+        let frac = k.to_f64() / 64.0
+        anim_sample_clip(clip, rig.rest,
+            frac * clip.duration, mut pose)
+        let (pos, _wq) = anim_fk_new(rig, pose)
+        let fl = vdot(pos[rig.ankle_l], rig.forward)
+        let fr = vdot(pos[rig.ankle_r], rig.forward)
+        if fl < min_l { min_l = fl }
+        if fl > max_l { max_l = fl }
+        if fr < min_r { min_r = fr }
+        if fr > max_r { max_r = fr }
+    }
+    let step = ((max_l - min_l) + (max_r - min_r)) * 0.5
+    if step < rig.height * 0.05 { return 0.0 }
+    step * 2.0
+}
+
+// Stride-match an in-place forward loco clip: authored
+// stride metadata (node speed x duration) is a guess -- the
+// MPFB walk swings 1.83-2.08 m/cycle against 1.45 m of
+// metadata, so phase ran fast and feet slid. Measure the
+// swing and set stride (phase + root track) from it; the
+// blend node keeps its intended ground speed, so NPCs at
+// 1.3-1.65 m/s still get the full walk pose, played at
+// speed/stride cycles/s with feet planted. Correction
+// clamped so a degenerate rig cannot wreck phase. Strafe/
+// back keep metadata: forward ankle range is not their
+// travel stride.
+pub fn anim_clip_stride_match(clip: AnimClip, rig: AnimRig,
+    place_scale: f64) -> AnimClip {
+    if clip.root_in_pose || clip.phase_mode != 0u64
+        || clip.blend_y <= 0.01
+        || clip.blend_x.abs() > 0.01
+        || clip.stride <= 0.001 || clip.duration <= 0.01 {
+        return clip.clone()
+    }
+    let measured = anim_clip_measured_stride(clip, rig)
+    if measured <= 0.0 { return clip.clone() }
+    let stride = clampf(measured, clip.stride * 0.6,
+        clip.stride * 1.8)
+    if (stride - clip.stride).abs() < clip.stride * 0.03 {
+        return clip.clone()
+    }
+    let out = clip.clone()
+    out.stride = stride
+    let rest_root = rig.rest_pos[rig.root]
+    let end = vadd(rest_root, vscale(rig.forward, stride))
+    out.root_times = [0.0f64, clip.duration]
+    out.root_pos = [rest_root.x, rest_root.y, rest_root.z,
+        end.x, end.y, end.z]
+    out
 }
 
 fn anim_plant_score(rig: AnimRig, from_pos: Vec<V3>,
@@ -2886,7 +3009,8 @@ fn anim_quantise(v: f64, step: f64, offset: f64) -> u64 {
 }
 
 pub fn anim_cache_key(vel_right: f64, vel_fwd: f64,
-    phase: f64, look_yaw: f64, look_w: f64) -> u64 {
+    phase: f64, look_yaw: f64, look_w: f64,
+    lean_roll: f64) -> u64 {
     let frac = phase - phase.floor()
     anim_quantise(vel_right, 0.5, 4.0)
         | (anim_quantise(vel_fwd, 0.5, 4.0) << 8u64)
@@ -2895,6 +3019,7 @@ pub fn anim_cache_key(vel_right: f64, vel_fwd: f64,
             anim_quantise(look_yaw, 0.2618, 1.57)
         } else { 0u64 }) << 24u64)
         | (anim_quantise(look_w, 0.34, 0.0) << 32u64)
+        | (anim_quantise(lean_roll, 0.08, 0.24) << 40u64)
 }
 
 // Index into cache.bytes, or -1 on miss. Counts the lookup.
@@ -2955,6 +3080,15 @@ pub struct AnimState {
     ground_l: f64 // model units
     ground_r: f64
     ik_w: f64
+    // Turn/accel lean (anim_layer_lean): facing_yaw is the
+    // last input facing (atan2(fwd.x, fwd.z) convention),
+    // turn_rate damped rad/s, lean_* current radians.
+    facing_yaw: f64
+    has_facing: bool
+    turn_rate: f64
+    lean_roll: f64
+    lean_pitch: f64
+    prev_speed: f64
     root_delta: V3 // last tick, actor-local visual metres
     transitions: u64
     last_score_before: f64
@@ -2986,6 +3120,8 @@ pub fn anim_state_new(rig: AnimRig, clip_count: u64)
         vel_right: 0.0, vel_fwd: 0.0, speed: 0.0,
         look_yaw: 0.0, look_pitch: 0.0, look_w: 0.0,
         ground_l: 0.0, ground_r: 0.0, ik_w: 1.0,
+        facing_yaw: 0.0, has_facing: false, turn_rate: 0.0,
+        lean_roll: 0.0, lean_pitch: 0.0, prev_speed: 0.0,
         root_delta: v3(0.0, 0.0, 0.0), transitions: 0u64,
         last_score_before: 0.0, last_score_after: 0.0,
         allow_solver: true,
@@ -3011,6 +3147,9 @@ pub struct AnimInput {
     ground_l: f64   // model units under each foot
     ground_r: f64
     ik_w: f64
+    // World facing, atan2(fwd.x, fwd.z); turn rate derived
+    // from its change drives lean into turns.
+    facing_yaw: f64
     dt: f64
 }
 
@@ -3022,6 +3161,36 @@ pub fn anim_state_step(mut st: AnimState,
     st.vel_fwd = input.vel_fwd
     st.speed = (input.vel_right * input.vel_right
         + input.vel_fwd * input.vel_fwd).sqrt()
+    // Turn rate + lean: roll into the turn proportional to
+    // lateral acceleration (turn_rate x speed), pitch with
+    // longitudinal accel plus a small cruise lean. Damped
+    // so avoidance jitter does not wobble the spine; a
+    // facing teleport (respawn) reads as no turn.
+    if dt > 0.0001 {
+        let raw_turn = if st.has_facing {
+            clampf(anim_wrap_pi(
+                input.facing_yaw - st.facing_yaw) / dt,
+                -4.0, 4.0)
+        } else { 0.0 }
+        let k_turn = 1.0 - (-6.0 * dt).exp()
+        st.turn_rate = st.turn_rate
+            + (raw_turn - st.turn_rate) * k_turn
+        let accel = clampf(
+            (st.speed - st.prev_speed) / dt, -6.0, 6.0)
+        let roll_target = clampf(
+            st.turn_rate * st.speed * 0.045, -0.22, 0.22)
+        let pitch_target = clampf(accel * 0.012
+            + clampf(input.vel_fwd, 0.0, 4.5) * 0.008,
+            -0.10, 0.14)
+        let k_lean = 1.0 - (-7.0 * dt).exp()
+        st.lean_roll = st.lean_roll
+            + (roll_target - st.lean_roll) * k_lean
+        st.lean_pitch = st.lean_pitch
+            + (pitch_target - st.lean_pitch) * k_lean
+        st.prev_speed = st.speed
+    }
+    st.facing_yaw = input.facing_yaw
+    st.has_facing = true
     let k_ground = 1.0 - (-12.0 * dt).exp()
     st.ground_l = st.ground_l
         + (input.ground_l - st.ground_l) * k_ground
@@ -3147,6 +3316,10 @@ pub fn anim_state_pose(mut st: AnimState,
     anim_blend_pose(clips, st.weights,
         st.phase + st.phase_offset, st.idle_t, rig,
         mut st.pose, mut st.scratch)
+    if rig.valid {
+        anim_apply_layer(mut st.pose, anim_layer_lean(rig,
+            st.pose, st.lean_roll, st.lean_pitch))
+    }
     if rig.valid && st.look_w > 0.001 {
         let layer = anim_layer_look(rig, st.pose,
             st.look_yaw, st.look_pitch, st.look_w)
@@ -3364,6 +3537,12 @@ pub fn anim_state_pose_set(mut st: AnimState,
             anim_apply_layer(mut st.pose, layer)
         }
     }
+    if rig.valid {
+        let fade = 1.0 - st.mount_w
+        anim_apply_layer(mut st.pose, anim_layer_lean(rig,
+            st.pose, st.lean_roll * fade,
+            st.lean_pitch * fade))
+    }
     if rig.valid && st.look_w > 0.001 {
         let layer = anim_layer_look(rig, st.pose,
             st.look_yaw, st.look_pitch, st.look_w)
@@ -3548,8 +3727,9 @@ pub fn anim_self_test() -> (u64, u64, str) {
     anim_check(mut passed, mut failed, blend2_ok)
     log = "${log}blend2d strafe_r=${w_strafe[4u64]} back=${w_back[5u64]} walk=${w_fwd[1u64]} idle=${w_idle[0u64]}\n"
 
-    // Root motion: walk 2 s at authored speed through the
-    // state, applying root delta to a world position.
+    // Root motion: walk 2 s at node speed through the
+    // state, applying root delta (phase cycles = travel /
+    // measured stride, root travel still == ground travel).
     let st = anim_state_new(rig, clips.len())
     let pos = v3(0.0, 0.0, 0.0)
     let root_total: f64 = 0.0
@@ -3558,6 +3738,7 @@ pub fn anim_self_test() -> (u64, u64, str) {
             vel_right: 0.0, vel_fwd: ANIM_WALK_SPEED,
             look_yaw: 0.0, look_pitch: 0.0, look_w: 0.0,
             ground_l: 0.0, ground_r: 0.0, ik_w: 1.0,
+            facing_yaw: 0.0,
             dt: 1.0 / 120.0 }, 1.0)
         pos = anim_root_apply(pos, v3(0.0, 0.0, 1.0),
             v3(1.0, 0.0, 0.0), st.root_delta)
@@ -3743,7 +3924,7 @@ pub fn anim_self_test() -> (u64, u64, str) {
         let f = i.to_f64()
         let key = anim_cache_key(
             (f * 0.37) % 0.6 - 0.3, 1.25 + (f * 0.11) % 0.5,
-            f * 0.6180339887, (f * 0.23) % 0.5 - 0.25, 0.8)
+            f * 0.6180339887, (f * 0.23) % 0.5 - 0.25, 0.8, 0.0)
         if anim_cache_get(mut cache, key) < 0i64 {
             anim_cache_put(mut cache, key,
                 move Vec.filled<u8>(64u64, 1u8))
@@ -3755,7 +3936,7 @@ pub fn anim_self_test() -> (u64, u64, str) {
         let f = i.to_f64()
         let key = anim_cache_key(
             (f * 0.37) % 0.6 - 0.3, 1.25 + (f * 0.11) % 0.5,
-            f * 0.6180339887, (f * 0.23) % 0.5 - 0.25, 0.8)
+            f * 0.6180339887, (f * 0.23) % 0.5 - 0.25, 0.8, 0.0)
         let _ = anim_cache_get(mut cache, key)
     }
     let cache_ok = unique < 250u64
@@ -3771,6 +3952,7 @@ pub fn anim_self_test() -> (u64, u64, str) {
             vel_right: ANIM_STRAFE_SPEED, vel_fwd: 0.0,
             look_yaw: 0.5, look_pitch: 0.1, look_w: 1.0,
             ground_l: 0.05, ground_r: -0.05, ik_w: 1.0,
+            facing_yaw: 0.0,
             dt: 1.0 / 60.0 }, 1.0)
     }
     let strafe_ok = st2.weights[4u64] > 0.85
@@ -3780,6 +3962,7 @@ pub fn anim_self_test() -> (u64, u64, str) {
             vel_right: 0.0, vel_fwd: ANIM_RUN_SPEED,
             look_yaw: 0.0, look_pitch: 0.0, look_w: 0.0,
             ground_l: 0.0, ground_r: 0.0, ik_w: 1.0,
+            facing_yaw: 0.0,
             dt: 1.0 / 60.0 }, 1.0)
     }
     let run_ok = st2.weights[2u64] > 0.85
@@ -3943,7 +4126,7 @@ pub fn anim_asset_report(model: GltfModel, place_scale: f64)
             look_yaw: 0.5, look_pitch: 0.15, look_w: 1.0,
             ground_l: rig.height * 0.06,
             ground_r: -rig.height * 0.04, ik_w: 1.0,
-            dt: 1.0 / 60.0 }, place_scale)
+            facing_yaw: 0.0, dt: 1.0 / 60.0 }, place_scale)
     }
     anim_state_pose(mut st, clips, rig)
     let head_fwd = anim_head_forward(rig, st.pose)
@@ -4003,6 +4186,7 @@ test "anim root displacement matches ground speed" {
                 vel_right: 0.0, vel_fwd: speed,
                 look_yaw: 0.0, look_pitch: 0.0, look_w: 0.0,
                 ground_l: 0.0, ground_r: 0.0, ik_w: 1.0,
+                facing_yaw: 0.0,
                 dt: 1.0 / 60.0 }, 1.0)
         }
         for _i in 0..240u64 {
@@ -4010,6 +4194,7 @@ test "anim root displacement matches ground speed" {
                 vel_right: 0.0, vel_fwd: speed,
                 look_yaw: 0.0, look_pitch: 0.0, look_w: 0.0,
                 ground_l: 0.0, ground_r: 0.0, ik_w: 1.0,
+                facing_yaw: 0.0,
                 dt: 1.0 / 120.0 }, 1.0)
             pos = anim_root_apply(pos, v3(0.0, 0.0, 1.0),
                 v3(1.0, 0.0, 0.0), st.root_delta)
@@ -4315,4 +4500,65 @@ test "anim authored stride node and sit grounding" {
     assert rp[rig.hand_r].z
         > rig.rest_pos[rig.hand_r].z + 0.12
     assert rp[rig.hand_r].y < rp[rig.head].y
+}
+
+test "anim measured stride matches swing not metadata" {
+    let model = anim_demo_model()
+    let rig = anim_rig_new(model)
+    let clips = anim_loco_clips(model, rig, 1.0)
+    // Demo walk swings 0.55 rad on ~0.9 m legs: measured
+    // stride well past the 1.45 m metadata guess; blend
+    // node keeps its ground speed, strafe keeps metadata.
+    let measured = anim_clip_measured_stride(clips[1u64],
+        rig)
+    assert measured > 1.6 && measured < 2.2
+    assert (clips[1u64].stride - measured).abs() < 0.01
+    assert clips[1u64].speed == ANIM_WALK_SPEED
+    assert clips[1u64].blend_y == ANIM_WALK_SPEED
+    assert (clips[4u64].stride
+        - ANIM_STRAFE_SPEED * clips[4u64].duration).abs()
+        < 0.01
+    // Idle legs do not swing: no measured stride.
+    assert anim_clip_measured_stride(clips[0u64], rig)
+        < clips[1u64].stride
+}
+
+test "anim turn lean rolls into turn and settles" {
+    let model = anim_demo_model()
+    let rig = anim_rig_new(model)
+    let clips = anim_loco_clips(model, rig, 1.0)
+    let st = anim_state_new(rig, clips.len())
+    // Walk forward while facing rotates right at 1.5 rad/s.
+    let yaw: f64 = 0.0
+    for _i in 0..120u64 {
+        yaw = yaw + 1.5 / 60.0
+        anim_state_step(mut st, clips, rig, AnimInput {
+            vel_right: 0.0, vel_fwd: 1.6,
+            look_yaw: 0.0, look_pitch: 0.0, look_w: 0.0,
+            ground_l: 0.0, ground_r: 0.0, ik_w: 1.0,
+            facing_yaw: yaw, dt: 1.0 / 60.0 }, 1.0)
+    }
+    assert st.turn_rate > 1.2 && st.turn_rate < 1.8
+    // Roll into the (right) turn, bounded, cruise pitch > 0.
+    assert st.lean_roll > 0.05 && st.lean_roll <= 0.22
+    assert st.lean_pitch > 0.0 && st.lean_pitch <= 0.14
+    // Pose head tilts toward model right (+x) under lean.
+    anim_state_pose(mut st, clips, rig)
+    let (pos, _wq) = anim_fk_new(rig, st.pose)
+    let head_x = pos[rig.head].x
+    // Straighten: lean decays back near zero.
+    for _i in 0..180u64 {
+        anim_state_step(mut st, clips, rig, AnimInput {
+            vel_right: 0.0, vel_fwd: 1.6,
+            look_yaw: 0.0, look_pitch: 0.0, look_w: 0.0,
+            ground_l: 0.0, ground_r: 0.0, ik_w: 1.0,
+            facing_yaw: yaw, dt: 1.0 / 60.0 }, 1.0)
+    }
+    assert st.lean_roll.abs() < 0.01
+    anim_state_pose(mut st, clips, rig)
+    let (pos2, _wq2) = anim_fk_new(rig, st.pose)
+    assert head_x > pos2[rig.head].x + 0.01
+    // Cache key separates lean buckets.
+    assert anim_cache_key(0.0, 1.6, 0.25, 0.0, 0.0, 0.15)
+        != anim_cache_key(0.0, 1.6, 0.25, 0.0, 0.0, -0.15)
 }

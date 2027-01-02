@@ -16,7 +16,9 @@
 // Event interface (memory-lane coordination): every state
 // change worth remembering appends one HhEvent to an
 // append-only log (seq monotonic, never edited or removed).
-// 28 kinds, stable ids. A person's memory is a projection of
+// 30 kinds, stable ids (28-29 appended for rival traces /
+// gift reactions; earlier ids never move). A person's
+// memory is a projection of
 // the log capped at 64 entries (hh_memory_for), newest kept --
 // the log is truth, memory is a view. The memory lane can
 // consume the same shape (seq/day/kind/actor/target/household/
@@ -109,7 +111,75 @@ pub const HH_EV_WOKE: u64 = 24
 pub const HH_EV_ATE: u64 = 25
 pub const HH_EV_QUARREL: u64 = 26
 pub const HH_EV_STATUS_CHANGED: u64 = 27
-pub const HH_EV_KIND_COUNT: u64 = 28
+pub const HH_EV_RIVAL_TRACE: u64 = 28
+pub const HH_EV_GIFT_REACTION: u64 = 29
+pub const HH_EV_KIND_COUNT: u64 = 30
+
+// Gift kinds (per-person likes/dislikes). NONE is the
+// legacy untyped gift: neutral for everyone.
+pub const HH_GIFT_NONE: u64 = 0
+pub const HH_GIFT_FLOWERS: u64 = 1
+pub const HH_GIFT_FOOD: u64 = 2
+pub const HH_GIFT_TOOL: u64 = 3
+pub const HH_GIFT_CLOTH: u64 = 4
+pub const HH_GIFT_KEEPSAKE: u64 = 5
+pub const HH_GIFT_DRINK: u64 = 6
+pub const HH_GIFT_KIND_COUNT: u64 = 7
+
+pub fn hh_gift_name(kind: u64) -> str {
+    match kind {
+        1u64 => "flowers", 2u64 => "food",
+        3u64 => "tool", 4u64 => "cloth",
+        5u64 => "keepsake", 6u64 => "drink",
+        _ => "gift",
+    }
+}
+
+pub fn hh_gift_from_name(name: str) -> u64 {
+    if name == "flowers" { HH_GIFT_FLOWERS }
+    else if name == "food" { HH_GIFT_FOOD }
+    else if name == "tool" { HH_GIFT_TOOL }
+    else if name == "cloth" { HH_GIFT_CLOTH }
+    else if name == "keepsake" { HH_GIFT_KEEPSAKE }
+    else if name == "drink" { HH_GIFT_DRINK }
+    else { HH_GIFT_NONE }
+}
+
+// Rival trace kinds: what a competing suitor observably
+// did at the target's door/household.
+pub const HH_TRACE_INTEREST: u64 = 0 // courtship begun
+pub const HH_TRACE_MEET: u64 = 1
+pub const HH_TRACE_TALK: u64 = 2
+pub const HH_TRACE_GIFT: u64 = 3
+pub const HH_TRACE_WORK: u64 = 4 // rota deed
+pub const HH_TRACE_KNOCK: u64 = 5
+pub const HH_TRACE_PROPOSE: u64 = 6
+pub const HH_TRACE_REFUSED: u64 = 7
+pub const HH_TRACE_MAX_AGE_DAYS: u64 = 14
+
+pub fn hh_trace_name(kind: u64) -> str {
+    match kind {
+        1u64 => "meet", 2u64 => "talk",
+        3u64 => "gift", 4u64 => "work",
+        5u64 => "knock", 6u64 => "propose",
+        7u64 => "refused", _ => "interest",
+    }
+}
+
+// Search-pair reasons: who searches for whom, where.
+pub const HH_SEARCH_COURT: u64 = 1    // suitor -> target
+pub const HH_SEARCH_RIVAL: u64 = 2    // suitor -> leader
+pub const HH_SEARCH_TRACE: u64 = 3    // witness -> actor
+pub const HH_SEARCH_FAMILY_VET: u64 = 4 // head/elder ->
+                                        // suitor
+
+pub fn hh_search_reason_name(reason: u64) -> str {
+    match reason {
+        1u64 => "court", 2u64 => "rival",
+        3u64 => "trace", 4u64 => "family_vet",
+        _ => "none",
+    }
+}
 
 pub struct HhEvent {
     seq: u64       // append order, monotonic, never reused
@@ -133,6 +203,8 @@ pub struct HhPerson {
     awake: bool
     home_now: bool // physically in the house
     guest_until_day: u64 // guests: leave after this day
+    liked_gift: u64    // HH_GIFT_*, never NONE by default
+    disliked_gift: u64 // HH_GIFT_*, != liked_gift
 }
 
 pub struct HhHousehold {
@@ -199,12 +271,68 @@ pub struct HhCourtship {
     vetoed: bool   // family veto: blocks APPROVED/propose
 }
 
+// One observable rival trace: a competing suitor did
+// something at a household's door, on a day, and named
+// peripheral witnesses saw it (family, guest, elder,
+// child, neighbours home nearby -- everyone except the
+// suitor and the target). Traces fade after
+// HH_TRACE_MAX_AGE_DAYS in the sleep reckoning; the
+// HH_EV_RIVAL_TRACE event in the log never does.
+pub struct HhTrace {
+    id: u64
+    day: u64
+    kind: u64      // HH_TRACE_*
+    actor: u64     // suitor person id
+    target: u64    // courted person id
+    household: u64
+    door: u64
+    pos: V3        // door position: where it is seen
+    value: f64     // gift delta / approval / reason code
+    gift_kind: u64 // HH_GIFT_* for gift traces
+    witnesses: Vec<u64> // peripheral person ids, cap 8
+}
+
+// A rival as the street sees them: courtship standing
+// plus the traces they have left.
+pub struct HhRival {
+    suitor: u64
+    target: u64
+    household: u64
+    stage: u64
+    approval: f64
+    score: f64 // approval + deed weight (leading rank)
+    traces: u64
+    last_trace_day: u64 // HH_NONE = no trace yet
+    leading: bool
+}
+
+// Who searches for whom, where: derived live from active
+// courtships + recent traces, never stored. Peripheral
+// searchers (witnesses, family) are included and flagged.
+pub struct HhSearchPair {
+    searcher: u64
+    sought: u64
+    household: u64
+    door: u64
+    pos: V3 // where to search: the household door
+    reason: u64 // HH_SEARCH_*
+    priority: f64
+    peripheral: bool // searcher is neither suitor/target
+}
+
 pub struct HhWorld {
     persons: Vec<HhPerson>
     households: Vec<HhHousehold>
     doors: Vec<HhDoor>
+    // Jobs are chronological (day never decreases) and
+    // pruned in sleep reckoning to today+yesterday, so
+    // this stays O(houses), not O(houses x days). Job ids
+    // come from next_job_id, never from jobs.len(), so
+    // pruning cannot reuse an id (soak lane).
     jobs: Vec<HhJob>
+    next_job_id: u64
     courts: Vec<HhCourtship>
+    traces: Vec<HhTrace> // rival traces, fade in reckoning
     events: Vec<HhEvent> // append-only
     day: u64
     hour: f64
@@ -225,26 +353,76 @@ pub struct HhMorning {
     line: str        // one minimal summary line
 }
 
-// Derived door appearance: the grammar, as data.
+// Derived door appearance: the grammar, as data. Layers,
+// all derived from the one household record so they
+// cannot disagree: identity (unique door/household +
+// colour/knocker-shape/pattern-count from the memory
+// door grammar, decodable back to the household),
+// status (tier -> paint/material/pips), household
+// (bands/studs/standing knocker/wreath/lamp/threshold),
+// and access (locked/bar, open, knocker, admitted).
 pub struct HhDoorFace {
-    paint: Col
+    paint: Col      // status paint
     bands: u64      // household size, capped 6
     studs: u64      // wealth rows, 0..4
     knocker: u64    // 0 none, 1 ring, 2 hand (standing)
     wreath: u64
     lamp_lit: bool  // someone home + awake
-    bar: bool       // locked
+    bar: bool       // locked (same fact as `locked`)
     threshold_clear: bool // today's rota done
     mark: u64       // household mark glyph id (id % 8)
+    door_id: u64    // unique door identity
+    household: u64
+    status: u64     // 0..3 status tier
+    material: u64   // registry material = status
+    pips: u64       // lintel pips = status
+    identity_colour: u64  // 0..7, household identity
+    identity_knocker: u64 // 0..5 shape, identity
+    identity_pattern: u64 // pattern count, identity
+    identity_rgb: Col     // identity colour finish
+    locked: bool
+    open_frac: f64
+    knocker_person: u64 // waiting at the door, or HH_NONE
+    admitted: u64       // admitted person, or HH_NONE
+}
+
+// Door layers for one person at one door: identity +
+// status paint + lock/knock/enter access, previewed
+// without mutating or emitting. hh_knock/hh_enter run
+// the same previews, so preview and outcome agree.
+pub struct HhDoorLayers {
+    door_id: u64
+    household: u64
+    face: HhDoorFace
+    person: u64
+    is_member: bool
+    approval: f64
+    approval_bar: f64 // bar approval must clear to enter
+    knock_preview: u64  // HH_ADMIT/WAIT/REFUSED/NO_ANSWER
+    enter_preview: u64  // HH_ADMIT/REFUSED/TRESPASS
+    can_set_locked: bool // member key: lock/unlock right
 }
 
 pub fn hh_world_new() -> HhWorld {
     HhWorld { persons: Vec.new<HhPerson>(),
         households: Vec.new<HhHousehold>(),
         doors: Vec.new<HhDoor>(), jobs: Vec.new<HhJob>(),
+        next_job_id: 0u64,
         courts: Vec.new<HhCourtship>(),
+        traces: Vec.new<HhTrace>(),
         events: Vec.new<HhEvent>(),
         day: 1u64, hour: 9.0, clock: 0.0 }
+}
+
+// First index of today's jobs. Jobs append in day order,
+// so today's are a suffix: scan back over them only,
+// never over history (pruned, but still the hot path).
+fn hh_today_job_start(w: HhWorld) -> u64 {
+    let i = w.jobs.len()
+    while i > 0u64 && w.jobs[i - 1u64].day >= w.day {
+        i = i - 1u64
+    }
+    i
 }
 
 fn hh_emit(mut w: HhWorld, kind: u64, actor: u64,
@@ -301,11 +479,17 @@ pub fn hh_add_household(mut w: HhWorld, door_pos: V3,
 pub fn hh_add_person(mut w: HhWorld, npc: u64,
     household: u64, role: u64) -> u64 {
     let id = w.persons.len()
+    // Gift tastes: deterministic per person (everyone
+    // likes one kind, dislikes another), authored over
+    // with hh_set_gift_prefs. Discoverable, never random
+    // per gift.
     w.persons.push(HhPerson { id: id, npc: npc,
         household: household, role: role,
         hunger: 30.0, energy: 30.0, social: 30.0,
         rel_home: 20.0, awake: true, home_now: true,
-        guest_until_day: 0u64 })
+        guest_until_day: 0u64,
+        liked_gift: 1u64 + id % 6u64,
+        disliked_gift: 1u64 + (id + 3u64) % 6u64 })
     if household != HH_NONE && household < w.households.len()
         && role == HH_ROLE_HEAD {
         let h = w.households[household].clone()
@@ -449,7 +633,649 @@ fn hh_court_idx(w: HhWorld, suitor: u64,
     HH_NONE
 }
 
+
+// ---- gift preferences ---------------------------------------
+// Per person, stable, discoverable. Liked gift: approval
+// delta boosted (still capped +8/day by the courtship
+// lever). Disliked: approval falls and the gift does not
+// count as generosity proof. Neutral/untyped: legacy
+// value delta. Family approval is what moves -- the
+// target's taste is what the family watches.
+
+pub fn hh_set_gift_prefs(mut w: HhWorld, person: u64,
+    liked: u64, disliked: u64) -> bool {
+    if person >= w.persons.len()
+        || liked == HH_GIFT_NONE
+        || liked >= HH_GIFT_KIND_COUNT
+        || disliked == HH_GIFT_NONE
+        || disliked >= HH_GIFT_KIND_COUNT
+        || liked == disliked { return false }
+    let p = w.persons[person].clone()
+    p.liked_gift = liked
+    p.disliked_gift = disliked
+    w.persons[person] = p
+    true
+}
+
+// -1 disliked, 0 neutral, +1 liked.
+pub fn hh_gift_reaction(w: HhWorld, person: u64,
+    kind: u64) -> f64 {
+    if person >= w.persons.len()
+        || kind == HH_GIFT_NONE { return 0.0 }
+    if w.persons[person].liked_gift == kind { return 1.0 }
+    if w.persons[person].disliked_gift == kind {
+        return -1.0
+    }
+    0.0
+}
+
+pub fn hh_gift_delta(w: HhWorld, person: u64, kind: u64,
+    value: f64) -> f64 {
+    let reaction = hh_gift_reaction(w, person, kind)
+    if reaction > 0.0 {
+        return clampf(value * 1.5 + 2.0, 0.0, 8.0)
+    }
+    if reaction < 0.0 {
+        return -clampf(2.0 + value * 0.5, 2.0, 6.0)
+    }
+    clampf(value, 0.0, 8.0)
+}
+
+// Who knows a person's tastes: themself, anyone living
+// in their household (family, elder, guest, child), or a
+// suitor already introduced to the family. Strangers and
+// unintroduced rivals do not -- they must ask, talk, or
+// learn from a reaction bark.
+pub fn hh_knows_gift_pref(w: HhWorld, speaker: u64,
+    about: u64) -> bool {
+    if speaker >= w.persons.len()
+        || about >= w.persons.len() { return false }
+    if speaker == about { return true }
+    let hid = w.persons[about].household
+    if hid != HH_NONE
+        && w.persons[speaker].household == hid {
+        return true
+    }
+    for c in w.courts {
+        if c.suitor == speaker && c.target == about
+            && c.stage != HH_COURT_INTERESTED
+            && c.stage != HH_COURT_REFUSED {
+            return true
+        }
+    }
+    false
+}
+
+// Discovery line, attributed: speaker tells what `about`
+// likes/dislikes, if the speaker knows. Unknown tastes
+// produce an invalid bark (silence), never a guess.
+pub fn hh_gift_hint_bark(w: HhWorld, speaker: u64,
+    about: u64) -> Bark {
+    if !hh_knows_gift_pref(w, speaker, about) {
+        return bark_new(PAWN_NONE, BARK_REASON_NONE, "")
+    }
+    let p = w.persons[about]
+    bark_new(speaker, BARK_DIALOGUE,
+        "Likes ${hh_gift_name(p.liked_gift)}, not ${hh_gift_name(p.disliked_gift)}.")
+}
+
+// The target's own reaction bark to a gift kind.
+pub fn hh_gift_reaction_bark(w: HhWorld, target: u64,
+    kind: u64) -> Bark {
+    let reaction = hh_gift_reaction(w, target, kind)
+    if reaction > 0.0 {
+        return bark_new(target, BARK_GIFT_LIKED,
+            "${hh_gift_name(kind)} -- you remembered.")
+    }
+    if reaction < 0.0 {
+        return bark_new(target, BARK_GIFT_DISLIKED,
+            "${hh_gift_name(kind)}? No. Not for me.")
+    }
+    bark_new(target, BARK_GIFT_NEUTRAL, "Thank you.")
+}
+
+// ---- rival traces + search pairs ----------------------------
+// Competing suitors are observable: every courtship deed
+// leaves a trace at the target's door with peripheral
+// witnesses named. Search pairs are derived from active
+// courtships and recent traces -- suitors search for the
+// target, trailing suitors search for the leading rival,
+// head/elder search for each suitor to vet them, and
+// peripheral witnesses search for the trace-leaver.
+// Children witness traces but never search.
+//
+// Fairness (Avelune audit): eligible witnesses are NOT
+// first-8 by person id (that starved late-added guests
+// and neighbours behind the target household forever).
+// Selection rotates by trace sequence with a stride
+// coprime to the eligible count, so over a full cycle
+// every eligible person -- any role (child/guest/elder
+// included), same house or neighbour within 20 m, near
+// or far inside that radius -- witnesses exactly as
+// often as every other. Sleeping or away people do not
+// witness. Distance is door-to-door (persons carry no
+// position), so a homeless bystander cannot witness;
+// that is a model limit, not a selection bias.
+
+fn hh_gcd(a: u64, b: u64) -> u64 {
+    let x = a
+    let y = b
+    while y != 0u64 {
+        let r = x % y
+        x = y
+        y = r
+    }
+    x
+}
+
+// Pick k of n indices, rotating with seq. Slots are
+// consecutive, multiplied by a stride coprime to n:
+// distinct within a pick, spread across the id-ordered
+// pool (households are created in blocks), and over
+// n/gcd(n,k) successive seq values every index is
+// picked exactly k/gcd(n,k) times. Exact, not sampled.
+fn hh_fair_indices(n: u64, k: u64, seq: u64) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    if n == 0u64 || k == 0u64 { return out }
+    if k >= n {
+        for i in 0..n { out.push(i) }
+        return out
+    }
+    let stride = n / 3u64
+    if stride == 0u64 { stride = 1u64 }
+    while hh_gcd(stride, n) != 1u64 {
+        stride = stride + 1u64
+    }
+    for i in 0..k {
+        let slot = ((seq % n) * k + i) % n
+        out.push(slot * stride % n)
+    }
+    out
+}
+
+fn hh_trace_witnesses(w: HhWorld, actor: u64,
+    target: u64, household: u64) -> Vec<u64> {
+    let eligible = Vec.new<u64>()
+    if household >= w.households.len() { return eligible }
+    let door = w.doors[w.households[household].door]
+    for p in w.persons {
+        if p.id == actor || p.id == target
+            || !p.home_now || !p.awake { continue }
+        let here = p.household == household
+        let neighbour = false
+        if !here && p.household != HH_NONE
+            && p.household < w.households.len() {
+            let nd = w.doors[
+                w.households[p.household].door]
+            let dx = nd.pos.x - door.pos.x
+            let dz = nd.pos.z - door.pos.z
+            neighbour = dx * dx + dz * dz <= 400.0
+        }
+        if here || neighbour { eligible.push(p.id) }
+    }
+    let k = std.num.min(8u64, eligible.len())
+    let picked = hh_fair_indices(eligible.len(), k,
+        w.traces.len())
+    let out = Vec.new<u64>()
+    for idx in picked { out.push(eligible[idx]) }
+    // Stable id order for readers; counts unaffected.
+    for i in 1..out.len() {
+        let j = i
+        while j > 0u64 && out[j] < out[j - 1u64] {
+            let tmp = out[j]
+            out[j] = out[j - 1u64]
+            out[j - 1u64] = tmp
+            j = j - 1u64
+        }
+    }
+    out
+}
+
+pub fn hh_trace_add(mut w: HhWorld, actor: u64,
+    target: u64, household: u64, kind: u64, value: f64,
+    gift_kind: u64) -> u64 {
+    if household >= w.households.len() { return HH_NONE }
+    let door_id = w.households[household].door
+    let witnesses = hh_trace_witnesses(w, actor, target,
+        household)
+    let id = w.traces.len()
+    w.traces.push(HhTrace { id: id, day: w.day,
+        kind: kind, actor: actor, target: target,
+        household: household, door: door_id,
+        pos: w.doors[door_id].pos, value: value,
+        gift_kind: gift_kind, witnesses: witnesses })
+    hh_emit(mut w, HH_EV_RIVAL_TRACE, actor, target,
+        household, kind.to_f64())
+    id
+}
+
+pub fn hh_traces_for_target(w: HhWorld, target: u64)
+    -> Vec<HhTrace> {
+    let out = Vec.new<HhTrace>()
+    for t in w.traces {
+        if t.target == target { out.push(t.clone()) }
+    }
+    out
+}
+
+pub fn hh_traces_at_door(w: HhWorld, door_id: u64)
+    -> Vec<HhTrace> {
+    let out = Vec.new<HhTrace>()
+    for t in w.traces {
+        if t.door == door_id { out.push(t.clone()) }
+    }
+    out
+}
+
+pub fn hh_trace_count_by(w: HhWorld, actor: u64,
+    target: u64) -> u64 {
+    let n: u64 = 0
+    for t in w.traces {
+        if t.actor == actor && t.target == target {
+            n = n + 1u64
+        }
+    }
+    n
+}
+
+// Score ranks rivals: approval plus deed weight. Deed
+// weight is capped (tasks 4, gifts 4, days 7 = +50 max):
+// uncapped, a long courtship banked hundreds of
+// permanent deed points no rival could ever close, so
+// a score lead was practically unlosable even while the
+// approval lead (the >15 proposal gate) had vanished.
+// Capped, a rival at full approval + full deed weight
+// (150) always passes an absent leader decayed to their
+// stage floor (<=70 + 50).
+pub fn hh_court_score(c: HhCourtship) -> f64 {
+    c.approval
+        + std.num.min(c.tasks, 4u64).to_f64() * 6.0
+        + std.num.min(c.gifts, 4u64).to_f64() * 3.0
+        + std.num.min(c.days_seen, 7u64).to_f64() * 2.0
+}
+
+fn hh_last_trace_day(w: HhWorld, actor: u64,
+    target: u64) -> u64 {
+    let last = 0u64
+    for t in w.traces {
+        if t.actor == actor && t.target == target
+            && t.day > last {
+            last = t.day
+        }
+    }
+    last
+}
+
+// Every suitor courting `target`, leading first, with
+// trace counts -- the rival field as observable state.
+pub fn hh_rivals_for(w: HhWorld, target: u64)
+    -> Vec<HhRival> {
+    let leading = hh_court_leading(w, target)
+    let out = Vec.new<HhRival>()
+    for c in w.courts {
+        if c.target != target { continue }
+        let last = HH_NONE
+        for t in w.traces {
+            if t.actor == c.suitor && t.target == target {
+                last = t.day
+            }
+        }
+        out.push(HhRival { suitor: c.suitor,
+            target: target, household: c.household,
+            stage: c.stage, approval: c.approval,
+            score: hh_court_score(c.clone()),
+            traces: hh_trace_count_by(w, c.suitor,
+                target),
+            last_trace_day: last,
+            leading: c.suitor == leading })
+    }
+    // Insertion sort, score descending, recent trace
+    // breaks ties (fields are small). First-to-begin is
+    // not a standing advantage.
+    for i in 1..out.len() {
+        let j = i
+        while j > 0u64
+            && (out[j].score > out[j - 1u64].score
+                || (out[j].score
+                        == out[j - 1u64].score
+                    && hh_last_trace_day(w,
+                        out[j].suitor, target)
+                        > hh_last_trace_day(w,
+                            out[j - 1u64].suitor,
+                            target))) {
+            let tmp = out[j].clone()
+            out[j] = out[j - 1u64].clone()
+            out[j - 1u64] = tmp
+            j = j - 1u64
+        }
+    }
+    out
+}
+
+fn hh_search_push(mut pairs: Vec<HhSearchPair>,
+    pair: HhSearchPair) {
+    if pair.searcher == pair.sought { return }
+    // One search per (searcher, sought, household): a
+    // head/elder who both vets and witnessed a suitor
+    // searches once (vet, the higher band), not twice.
+    // Nobody double-counts by holding two reasons.
+    for i in 0..pairs.len() {
+        if pairs[i].searcher == pair.searcher
+            && pairs[i].sought == pair.sought
+            && pairs[i].household == pair.household {
+            if pair.priority > pairs[i].priority {
+                pairs[i] = pair.clone()
+            }
+            return
+        }
+    }
+    pairs.push(pair.clone())
+}
+
+// Priority bands: any suitor pair outranks any
+// peripheral pair, whatever the scores. Before, vet
+// priority was 30 + unbounded score, so a runaway
+// leader's vet pairs buried the trailing suitor's own
+// court pair. Score now only orders within a band.
+fn hh_search_priority(band: f64, score: f64) -> f64 {
+    band + clampf(score, 0.0, 150.0) / 30.0
+}
+
+fn hh_is_court_party(w: HhWorld, person: u64) -> bool {
+    for c in w.courts {
+        if c.stage == HH_COURT_REFUSED
+            || c.stage == HH_COURT_MARRIED_IN {
+            continue
+        }
+        if c.suitor == person || c.target == person {
+            return true
+        }
+    }
+    false
+}
+
+// Stable pool order for rotation: searcher, then sought.
+fn hh_search_sort_pool(mut pool: Vec<HhSearchPair>) {
+    for i in 1..pool.len() {
+        let j = i
+        while j > 0u64
+            && (pool[j].searcher
+                    < pool[j - 1u64].searcher
+                || (pool[j].searcher
+                        == pool[j - 1u64].searcher
+                    && pool[j].sought
+                        < pool[j - 1u64].sought)) {
+            let tmp = pool[j].clone()
+            pool[j] = pool[j - 1u64].clone()
+            pool[j - 1u64] = tmp
+            j = j - 1u64
+        }
+    }
+}
+
+pub fn hh_search_pairs(w: HhWorld) -> Vec<HhSearchPair> {
+    let pairs = Vec.new<HhSearchPair>()
+    let peripheral = Vec.new<HhSearchPair>()
+    let suitor_pairs: u64 = 0
+    for c in w.courts {
+        if c.stage == HH_COURT_REFUSED
+            || c.stage == HH_COURT_MARRIED_IN {
+            continue
+        }
+        // Children never search, even if a role changed
+        // after the courtship began.
+        if c.suitor < w.persons.len()
+            && w.persons[c.suitor].role
+                == HH_ROLE_CHILD {
+            continue
+        }
+        let door_id = w.households[c.household].door
+        let pos = w.doors[door_id].pos
+        let score = hh_court_score(c.clone())
+        hh_search_push(mut pairs, HhSearchPair {
+            searcher: c.suitor, sought: c.target,
+            household: c.household, door: door_id,
+            pos: pos, reason: HH_SEARCH_COURT,
+            priority: hh_search_priority(90.0, score),
+            peripheral: false })
+        suitor_pairs = suitor_pairs + 1u64
+        let leading = hh_court_leading(w, c.target)
+        if leading != HH_NONE && leading != c.suitor {
+            hh_search_push(mut pairs, HhSearchPair {
+                searcher: c.suitor, sought: leading,
+                household: c.household, door: door_id,
+                pos: pos, reason: HH_SEARCH_RIVAL,
+                priority: hh_search_priority(70.0,
+                    score),
+                peripheral: false })
+            suitor_pairs = suitor_pairs + 1u64
+        }
+        // Head/elder vet each suitor: peripheral search,
+        // unless the vetter is a court party themself
+        // (e.g. the target is the elder). Only people
+        // home and awake search.
+        for p in w.persons {
+            if p.household == c.household
+                && p.home_now && p.awake
+                && (p.role == HH_ROLE_HEAD
+                    || p.role == HH_ROLE_ELDER) {
+                let pair = HhSearchPair {
+                    searcher: p.id, sought: c.suitor,
+                    household: c.household,
+                    door: door_id, pos: pos,
+                    reason: HH_SEARCH_FAMILY_VET,
+                    priority: hh_search_priority(50.0,
+                        score),
+                    peripheral: !hh_is_court_party(w,
+                        p.id) }
+                if pair.peripheral {
+                    hh_search_push(mut peripheral, pair)
+                } else {
+                    hh_search_push(mut pairs, pair)
+                }
+            }
+        }
+    }
+    // Peripheral witnesses of recent traces search for
+    // the trace-leaver at the door where they saw it.
+    // Children witnessed it; they never search. Guest
+    // and neighbour witnesses search on equal footing
+    // with family. Asleep/away witnesses do not search.
+    for t in w.traces {
+        if w.day > t.day + 3u64 { continue }
+        for witness in t.witnesses {
+            if witness >= w.persons.len()
+                || w.persons[witness].role
+                    == HH_ROLE_CHILD
+                || !w.persons[witness].home_now
+                || !w.persons[witness].awake {
+                continue
+            }
+            let pair = HhSearchPair {
+                searcher: witness, sought: t.actor,
+                household: t.household, door: t.door,
+                pos: t.pos, reason: HH_SEARCH_TRACE,
+                priority: 30.0
+                    - (w.day - t.day).to_f64() * 2.0,
+                peripheral: !hh_is_court_party(w,
+                    witness) }
+            if pair.peripheral {
+                hh_search_push(mut peripheral, pair)
+            } else {
+                hh_search_push(mut pairs, pair)
+            }
+        }
+    }
+    // Peripheral cap: at most twice the suitor pairs
+    // (floor 2, so witness search survives a refusal),
+    // however many witnesses a trace named. Before the
+    // cap the demo world alone produced 18 peripheral
+    // pairs against 3 suitor pairs. Selection rotates
+    // daily within each reason stratum (vet share
+    // proportional to its candidate count, at least one
+    // of each stratum when both exist), with the same
+    // exact-cycle stride as witness selection, so no
+    // role/household is systematically picked or starved
+    // across days.
+    let cap = std.num.max(2u64, suitor_pairs * 2u64)
+    let keep = std.num.min(cap, peripheral.len())
+    let vet = Vec.new<HhSearchPair>()
+    let trace = Vec.new<HhSearchPair>()
+    for pair in peripheral {
+        if pair.reason == HH_SEARCH_FAMILY_VET {
+            vet.push(pair.clone())
+        } else {
+            trace.push(pair.clone())
+        }
+    }
+    hh_search_sort_pool(mut vet)
+    hh_search_sort_pool(mut trace)
+    let vet_keep = 0u64
+    if vet.is_empty() {
+        vet_keep = 0u64
+    } else if trace.is_empty() {
+        vet_keep = keep
+    } else {
+        vet_keep = (keep * vet.len()
+            + peripheral.len() / 2u64)
+            / peripheral.len()
+        if vet_keep == 0u64 { vet_keep = 1u64 }
+        if keep >= 2u64 && vet_keep >= keep {
+            vet_keep = keep - 1u64
+        }
+    }
+    for idx in hh_fair_indices(vet.len(), vet_keep,
+        w.day) {
+        hh_search_push(mut pairs, vet[idx].clone())
+    }
+    for idx in hh_fair_indices(trace.len(),
+        keep - vet_keep, w.day) {
+        hh_search_push(mut pairs, trace[idx].clone())
+    }
+    for i in 1..pairs.len() {
+        let j = i
+        while j > 0u64
+            && pairs[j].priority
+                > pairs[j - 1u64].priority {
+            let tmp = pairs[j].clone()
+            pairs[j] = pairs[j - 1u64].clone()
+            pairs[j - 1u64] = tmp
+            j = j - 1u64
+        }
+    }
+    pairs
+}
+
+pub fn hh_search_pairs_for(w: HhWorld, searcher: u64)
+    -> Vec<HhSearchPair> {
+    let out = Vec.new<HhSearchPair>()
+    for pair in hh_search_pairs(w) {
+        if pair.searcher == searcher {
+            out.push(pair.clone())
+        }
+    }
+    out
+}
+
+// Quest-bus wiring: traces and search pairs publish as
+// typed events so witnesses, gossip, chronicle and quest
+// predicates see rivalry without household internals.
+// Bus actor id = the person's npc link when set (the
+// join key), else the household person id.
+pub fn hh_person_bus_id(w: HhWorld, person: u64) -> u64 {
+    if person < w.persons.len()
+        && w.persons[person].npc != HH_NONE {
+        return w.persons[person].npc
+    }
+    person
+}
+
+pub fn hh_trace_publish_quest(w: HhWorld,
+    mut quests: QuestWorld, trace_id: u64) -> bool {
+    if trace_id >= w.traces.len() { return false }
+    let t = w.traces[trace_id].clone()
+    let ev = event_new(EV_RIVAL_TRACE,
+        hh_person_bus_id(w, t.actor), hh_trace_name(t.kind),
+        "house-${t.household}", t.pos, quests.tick)
+    ev.target = hh_person_bus_id(w, t.target)
+    ev.value = t.value
+    quest_publish(mut quests, ev)
+    if t.kind == HH_TRACE_GIFT {
+        let gev = event_new(EV_COURT_GIFT,
+            hh_person_bus_id(w, t.actor),
+            hh_gift_name(t.gift_kind),
+            "house-${t.household}", t.pos, quests.tick)
+        gev.target = hh_person_bus_id(w, t.target)
+        gev.value = t.value
+        quest_publish(mut quests, gev)
+    }
+    true
+}
+
+pub fn hh_search_pair_publish_quest(w: HhWorld,
+    mut quests: QuestWorld, pair: HhSearchPair) {
+    let ev = event_new(EV_SEARCH_PAIR,
+        hh_person_bus_id(w, pair.searcher),
+        hh_search_reason_name(pair.reason),
+        "house-${pair.household}", pair.pos, quests.tick)
+    ev.target = hh_person_bus_id(w, pair.sought)
+    ev.value = pair.priority
+    quest_publish(mut quests, ev)
+}
+
 // ---- door rules: knock / answer / enter / lock -------------
+
+pub fn hh_approval_bar(w: HhWorld, household: u64) -> f64 {
+    if household >= w.households.len() { return 100.0 }
+    20.0 + w.households[household].standing * 0.3
+}
+
+// Knock outcome preview: pure, no emit, no mutation.
+// hh_knock executes exactly this, so a UI/AI preview can
+// never promise what the door will not do.
+pub fn hh_knock_preview(w: HhWorld, person: u64,
+    door_id: u64) -> u64 {
+    if door_id >= w.doors.len() { return HH_NO_ANSWER }
+    let hid = w.doors[door_id].household
+    if hh_is_member(w, person, hid) { return HH_ADMIT }
+    let night = w.hour >= 22.0 || w.hour < 6.0
+    let mourning = w.households[hid].wreath
+        == HH_WREATH_MOURNING
+    let approval = hh_approval_of(w, person, hid)
+    if night || mourning
+        || approval < hh_approval_bar(w, hid) - 25.0 {
+        return HH_REFUSED
+    }
+    if !hh_anyone_home_awake(w, hid) {
+        return HH_NO_ANSWER
+    }
+    HH_WAIT
+}
+
+// Enter outcome preview: ADMIT only with a right
+// (member key or standing admission); unlocked without
+// a right previews TRESPASS, locked previews REFUSED.
+pub fn hh_enter_preview(w: HhWorld, person: u64,
+    door_id: u64) -> u64 {
+    if door_id >= w.doors.len() { return HH_REFUSED }
+    let door = w.doors[door_id]
+    if hh_is_member(w, person, door.household) {
+        return HH_ADMIT
+    }
+    if door.admitted == person
+        && door.admitted_until_day >= w.day {
+        return HH_ADMIT
+    }
+    if door.locked { return HH_REFUSED }
+    HH_TRESPASS
+}
+
+pub fn hh_can_set_locked(w: HhWorld, person: u64,
+    door_id: u64) -> bool {
+    door_id < w.doors.len()
+        && hh_is_member(w, person,
+            w.doors[door_id].household)
+}
 
 // Knock. Members never knock (key). A stranger/suitor knocks:
 // night or mourning or approval too low -> refused at the
@@ -463,24 +1289,30 @@ pub fn hh_knock(mut w: HhWorld, person: u64, door_id: u64)
     let door = w.doors[door_id].clone()
     let hid = door.household
     hh_emit(mut w, HH_EV_KNOCK, person, HH_NONE, hid, w.hour)
-    if hh_is_member(w, person, hid) {
+    // A courting suitor's knock is a rival trace at the
+    // door, witnessed by the peripheral household.
+    for c in w.courts {
+        if c.suitor == person && c.household == hid
+            && c.stage != HH_COURT_REFUSED {
+            hh_trace_add(mut w, person, c.target, hid,
+                HH_TRACE_KNOCK, w.hour, HH_GIFT_NONE)
+            break
+        }
+    }
+    let preview = hh_knock_preview(w, person, door_id)
+    if preview == HH_ADMIT {
         door.open_frac = 1.0
         w.doors[door_id] = door
         hh_emit(mut w, HH_EV_ADMITTED, person, HH_NONE,
             hid, 1.0)
         return HH_ADMIT
     }
-    let night = w.hour >= 22.0 || w.hour < 6.0
-    let mourning = w.households[hid].wreath
-        == HH_WREATH_MOURNING
-    let approval = hh_approval_of(w, person, hid)
-    let bar = 20.0 + w.households[hid].standing * 0.3
-    if night || mourning || approval < bar - 25.0 {
+    if preview == HH_REFUSED {
         hh_emit(mut w, HH_EV_REFUSED, person, HH_NONE, hid,
-            approval)
+            hh_approval_of(w, person, hid))
         return HH_REFUSED
     }
-    if !hh_anyone_home_awake(w, hid) {
+    if preview == HH_NO_ANSWER {
         hh_emit(mut w, HH_EV_NO_ANSWER, person, HH_NONE,
             hid, 0.0)
         return HH_NO_ANSWER
@@ -496,15 +1328,47 @@ pub fn hh_knock(mut w: HhWorld, person: u64, door_id: u64)
 // (or festival: doors open to all by day).
 pub fn hh_step(mut w: HhWorld, dt: f64) {
     w.clock = w.clock + dt
+    // Approval for every due knocker in one court scan:
+    // per-door hh_approval_of is O(doors x courts), the
+    // quadratic the soak scale bench measures. One door
+    // per household, so household -> knocker/approval
+    // tables are exact (member/refused rules preserved).
+    let due_approval = Vec.filled<f64>(
+        w.households.len(), 25.0)
+    let due_person = Vec.filled<u64>(
+        w.households.len(), HH_NONE)
+    let any_due = false
+    for di in 0..w.doors.len() {
+        let door = w.doors[di]
+        if door.knocker != HH_NONE
+            && w.clock >= door.knock_answer_at {
+            due_person[door.household] = door.knocker
+            any_due = true
+            if hh_is_member(w, door.knocker,
+                door.household) {
+                due_approval[door.household] = 100.0
+            }
+        }
+    }
+    if any_due {
+        for c in w.courts {
+            if c.household < due_person.len()
+                && due_person[c.household] == c.suitor
+                && due_approval[c.household] < 100.0 {
+                due_approval[c.household] =
+                    if c.stage == HH_COURT_REFUSED { 10.0 }
+                    else { c.approval }
+            }
+        }
+    }
     for di in 0..w.doors.len() {
         let door = w.doors[di].clone()
         let hid = door.household
         if door.knocker != HH_NONE
             && w.clock >= door.knock_answer_at {
             let person = door.knocker
-            let approval = hh_approval_of(w, person, hid)
-            let bar = 20.0
-                + w.households[hid].standing * 0.3
+            let approval = due_approval[hid]
+            let bar = hh_approval_bar(w, hid)
             let festival = w.households[hid].festival
                 && w.hour >= 8.0 && w.hour < 20.0
             door.knocker = HH_NONE
@@ -541,7 +1405,8 @@ pub fn hh_enter(mut w: HhWorld, person: u64, door_id: u64)
     if door_id >= w.doors.len() { return HH_REFUSED }
     let door = w.doors[door_id].clone()
     let hid = door.household
-    if hh_is_member(w, person, hid) {
+    let preview = hh_enter_preview(w, person, door_id)
+    if preview == HH_ADMIT {
         door.open_frac = 1.0
         w.doors[door_id] = door
         if person < w.persons.len() {
@@ -551,18 +1416,7 @@ pub fn hh_enter(mut w: HhWorld, person: u64, door_id: u64)
         }
         return HH_ADMIT
     }
-    if door.admitted == person
-        && door.admitted_until_day >= w.day {
-        door.open_frac = 1.0
-        w.doors[door_id] = door
-        if person < w.persons.len() {
-            let p = w.persons[person].clone()
-            p.home_now = true
-            w.persons[person] = p
-        }
-        return HH_ADMIT
-    }
-    if door.locked {
+    if preview == HH_REFUSED {
         hh_emit(mut w, HH_EV_REFUSED, person, HH_NONE, hid,
             0.0)
         return HH_REFUSED
@@ -577,7 +1431,7 @@ pub fn hh_set_locked(mut w: HhWorld, person: u64,
     door_id: u64, locked: bool) -> bool {
     if door_id >= w.doors.len() { return false }
     let door = w.doors[door_id].clone()
-    if !hh_is_member(w, person, door.household) {
+    if !hh_can_set_locked(w, person, door_id) {
         return false
     }
     if door.locked == locked { return true }
@@ -606,11 +1460,41 @@ pub fn hh_door_face(w: HhWorld, door_id: u64) -> HhDoorFace {
         return HhDoorFace { paint: hh_status_paint(0u64),
             bands: 0u64, studs: 0u64, knocker: 0u64,
             wreath: HH_WREATH_NONE, lamp_lit: false,
-            bar: true, threshold_clear: false, mark: 0u64 }
+            bar: true, threshold_clear: false, mark: 0u64,
+            door_id: HH_NONE, household: HH_NONE,
+            status: 0u64, material: 0u64, pips: 0u64,
+            identity_colour: 0u64, identity_knocker: 0u64,
+            identity_pattern: 0u64,
+            identity_rgb: col(0.0, 0.0, 0.0),
+            locked: true, open_frac: 0.0,
+            knocker_person: HH_NONE, admitted: HH_NONE }
     }
+    let hid = w.doors[door_id].household
+    // Threshold clear = today's snow/sweep job for this
+    // house is done (or none was assigned). Today's jobs
+    // are a suffix; never scan history for one door.
+    let threshold = true
+    for ji in hh_today_job_start(w)..w.jobs.len() {
+        let job = w.jobs[ji]
+        if job.household == hid
+            && (job.kind == HH_JOB_SNOW
+                || job.kind == HH_JOB_SWEEP)
+            && job.state != HH_JOB_DONE {
+            threshold = false
+        }
+    }
+    hh_door_face_with(w, door_id, hh_members(w, hid).len(),
+        threshold, hh_anyone_home_awake(w, hid))
+}
+
+// Face from precomputed counts: dawn table builds these
+// for every house in single passes instead of rescanning
+// persons/jobs per door (O(houses x persons) before).
+fn hh_door_face_with(w: HhWorld, door_id: u64,
+    members: u64, threshold: bool, lamp_lit: bool)
+    -> HhDoorFace {
     let door = w.doors[door_id]
     let h = w.households[door.household]
-    let members = hh_members(w, door.household).len()
     let wreath = if h.wreath != HH_WREATH_NONE
         && h.wreath_until_day >= w.day {
         h.wreath
@@ -619,18 +1503,11 @@ pub fn hh_door_face(w: HhWorld, door_id: u64) -> HhDoorFace {
     } else {
         HH_WREATH_NONE
     }
-    // Threshold clear = today's snow/sweep job for this house
-    // is done (or none was assigned).
-    let threshold = true
-    for job in w.jobs {
-        if job.household == door.household
-            && job.day == w.day
-            && (job.kind == HH_JOB_SNOW
-                || job.kind == HH_JOB_SWEEP)
-            && job.state != HH_JOB_DONE {
-            threshold = false
-        }
-    }
+    // Identity layer from the memory door grammar, so
+    // household face, registry face and mural strip all
+    // name the same house the same way.
+    let identity = door_face_wreath(door.household,
+        h.status, wreath != HH_WREATH_NONE)
     HhDoorFace {
         paint: hh_status_paint(h.status),
         bands: std.num.min(members, 6u64),
@@ -638,11 +1515,105 @@ pub fn hh_door_face(w: HhWorld, door_id: u64) -> HhDoorFace {
         knocker: if h.standing >= 70.0 { 2u64 }
             else if h.standing >= 35.0 { 1u64 } else { 0u64 },
         wreath: wreath,
-        lamp_lit: hh_anyone_home_awake(w, door.household),
+        lamp_lit: lamp_lit,
         bar: door.locked,
         threshold_clear: threshold,
         mark: door.household % 8u64,
+        door_id: door.id,
+        household: door.household,
+        status: h.status,
+        material: identity.material,
+        pips: identity.pips,
+        identity_colour: identity.colour,
+        identity_knocker: identity.knocker,
+        identity_pattern: identity.pattern,
+        identity_rgb: col(identity.r, identity.g,
+            identity.b),
+        locked: door.locked,
+        open_frac: door.open_frac,
+        knocker_person: door.knocker,
+        admitted: door.admitted,
     }
+}
+
+// All door layers for one person, previewed together.
+pub fn hh_door_layers(w: HhWorld, door_id: u64,
+    person: u64) -> HhDoorLayers {
+    let face = hh_door_face(w, door_id)
+    let hid = face.household
+    HhDoorLayers {
+        door_id: door_id, household: hid, face: face,
+        person: person,
+        is_member: hid != HH_NONE
+            && hh_is_member(w, person, hid),
+        approval: if hid == HH_NONE { 0.0 } else {
+            hh_approval_of(w, person, hid) },
+        approval_bar: if hid == HH_NONE { 100.0 } else {
+            hh_approval_bar(w, hid) },
+        knock_preview: hh_knock_preview(w, person,
+            door_id),
+        enter_preview: hh_enter_preview(w, person,
+            door_id),
+        can_set_locked: hh_can_set_locked(w, person,
+            door_id),
+    }
+}
+
+// Layer consistency audit: identity decodes back to the
+// household, status paint/material/pips agree, bar is
+// the lock, lamp/bands/wreath match live household
+// state, and the household's door pointer is this door.
+pub fn hh_door_layers_consistent(w: HhWorld,
+    door_id: u64) -> bool {
+    if door_id >= w.doors.len() { return false }
+    let door = w.doors[door_id]
+    if door.household >= w.households.len() {
+        return false
+    }
+    let h = w.households[door.household]
+    if h.door != door_id || door.id != door_id {
+        return false
+    }
+    let face = hh_door_face(w, door_id)
+    let identity = door_face_wreath(door.household,
+        h.status, face.wreath != HH_WREATH_NONE)
+    let (decoded_hh, decoded_status)
+        = door_face_decode(identity)
+    let paint = hh_status_paint(h.status)
+    decoded_hh == door.household
+        && decoded_status == h.status
+        && face.door_id == door_id
+        && face.household == door.household
+        && face.status == h.status
+        && face.material == h.status
+        && face.pips == h.status
+        && face.paint.r == paint.r
+        && face.paint.g == paint.g
+        && face.paint.b == paint.b
+        && face.identity_colour == identity.colour
+        && face.identity_knocker == identity.knocker
+        && face.identity_pattern == identity.pattern
+        && face.bar == door.locked
+        && face.locked == door.locked
+        && face.open_frac == door.open_frac
+        && face.knocker_person == door.knocker
+        && face.admitted == door.admitted
+        && face.bands == std.num.min(
+            hh_members(w, door.household).len(), 6u64)
+        && face.lamp_lit
+            == hh_anyone_home_awake(w, door.household)
+}
+
+// Sync the memory door registry from household truth:
+// one record per household, name house-<id>, status and
+// position from the household door. Idempotent.
+pub fn hh_door_registry_sync(w: HhWorld,
+    mut reg: DoorRegistry) -> u64 {
+    for h in w.households {
+        door_register(mut reg, "house-${h.id}", h.id,
+            h.status, w.doors[h.door].pos)
+    }
+    w.households.len()
 }
 
 // Draw the face: slab in status paint, one pale band per
@@ -672,6 +1643,26 @@ pub fn hh_door_face_tris(w: HhWorld, door_id: u64)
         v3(1.0, 2.1, 0.08), face.paint, -yaw)
     add_box(mut tris, hh_door_at(door, right, fwd, 0.0, 2.16, 0.0),
         v3(1.16, 0.12, 0.12), dark, -yaw)
+    // Identity chip (household colour) + status pips on
+    // the lintel + identity pattern ticks at the foot:
+    // whose house, how it stands, readable together.
+    add_box(mut tris,
+        hh_door_at(door, right, fwd, -0.62, 1.80, 0.10),
+        v3(0.16, 0.30, 0.06), face.identity_rgb, -yaw)
+    for p in 0..face.pips {
+        add_box(mut tris,
+            hh_door_at(door, right, fwd,
+                -0.30 + p.to_f64() * 0.20, 2.16, 0.08),
+            v3(0.10, 0.08, 0.05),
+            col(1.0, 0.85, 0.40), -yaw)
+    }
+    for p in 0..(face.identity_pattern % 4u64) + 1u64 {
+        add_box(mut tris,
+            hh_door_at(door, right, fwd,
+                -0.30 + p.to_f64() * 0.20, 0.12, 0.06),
+            v3(0.10, 0.05, 0.04), face.identity_rgb,
+            -yaw)
+    }
     // Bands: one per member, pale, across the slab.
     for b in 0..face.bands {
         let y = 0.35 + b.to_f64() * 0.28
@@ -773,19 +1764,27 @@ fn hh_able_for(w: HhWorld, household: u64, kind: u64)
     out
 }
 
+// Returns the job INDEX (ids are monotonic in job.id and
+// survive pruning; indices are for immediate use).
 pub fn hh_rota_assign(mut w: HhWorld, household: u64,
     kind: u64, patch_pos: Vec<V3>) -> u64 {
     // One job of a kind per house per day, whoever asks.
-    for job in w.jobs {
-        if job.household == household && job.day == w.day
-            && job.kind == kind {
-            return job.id
+    // Today's jobs are a suffix (chronological append).
+    for ji in hh_today_job_start(w)..w.jobs.len() {
+        let job = w.jobs[ji]
+        if job.household == household && job.kind == kind {
+            return ji
         }
     }
     let able = hh_able_for(w, household, kind)
     let assignee = if able.is_empty() { HH_NONE } else {
         able[(w.day + household) % able.len()]
     }
+    hh_rota_push(mut w, household, kind, assignee, patch_pos)
+}
+
+fn hh_rota_push(mut w: HhWorld, household: u64,
+    kind: u64, assignee: u64, patch_pos: Vec<V3>) -> u64 {
     let patches = Vec.new<HhPatch>()
     for pos in patch_pos {
         patches.push(HhPatch { pos: pos, cleared: 0.0 })
@@ -793,7 +1792,9 @@ pub fn hh_rota_assign(mut w: HhWorld, household: u64,
     let start = if patches.is_empty() {
         v3(0.0, 0.0, 0.0)
     } else { patches[0u64].pos }
-    let id = w.jobs.len()
+    let id = w.next_job_id
+    w.next_job_id = id + 1u64
+    let idx = w.jobs.len()
     w.jobs.push(HhJob { id: id, household: household,
         kind: kind, assignee: assignee, day: w.day,
         state: HH_JOB_OPEN, patches: patches,
@@ -801,20 +1802,38 @@ pub fn hh_rota_assign(mut w: HhWorld, household: u64,
         swings: 0u64 })
     hh_emit(mut w, HH_EV_ROTA_ASSIGNED, assignee, HH_NONE,
         household, kind.to_f64())
-    id
+    idx
 }
 
-// Default day rota: snow path from each door, 6 patches out.
+// Default day rota: snow path from each door, 6 patches
+// out. Single passes throughout: today's snow jobs and
+// able members per house are gathered once, not rescanned
+// per house (was O(houses x (jobs + persons)) nightly).
 pub fn hh_rota_assign_day(mut w: HhWorld) {
-    for hi in 0..w.households.len() {
-        let has = false
-        for job in w.jobs {
-            if job.household == hi && job.day == w.day
-                && job.kind == HH_JOB_SNOW {
-                has = true
-            }
+    let has = Vec.filled<bool>(w.households.len(), false)
+    for ji in hh_today_job_start(w)..w.jobs.len() {
+        let job = w.jobs[ji]
+        if job.kind == HH_JOB_SNOW
+            && job.household < has.len() {
+            has[job.household] = true
         }
-        if has { continue }
+    }
+    // Able for snow: member, not child, not elder.
+    let able = Vec.new<Vec<u64>>()
+    for _hi in 0..w.households.len() {
+        able.push(Vec.new<u64>())
+    }
+    for p in w.persons {
+        if p.household != HH_NONE
+            && p.household < able.len()
+            && p.role != HH_ROLE_GUEST
+            && p.role != HH_ROLE_CHILD
+            && p.role != HH_ROLE_ELDER {
+            able[p.household].push(p.id)
+        }
+    }
+    for hi in 0..w.households.len() {
+        if has[hi] { continue }
         let door = w.doors[w.households[hi].door]
         let fwd = v3(door.yaw.sin(), 0.0, -door.yaw.cos())
         let pos = Vec.new<V3>()
@@ -822,7 +1841,9 @@ pub fn hh_rota_assign_day(mut w: HhWorld) {
             pos.push(vadd(door.pos,
                 vscale(fwd, 0.8 + k.to_f64() * 0.9)))
         }
-        hh_rota_assign(mut w, hi, HH_JOB_SNOW, pos)
+        let assignee = if able[hi].is_empty() { HH_NONE }
+            else { able[hi][(w.day + hi) % able[hi].len()] }
+        hh_rota_push(mut w, hi, HH_JOB_SNOW, assignee, pos)
     }
 }
 
@@ -839,17 +1860,20 @@ pub fn hh_shovel_pose(phase: f64) -> (f64, f64) {
 
 // Step all open jobs: worker walks patch to patch, shovels.
 pub fn hh_rota_step(mut w: HhWorld, dt: f64) {
-    for ji in 0..w.jobs.len() {
-        let job = w.jobs[ji].clone()
-        if job.state == HH_JOB_DONE
-            || job.state == HH_JOB_MISSED
-            || job.day != w.day
-            || job.assignee == HH_NONE
-            || job.patch_idx >= job.patches.len() {
+    // Today's jobs only (suffix), and no clone (patches
+    // vec included) for jobs that cannot move: this runs
+    // per frame, history must not tax it.
+    for ji in hh_today_job_start(w)..w.jobs.len() {
+        let head = w.jobs[ji]
+        if head.state == HH_JOB_DONE
+            || head.state == HH_JOB_MISSED
+            || head.assignee == HH_NONE
+            || head.patch_idx >= head.patches.len() {
             // Unassigned = nobody able: stays open, missed
             // at night. No ghost worker.
             continue
         }
+        let job = head.clone()
         job.state = HH_JOB_WORKING
         let patch = job.patches[job.patch_idx].clone()
         let dx = patch.pos.x - job.worker_pos.x
@@ -1007,6 +2031,10 @@ pub struct HhCourtResult {
     stage: u64
     approval: f64
     reason: u64 // HH_REFUSE_* when !ok
+    gift_kind: u64 // HH_GIFT_* for gift actions
+    gift_reaction: f64 // -1/0/+1 for gift actions
+    bark: Bark // attributed reaction/hint, or invalid
+    trace: u64 // rival trace id left, or HH_NONE
 }
 
 fn hh_court_approval(mut w: HhWorld, suitor: u64,
@@ -1054,6 +2082,9 @@ pub fn hh_court_begin(mut w: HhWorld, suitor: u64,
         h.wreath_until_day = w.day + 30u64
         w.households[hid] = h
     }
+    // Interest itself is the first rival trace.
+    hh_trace_add(mut w, suitor, target, hid,
+        HH_TRACE_INTEREST, 20.0, HH_GIFT_NONE)
     id
 }
 
@@ -1092,16 +2123,21 @@ pub fn hh_family_set_veto(mut w: HhWorld, member: u64,
 pub fn hh_court_leading(w: HhWorld, target: u64) -> u64 {
     let best = HH_NONE
     let best_score = -1.0
+    let best_trace = 0u64
     for c in w.courts {
         if c.target != target
             || c.stage == HH_COURT_REFUSED {
             continue
         }
-        let score = c.approval + c.tasks.to_f64() * 6.0
-            + c.gifts.to_f64() * 3.0
-            + c.days_seen.to_f64() * 2.0
-        if score > best_score {
+        let score = hh_court_score(c.clone())
+        // Ties go to the most recent observable deed,
+        // not to whoever began first.
+        let last = hh_last_trace_day(w, c.suitor, target)
+        if score > best_score
+            || (score == best_score
+                && last > best_trace) {
             best_score = score
+            best_trace = last
             best = c.suitor
         }
     }
@@ -1111,7 +2147,18 @@ pub fn hh_court_leading(w: HhWorld, target: u64) -> u64 {
 fn hh_court_result(w: HhWorld, ci: u64, ok: bool,
     reason: u64) -> HhCourtResult {
     HhCourtResult { ok: ok, stage: w.courts[ci].stage,
-        approval: w.courts[ci].approval, reason: reason }
+        approval: w.courts[ci].approval, reason: reason,
+        gift_kind: HH_GIFT_NONE, gift_reaction: 0.0,
+        bark: bark_new(PAWN_NONE, BARK_REASON_NONE, ""),
+        trace: HH_NONE }
+}
+
+fn hh_court_closed() -> HhCourtResult {
+    HhCourtResult { ok: false, stage: HH_COURT_REFUSED,
+        approval: 0.0, reason: HH_REFUSE_CLOSED,
+        gift_kind: HH_GIFT_NONE, gift_reaction: 0.0,
+        bark: bark_new(PAWN_NONE, BARK_REASON_NONE, ""),
+        trace: HH_NONE }
 }
 
 // Auto-advance stages whose gates are met (never past a veto,
@@ -1131,14 +2178,26 @@ fn hh_court_advance(mut w: HhWorld, ci: u64) {
     w.courts[ci] = c
 }
 
+// Typed gift: kind is judged against the target's
+// tastes. hh_court_act's gift is the legacy untyped
+// (neutral) form.
+pub fn hh_court_gift(mut w: HhWorld, suitor: u64,
+    target: u64, kind: u64, value: f64) -> HhCourtResult {
+    hh_court_act_kind(mut w, suitor, target, HH_ACT_GIFT,
+        value, kind)
+}
+
 pub fn hh_court_act(mut w: HhWorld, suitor: u64,
     target: u64, action: u64, value: f64) -> HhCourtResult {
+    hh_court_act_kind(mut w, suitor, target, action,
+        value, HH_GIFT_NONE)
+}
+
+fn hh_court_act_kind(mut w: HhWorld, suitor: u64,
+    target: u64, action: u64, value: f64, gift_kind: u64)
+    -> HhCourtResult {
     let ci = hh_court_begin(mut w, suitor, target)
-    if ci == HH_NONE {
-        return HhCourtResult { ok: false,
-            stage: HH_COURT_REFUSED, approval: 0.0,
-            reason: HH_REFUSE_CLOSED }
-    }
+    if ci == HH_NONE { return hh_court_closed() }
     let c0 = w.courts[ci].clone()
     if c0.stage == HH_COURT_REFUSED
         || c0.stage == HH_COURT_MARRIED_IN
@@ -1175,9 +2234,22 @@ pub fn hh_court_act(mut w: HhWorld, suitor: u64,
         w.courts[ci] = c
         hh_emit(mut w, HH_EV_MET_FAMILY, suitor, target,
             hid, 0.0)
+        let trace = hh_trace_add(mut w, suitor, target,
+            hid, HH_TRACE_MEET, 5.0, HH_GIFT_NONE)
         hh_court_approval(mut w, suitor, hid, 5.0)
         hh_court_advance(mut w, ci)
-        return hh_court_result(w, ci, true, HH_REFUSE_NONE)
+        let result = hh_court_result(w, ci, true,
+            HH_REFUSE_NONE)
+        result.trace = trace
+        // Meeting the family reveals the target's tastes:
+        // the head (or target) says what they like.
+        let speaker = if w.households[hid].head
+            != HH_NONE {
+            w.households[hid].head
+        } else { target }
+        result.bark = hh_gift_hint_bark(w, speaker,
+            target)
+        return result
     }
     if c0.stage == HH_COURT_INTERESTED {
         return hh_court_result(w, ci, false,
@@ -1201,23 +2273,51 @@ pub fn hh_court_act(mut w: HhWorld, suitor: u64,
         }
         w.courts[ci] = c
         hh_court_approval(mut w, suitor, hid, 2.0)
+        let trace = hh_trace_add(mut w, suitor, target,
+            hid, HH_TRACE_TALK, 2.0, HH_GIFT_NONE)
+        hh_court_advance(mut w, ci)
+        let result = hh_court_result(w, ci, true,
+            HH_REFUSE_NONE)
+        result.trace = trace
+        result.bark = hh_gift_hint_bark(w, target,
+            target)
+        return result
     } else if action == HH_ACT_GIFT {
         if c0.gift_day == w.day {
             return hh_court_result(w, ci, false,
                 HH_REFUSE_TOO_SOON)
         }
+        let reaction = hh_gift_reaction(w, target,
+            gift_kind)
+        let delta = hh_gift_delta(w, target, gift_kind,
+            value)
         let c = w.courts[ci].clone()
         c.gift_day = w.day
-        c.gifts = c.gifts + 1u64
+        // A disliked gift is not generosity proof.
+        if reaction >= 0.0 {
+            c.gifts = c.gifts + 1u64
+        }
         if !seen_today {
             c.days_seen = c.days_seen + 1u64
             c.last_day = w.day
         }
         w.courts[ci] = c
         hh_emit(mut w, HH_EV_GIFT, suitor, target, hid,
-            value)
-        hh_court_approval(mut w, suitor, hid,
-            clampf(value, 0.0, 8.0))
+            delta)
+        hh_emit(mut w, HH_EV_GIFT_REACTION, target,
+            suitor, hid, reaction)
+        let trace = hh_trace_add(mut w, suitor, target,
+            hid, HH_TRACE_GIFT, delta, gift_kind)
+        hh_court_approval(mut w, suitor, hid, delta)
+        hh_court_advance(mut w, ci)
+        let result = hh_court_result(w, ci, true,
+            HH_REFUSE_NONE)
+        result.gift_kind = gift_kind
+        result.gift_reaction = reaction
+        result.bark = hh_gift_reaction_bark(w, target,
+            gift_kind)
+        result.trace = trace
+        return result
     } else if action == HH_ACT_TASK {
         if c0.task_day == w.day {
             return hh_court_result(w, ci, false,
@@ -1225,7 +2325,7 @@ pub fn hh_court_act(mut w: HhWorld, suitor: u64,
         }
         // Deed: finish today's open rota job for the house.
         let job_idx = HH_NONE
-        for ji in 0..w.jobs.len() {
+        for ji in hh_today_job_start(w)..w.jobs.len() {
             if w.jobs[ji].household == hid
                 && w.jobs[ji].day == w.day
                 && w.jobs[ji].state != HH_JOB_DONE
@@ -1260,7 +2360,14 @@ pub fn hh_court_act(mut w: HhWorld, suitor: u64,
             c.last_day = w.day
         }
         w.courts[ci] = c
+        let trace = hh_trace_add(mut w, suitor, target,
+            hid, HH_TRACE_WORK, 12.0, HH_GIFT_NONE)
         hh_court_approval(mut w, suitor, hid, 12.0)
+        hh_court_advance(mut w, ci)
+        let result = hh_court_result(w, ci, true,
+            HH_REFUSE_NONE)
+        result.trace = trace
+        return result
     } else if action == HH_ACT_PROPOSE {
         hh_court_advance(mut w, ci)
         let c = w.courts[ci].clone()
@@ -1285,6 +2392,9 @@ pub fn hh_court_act(mut w: HhWorld, suitor: u64,
                 && other.suitor != suitor
                 && (other.stage == HH_COURT_BETROTHED
                     || other.stage == HH_COURT_MARRIED_IN) {
+                hh_trace_add(mut w, suitor, target,
+                    hid, HH_TRACE_PROPOSE, 0.0,
+                    HH_GIFT_NONE)
                 return hh_court_result(w, ci, false,
                     HH_REFUSE_RIVAL_CHOSEN)
             }
@@ -1295,6 +2405,9 @@ pub fn hh_court_act(mut w: HhWorld, suitor: u64,
                 && other.suitor != suitor
                 && other.stage != HH_COURT_REFUSED
                 && other.approval > c.approval + 15.0 {
+                hh_trace_add(mut w, suitor, target,
+                    hid, HH_TRACE_PROPOSE, 0.0,
+                    HH_GIFT_NONE)
                 return hh_court_result(w, ci, false,
                     HH_REFUSE_RIVAL_AHEAD)
             }
@@ -1307,6 +2420,9 @@ pub fn hh_court_act(mut w: HhWorld, suitor: u64,
         w.courts[ci] = c.clone()
         hh_emit(mut w, HH_EV_BETROTHED, suitor, target,
             hid, c.approval)
+        let trace = hh_trace_add(mut w, suitor, target,
+            hid, HH_TRACE_PROPOSE, c.approval,
+            HH_GIFT_NONE)
         // Rivals are refused, with the reason on record.
         for oi in 0..w.courts.len() {
             let other = w.courts[oi].clone()
@@ -1319,9 +2435,15 @@ pub fn hh_court_act(mut w: HhWorld, suitor: u64,
                 w.courts[oi] = other
                 hh_emit(mut w, HH_EV_COURT_REFUSED,
                     rival_id, target, hid, 7.0)
+                hh_trace_add(mut w, rival_id, target,
+                    hid, HH_TRACE_REFUSED, 7.0,
+                    HH_GIFT_NONE)
             }
         }
-        return hh_court_result(w, ci, true, HH_REFUSE_NONE)
+        let result = hh_court_result(w, ci, true,
+            HH_REFUSE_NONE)
+        result.trace = trace
+        return result
     } else {
         return hh_court_result(w, ci, false,
             HH_REFUSE_CLOSED)
@@ -1335,21 +2457,25 @@ pub fn hh_court_act(mut w: HhWorld, suitor: u64,
 pub fn hh_court_marry(mut w: HhWorld, suitor: u64,
     target: u64) -> HhCourtResult {
     let ci = hh_court_begin(mut w, suitor, target)
-    if ci == HH_NONE {
-        return HhCourtResult { ok: false,
-            stage: HH_COURT_REFUSED, approval: 0.0,
-            reason: HH_REFUSE_CLOSED }
-    }
+    if ci == HH_NONE { return hh_court_closed() }
     let c = w.courts[ci].clone()
     if c.stage != HH_COURT_BETROTHED {
         return hh_court_result(w, ci, false,
             HH_REFUSE_LOW_APPROVAL)
     }
+    // Latest betrothal for this suitor: scan the log
+    // backwards and stop at the first hit (it is recent;
+    // a forward scan taxed every marriage with all of
+    // history). Same result as the old last-match scan.
     let betroth_day = w.day
-    for e in w.events {
+    let ei = w.events.len()
+    while ei > 0u64 {
+        ei = ei - 1u64
+        let e = w.events[ei]
         if e.kind == HH_EV_BETROTHED
             && e.actor == suitor {
             betroth_day = e.day
+            break
         }
     }
     if w.day <= betroth_day {
@@ -1400,7 +2526,8 @@ pub fn hh_court_marry(mut w: HhWorld, suitor: u64,
 //   6. Relationships: rel_home drifts to household mean;
 //      hungry+cold houses quarrel (deterministic); courtship
 //      neglect decay (-3 if suitor absent yesterday, floor at
-//      stage gate); wreaths expire.
+//      stage gate); wreaths expire; rival traces older
+//      than HH_TRACE_MAX_AGE_DAYS fade (events never do).
 //   7. Day++ , hour = 07:00, members wake; WOKE per household.
 //   8. New day rota assigned; morning summary built.
 // Reordering breaks tests on purpose: guests must not eat,
@@ -1428,7 +2555,13 @@ pub fn hh_sleep_reckon(mut w: HhWorld) -> HhMorning {
     let guests_left: u64 = 0
     for pi in 0..w.persons.len() {
         let p = w.persons[pi].clone()
+        // Only guests still in a house depart: a departed
+        // guest keeps the guest role homeless, and must
+        // not re-depart (count + event) every night after
+        // -- soak found guests-left at 222 per 100 nights
+        // for 3 rotating guests.
         if p.role == HH_ROLE_GUEST
+            && p.household != HH_NONE
             && p.guest_until_day <= w.day {
             let hid = p.household
             p.household = HH_NONE
@@ -1439,21 +2572,23 @@ pub fn hh_sleep_reckon(mut w: HhWorld) -> HhMorning {
                 hid, 0.0)
         }
     }
-    // 3. Rota reckoning + re-snow.
+    // 3. Rota reckoning + re-snow. Today's jobs are a
+    // suffix; older jobs were reckoned on their own
+    // night and are pruned below, so this never walks
+    // (or clones) all of history -- it did, nightly,
+    // O(houses x days) with patches cloned per job.
     let jobs_done: u64 = 0
     let jobs_missed: u64 = 0
-    for ji in 0..w.jobs.len() {
+    for ji in hh_today_job_start(w)..w.jobs.len() {
         let job = w.jobs[ji].clone()
-        if job.day == w.day {
-            if job.state == HH_JOB_DONE {
-                jobs_done = jobs_done + 1u64
-            } else if job.state != HH_JOB_MISSED {
-                job.state = HH_JOB_MISSED
-                jobs_missed = jobs_missed + 1u64
-                hh_emit(mut w, HH_EV_ROTA_MISSED,
-                    job.assignee, HH_NONE, job.household,
-                    job.kind.to_f64())
-            }
+        if job.state == HH_JOB_DONE {
+            jobs_done = jobs_done + 1u64
+        } else if job.state != HH_JOB_MISSED {
+            job.state = HH_JOB_MISSED
+            jobs_missed = jobs_missed + 1u64
+            hh_emit(mut w, HH_EV_ROTA_MISSED,
+                job.assignee, HH_NONE, job.household,
+                job.kind.to_f64())
         }
         for pi in 0..job.patches.len() {
             let patch = job.patches[pi].clone()
@@ -1462,38 +2597,58 @@ pub fn hh_sleep_reckon(mut w: HhWorld) -> HhMorning {
         }
         w.jobs[ji] = job
     }
-    // 4. Eat.
+    // Prune jobs older than today: kept set is today +
+    // tomorrow's (assigned in step 8), bounded by houses
+    // x kinds x 2 however long the world runs. The event
+    // log keeps the history; jobs are working state.
+    let keep_from = hh_today_job_start(w)
+    if keep_from > 0u64 {
+        let kept = Vec.new<HhJob>()
+        for ji in keep_from..w.jobs.len() {
+            kept.push(w.jobs[ji].clone())
+        }
+        w.jobs = kept
+    }
+    // 4. Eat. One pass over persons (was houses x
+    // persons): within a house, person order still
+    // decides who eats when food runs short, and ATE
+    // events still emit in household order.
     let food_used: f64 = 0.0
     let hungry: u64 = 0
-    for hi in 0..w.households.len() {
-        let h = w.households[hi].clone()
+    let food_left = Vec.new<f64>()
+    let fed_count = Vec.filled<f64>(
+        w.households.len(), 0.0)
+    for h in w.households { food_left.push(h.food) }
+    for pi in 0..w.persons.len() {
+        let p0 = w.persons[pi]
         // Members + guests still staying (expired guests
         // already left in step 2, before they could eat).
-        let members = Vec.new<u64>()
-        for p in w.persons {
-            if p.household == hi { members.push(p.id) }
+        if p0.household == HH_NONE
+            || p0.household >= food_left.len()
+            || !p0.home_now { continue }
+        let p = p0.clone()
+        if food_left[p0.household] >= 1.0 {
+            food_left[p0.household]
+                = food_left[p0.household] - 1.0
+            food_used = food_used + 1.0
+            fed_count[p0.household]
+                = fed_count[p0.household] + 1.0
+            p.hunger = clampf(p.hunger - 45.0, 0.0, 100.0)
+        } else {
+            hungry = hungry + 1u64
+            p.hunger = clampf(p.hunger + 25.0, 0.0, 100.0)
         }
-        let fed: f64 = 0.0
-        for mid in members {
-            if !w.persons[mid].home_now { continue }
-            if h.food >= 1.0 {
-                h.food = h.food - 1.0
-                food_used = food_used + 1.0
-                fed = fed + 1.0
-                let p = w.persons[mid].clone()
-                p.hunger = clampf(p.hunger - 45.0, 0.0, 100.0)
-                w.persons[mid] = p
-            } else {
-                hungry = hungry + 1u64
-                let p = w.persons[mid].clone()
-                p.hunger = clampf(p.hunger + 25.0, 0.0, 100.0)
-                w.persons[mid] = p
-            }
+        w.persons[pi] = p
+    }
+    for hi in 0..w.households.len() {
+        if food_left[hi] != w.households[hi].food {
+            let h = w.households[hi].clone()
+            h.food = food_left[hi]
+            w.households[hi] = h
         }
-        w.households[hi] = h
-        if fed > 0.0 {
+        if fed_count[hi] > 0.0 {
             hh_emit(mut w, HH_EV_ATE, HH_NONE, HH_NONE, hi,
-                fed)
+                fed_count[hi])
         }
     }
     // 5. Sleep.
@@ -1515,29 +2670,52 @@ pub fn hh_sleep_reckon(mut w: HhWorld) -> HhMorning {
         hh_emit(mut w, HH_EV_SLEPT, HH_NONE, HH_NONE, hi,
             w.households[hi].warmth)
     }
-    // 6. Relationships + courtship neglect + wreath expiry.
+    // 6. Relationships + courtship neglect + wreath
+    // expiry. Household means in one person pass (was
+    // hh_members rescan per house), drift in a second.
+    let rel_sum = Vec.filled<f64>(w.households.len(), 0.0)
+    let rel_count = Vec.filled<u64>(
+        w.households.len(), 0u64)
+    for p in w.persons {
+        if p.household != HH_NONE
+            && p.household < rel_sum.len()
+            && p.role != HH_ROLE_GUEST {
+            rel_sum[p.household] = rel_sum[p.household]
+                + p.rel_home
+            rel_count[p.household] = rel_count[p.household]
+                + 1u64
+        }
+    }
+    let quarrel_house = Vec.filled<bool>(
+        w.households.len(), false)
     for hi in 0..w.households.len() {
-        let members = hh_members(w, hi)
-        if members.is_empty() { continue }
-        let mean: f64 = 0.0
-        for mid in members {
-            mean = mean + w.persons[mid].rel_home
-        }
-        mean = mean / members.len().to_f64()
+        if rel_count[hi] == 0u64 { continue }
         let h = w.households[hi]
-        let quarrel = h.food <= 0.0 && h.warmth < 35.0
-        for mid in members {
-            let p = w.persons[mid].clone()
-            p.rel_home = clampf(
-                p.rel_home + (mean - p.rel_home) * 0.15
-                - if quarrel { 4.0 } else { 0.0 },
-                -100.0, 100.0)
-            w.persons[mid] = p
-        }
-        if quarrel {
+        quarrel_house[hi] = h.food <= 0.0 && h.warmth < 35.0
+    }
+    for pi in 0..w.persons.len() {
+        let p0 = w.persons[pi]
+        if p0.household == HH_NONE
+            || p0.household >= rel_sum.len()
+            || p0.role == HH_ROLE_GUEST
+            || rel_count[p0.household] == 0u64 { continue }
+        let mean = rel_sum[p0.household]
+            / rel_count[p0.household].to_f64()
+        let p = p0.clone()
+        p.rel_home = clampf(
+            p.rel_home + (mean - p.rel_home) * 0.15
+            - if quarrel_house[p0.household] { 4.0 }
+              else { 0.0 },
+            -100.0, 100.0)
+        w.persons[pi] = p
+    }
+    for hi in 0..w.households.len() {
+        if rel_count[hi] == 0u64 { continue }
+        if quarrel_house[hi] {
             hh_emit(mut w, HH_EV_QUARREL, HH_NONE, HH_NONE,
                 hi, 0.0)
         }
+        let h = w.households[hi]
         if h.wreath != HH_WREATH_NONE
             && h.wreath_until_day <= w.day {
             let hh = h.clone()
@@ -1570,6 +2748,14 @@ pub fn hh_sleep_reckon(mut w: HhWorld) -> HhMorning {
             }
         }
     }
+    // Rival traces fade; the event log keeps the record.
+    let kept = Vec.new<HhTrace>()
+    for t in w.traces {
+        if t.day + HH_TRACE_MAX_AGE_DAYS > w.day {
+            kept.push(t.clone())
+        }
+    }
+    w.traces = kept
     // 7. New day, wake.
     w.day = w.day + 1u64
     w.hour = 7.0
@@ -1593,7 +2779,7 @@ pub fn hh_sleep_reckon(mut w: HhWorld) -> HhMorning {
     for c in w.courts { approval_after = approval_after
         + c.approval }
     let delta = approval_after - approval_before
-    let line = "day ${w.day} · rota ${jobs_done} done ${jobs_missed} missed · food -${food_used} · hungry ${hungry} · rested ${rested} · approval ${delta}"
+    let line = "day ${w.day} - work ${jobs_done}/${jobs_done + jobs_missed} - food -${ui_fmt_fixed(food_used, 0u64)} - hungry ${hungry}"
     HhMorning { day: w.day, jobs_done: jobs_done,
         jobs_missed: jobs_missed, food_used: food_used,
         hungry: hungry, rested: rested,
@@ -1617,6 +2803,9 @@ pub fn hh_sleep_reckon(mut w: HhWorld) -> HhMorning {
 
 pub struct HhDawnRow {
     household: u64
+    door: u64 // unique door identity for this row
+    status: u64
+    identity_colour: u64
     day: u64
     bands: u64
     members: u64
@@ -1631,36 +2820,58 @@ pub struct HhDawnRow {
 }
 
 pub fn hh_dawn_table(w: HhWorld) -> Vec<HhDawnRow> {
+    // Single passes for members/awake/jobs/threshold:
+    // per-house rescans made dawn O(houses x persons).
+    let members = Vec.filled<u64>(w.households.len(), 0u64)
+    let awake = Vec.filled<u64>(w.households.len(), 0u64)
+    for p in w.persons {
+        if p.household == HH_NONE
+            || p.household >= members.len() { continue }
+        if p.role != HH_ROLE_GUEST {
+            members[p.household] = members[p.household] + 1u64
+        }
+        if p.home_now && p.awake {
+            awake[p.household] = awake[p.household] + 1u64
+        }
+    }
+    let jobs_open = Vec.filled<u64>(w.households.len(), 0u64)
+    let threshold = Vec.filled<bool>(
+        w.households.len(), true)
+    for ji in hh_today_job_start(w)..w.jobs.len() {
+        let job = w.jobs[ji]
+        if job.household >= jobs_open.len() { continue }
+        if job.state != HH_JOB_DONE
+            && job.state != HH_JOB_MISSED {
+            jobs_open[job.household]
+                = jobs_open[job.household] + 1u64
+        }
+        if (job.kind == HH_JOB_SNOW
+            || job.kind == HH_JOB_SWEEP)
+            && job.state != HH_JOB_DONE {
+            threshold[job.household] = false
+        }
+    }
     let rows = Vec.new<HhDawnRow>()
     for hi in 0..w.households.len() {
-        let face = hh_door_face(w, w.households[hi].door)
-        let members = hh_members(w, hi).len()
-        let awake: u64 = 0
-        for p in w.persons {
-            if p.household == hi && p.home_now && p.awake {
-                awake = awake + 1u64
-            }
-        }
-        let jobs_open: u64 = 0
-        for job in w.jobs {
-            if job.household == hi && job.day == w.day
-                && job.state != HH_JOB_DONE
-                && job.state != HH_JOB_MISSED {
-                jobs_open = jobs_open + 1u64
-            }
-        }
+        let face = hh_door_face_with(w,
+            w.households[hi].door, members[hi],
+            threshold[hi], awake[hi] > 0u64)
         let food = w.households[hi].food
         let rota = if face.threshold_clear { "clear" }
             else { "snow" }
         let door = if face.bar { "locked" } else { "open" }
         let lamp = if face.lamp_lit { "lit" } else { "dark" }
         rows.push(HhDawnRow {
-            household: hi, day: w.day, bands: face.bands,
-            members: members, awake: awake, food: food,
+            household: hi, door: face.door_id,
+            status: face.status,
+            identity_colour: face.identity_colour,
+            day: w.day, bands: face.bands,
+            members: members[hi], awake: awake[hi],
+            food: food,
             lamp_lit: face.lamp_lit, bar: face.bar,
             threshold_clear: face.threshold_clear,
-            wreath: face.wreath, jobs_open: jobs_open,
-            line: "house ${hi} day ${w.day} food ${food} awake ${awake}/${members} rota ${rota} door ${door} lamp ${lamp}" })
+            wreath: face.wreath, jobs_open: jobs_open[hi],
+            line: "house ${hi} day ${w.day} food ${food} awake ${awake[hi]}/${members[hi]} rota ${rota} door ${door} lamp ${lamp} status ${face.status}" })
     }
     rows
 }
@@ -1713,6 +2924,9 @@ pub fn hh_demo_world() -> HhWorld {
     w.households[c] = h
     // A suitor with no home of his own yet.
     hh_add_person(mut w, 8u64, HH_NONE, HH_ROLE_LODGER)
+    // Authored tastes for the demo target (person 3).
+    hh_set_gift_prefs(mut w, 3u64, HH_GIFT_FLOWERS,
+        HH_GIFT_TOOL)
     hh_rota_assign_day(mut w)
     w
 }
@@ -1870,6 +3084,43 @@ pub fn hh_self_test() -> (u64, u64, str) {
         passed = passed + 1u64
     } else { failed = failed + 1u64 }
     log = "${log}memory cap=${mem.len()}/${w5.events.len()} "
+    // Rival traces + search pairs + gift tastes + door
+    // layers, composed in the demo world.
+    let w6 = hh_demo_world()
+    let guest6 = hh_add_person(mut w6, 70u64, HH_NONE,
+        HH_ROLE_LODGER)
+    hh_guest_arrive(mut w6, guest6, 1u64, w6.day + 5u64)
+    let rival6 = hh_add_person(mut w6, 71u64, HH_NONE,
+        HH_ROLE_LODGER)
+    let suitor6 = 8u64
+    let meet6 = hh_court_act(mut w6, suitor6, 3u64,
+        HH_ACT_MEET, 0.0)
+    assert hh_court_act(mut w6, rival6, 3u64,
+        HH_ACT_MEET, 0.0).ok
+    let gift6 = hh_court_gift(mut w6, suitor6, 3u64,
+        HH_GIFT_FLOWERS, 2.0)
+    let rivals6 = hh_rivals_for(w6, 3u64)
+    let pairs6 = hh_search_pairs(w6)
+    let peripheral6: u64 = 0
+    for pair in pairs6 {
+        if pair.peripheral {
+            peripheral6 = peripheral6 + 1u64
+        }
+    }
+    if meet6.ok && bark_valid(meet6.bark)
+        && meet6.bark.line.contains("flowers")
+        && gift6.ok && gift6.gift_reaction == 1.0
+        && bark_valid(gift6.bark)
+        && gift6.bark.source == 3u64
+        && rivals6.len() == 2u64
+        && rivals6[0u64].suitor == suitor6
+        && rivals6[0u64].leading
+        && hh_traces_at_door(w6, 1u64).len() >= 4u64
+        && peripheral6 > 0u64
+        && hh_door_layers_consistent(w6, 1u64) {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+    log = "${log}rival traces=${hh_traces_for_target(w6, 3u64).len()} pairs=${pairs6.len()} peripheral=${peripheral6} "
     (passed, failed, log)
 }
 
@@ -2235,4 +3486,716 @@ test "household dawn door table refresh" {
         assert r.threshold_clear == face.threshold_clear
         assert r.wreath == face.wreath
     }
+}
+
+test "rival traces search pairs peripheral witnesses" {
+    let w = hh_demo_world()
+    // Peripheral people: a guest in the target house and
+    // the neighbouring household (door 14 m away).
+    let guest = hh_add_person(mut w, 70u64, HH_NONE,
+        HH_ROLE_LODGER)
+    assert hh_guest_arrive(mut w, guest, 1u64,
+        w.day + 5u64)
+    let suitor = 8u64
+    let rival = hh_add_person(mut w, 71u64, HH_NONE,
+        HH_ROLE_LODGER)
+    // Stranger does not know tastes before introduction.
+    assert !hh_knows_gift_pref(w, suitor, 3u64)
+    assert !bark_valid(hh_gift_hint_bark(w, suitor, 3u64))
+    // Guest (peripheral, same house) does know.
+    assert hh_knows_gift_pref(w, guest, 3u64)
+    let meet = hh_court_act(mut w, suitor, 3u64,
+        HH_ACT_MEET, 0.0)
+    assert meet.ok && meet.trace != HH_NONE
+    assert bark_valid(meet.bark)
+    assert meet.bark.line.contains("flowers")
+    assert hh_court_act(mut w, rival, 3u64, HH_ACT_MEET,
+        0.0).ok
+    let gift = hh_court_gift(mut w, suitor, 3u64,
+        HH_GIFT_FLOWERS, 2.0)
+    assert gift.ok && gift.trace != HH_NONE
+    // Knock by a suitor leaves a trace too.
+    assert hh_knock(mut w, rival, 1u64) == HH_WAIT
+    // Traces: interest+meet per suitor, gift, knock --
+    // at the target door, with peripheral witnesses
+    // (guest, elder, head, neighbour) named, never the
+    // suitor or target themself.
+    let traces = hh_traces_for_target(w, 3u64)
+    assert traces.len() >= 6u64
+    assert hh_traces_at_door(w, 1u64).len()
+        == traces.len()
+    let saw_guest = false
+    let saw_neighbour = false
+    let saw_gift_trace = false
+    for t in traces {
+        assert t.door == 1u64 && t.household == 1u64
+        assert t.pos.x == w.doors[1u64].pos.x
+        for witness in t.witnesses {
+            assert witness != t.actor
+            assert witness != t.target
+            if witness == guest { saw_guest = true }
+            if w.persons[witness].household == 0u64 {
+                saw_neighbour = true
+            }
+        }
+        if t.kind == HH_TRACE_GIFT
+            && t.gift_kind == HH_GIFT_FLOWERS {
+            saw_gift_trace = true
+        }
+    }
+    assert saw_guest && saw_neighbour && saw_gift_trace
+    // Events on the append-only log for every trace.
+    let trace_events: u64 = 0
+    for e in w.events {
+        if e.kind == HH_EV_RIVAL_TRACE {
+            trace_events = trace_events + 1u64
+        }
+    }
+    assert trace_events == traces.len()
+    // Rival field ranked, leader first.
+    let rivals = hh_rivals_for(w, 3u64)
+    assert rivals.len() == 2u64
+    assert rivals[0u64].suitor == suitor
+    assert rivals[0u64].leading
+    assert !rivals[1u64].leading
+    assert rivals[0u64].traces
+        > rivals[1u64].traces - 1u64
+    // Search pairs: who -> whom, where = target door.
+    // Suitor courts, trailing rival searches for the
+    // leader, head/elder vet, peripheral witnesses
+    // (incl. guest) search for trace-leavers. No child
+    // ever searches; nobody searches for themself.
+    let pairs = hh_search_pairs(w)
+    let court_pair = false
+    let rival_pair = false
+    let vet_pair = false
+    let guest_pair = false
+    for pair in pairs {
+        assert pair.searcher != pair.sought
+        assert w.persons[pair.searcher].role
+            != HH_ROLE_CHILD
+        assert pair.door == 1u64
+        assert pair.pos.x == w.doors[1u64].pos.x
+        if pair.reason == HH_SEARCH_COURT
+            && pair.searcher == suitor
+            && pair.sought == 3u64
+            && !pair.peripheral { court_pair = true }
+        if pair.reason == HH_SEARCH_RIVAL
+            && pair.searcher == rival
+            && pair.sought == suitor {
+            rival_pair = true
+        }
+        if pair.reason == HH_SEARCH_FAMILY_VET
+            && pair.peripheral
+            && pair.sought == suitor { vet_pair = true }
+        if pair.reason == HH_SEARCH_TRACE
+            && pair.searcher == guest
+            && pair.peripheral { guest_pair = true }
+    }
+    assert court_pair && rival_pair && vet_pair
+    assert guest_pair
+    assert hh_search_pairs_for(w, guest).len() > 0u64
+    // Sorted by priority descending.
+    for i in 1..pairs.len() {
+        assert pairs[i - 1u64].priority
+            >= pairs[i].priority
+    }
+}
+
+test "gift preferences liked disliked discovery approval" {
+    let w = hh_demo_world()
+    let suitor = 8u64
+    // Demo target likes flowers, dislikes tools.
+    assert hh_gift_reaction(w, 3u64,
+        HH_GIFT_FLOWERS) == 1.0
+    assert hh_gift_reaction(w, 3u64,
+        HH_GIFT_TOOL) == -1.0
+    assert hh_gift_reaction(w, 3u64,
+        HH_GIFT_FOOD) == 0.0
+    assert hh_gift_delta(w, 3u64, HH_GIFT_FLOWERS, 2.0)
+        > hh_gift_delta(w, 3u64, HH_GIFT_FOOD, 2.0)
+    assert hh_gift_delta(w, 3u64, HH_GIFT_TOOL, 2.0)
+        < 0.0
+    // Authored prefs validate: distinct, real kinds.
+    assert !hh_set_gift_prefs(mut w, 3u64,
+        HH_GIFT_FOOD, HH_GIFT_FOOD)
+    assert !hh_set_gift_prefs(mut w, 3u64,
+        HH_GIFT_NONE, HH_GIFT_FOOD)
+    // Talk reveals tastes (attributed to the target).
+    assert hh_court_act(mut w, suitor, 3u64, HH_ACT_MEET,
+        0.0).ok
+    let talk = hh_court_act(mut w, suitor, 3u64,
+        HH_ACT_TALK, 0.0)
+    assert talk.ok && bark_valid(talk.bark)
+    assert talk.bark.source == 3u64
+    assert talk.bark.line.contains("flowers")
+    assert talk.bark.line.contains("tool")
+    // Liked gift: boosted approval, counts as proof,
+    // reaction bark from the target.
+    let before = talk.approval
+    let liked = hh_court_gift(mut w, suitor, 3u64,
+        HH_GIFT_FLOWERS, 2.0)
+    assert liked.ok && liked.gift_reaction == 1.0
+    assert liked.approval > before + 2.0
+    assert liked.bark.source == 3u64
+    assert liked.bark.reason == BARK_GIFT_LIKED
+    let ci = hh_court_idx(w, suitor, 1u64)
+    assert w.courts[ci].gifts == 1u64
+    // Disliked gift next day: approval falls, no proof
+    // credit, disliked bark, trace still left.
+    hh_sleep_reckon(mut w)
+    w.hour = 10.0
+    let approval0 = w.courts[ci].approval
+    let disliked = hh_court_gift(mut w, suitor, 3u64,
+        HH_GIFT_TOOL, 8.0)
+    assert disliked.ok && disliked.gift_reaction == -1.0
+    assert disliked.approval < approval0
+    assert disliked.bark.reason == BARK_GIFT_DISLIKED
+    assert w.courts[ci].gifts == 1u64
+    assert disliked.trace != HH_NONE
+    // Legacy untyped gift stays neutral and counts.
+    hh_sleep_reckon(mut w)
+    w.hour = 10.0
+    let neutral = hh_court_act(mut w, suitor, 3u64,
+        HH_ACT_GIFT, 4.0)
+    assert neutral.ok && neutral.gift_reaction == 0.0
+    assert neutral.bark.reason == BARK_GIFT_NEUTRAL
+    assert w.courts[ci].gifts == 2u64
+    // Reaction events on the log.
+    let reactions: u64 = 0
+    for e in w.events {
+        if e.kind == HH_EV_GIFT_REACTION {
+            reactions = reactions + 1u64
+        }
+    }
+    assert reactions == 3u64
+}
+
+test "door layers identity status lock knock enter" {
+    let w = hh_demo_world()
+    let suitor = 8u64
+    // Every demo door: layers consistent, identity
+    // unique and decodable, status paint/material/pips
+    // agree, bar is the lock.
+    for door_id in 0..w.doors.len() {
+        assert hh_door_layers_consistent(w, door_id)
+        let face = hh_door_face(w, door_id)
+        assert face.door_id == door_id
+        assert face.household == door_id
+        assert face.bar == face.locked
+        assert face.pips == face.status
+        assert face.material == face.status
+    }
+    let face_a = hh_door_face(w, 0u64)
+    let face_b = hh_door_face(w, 1u64)
+    assert face_a.identity_colour
+        != face_b.identity_colour
+        || face_a.identity_knocker
+            != face_b.identity_knocker
+    assert face_a.paint.r != face_b.paint.r
+    // Status change repaints, identity stays.
+    assert hh_set_status(mut w, 0u64, 3u64)
+    let face_a2 = hh_door_face(w, 0u64)
+    assert face_a2.status == 3u64 && face_a2.pips == 3u64
+    assert face_a2.identity_colour
+        == face_a.identity_colour
+    assert face_a2.identity_knocker
+        == face_a.identity_knocker
+    assert hh_door_layers_consistent(w, 0u64)
+    // Registry sync agrees with household truth and is
+    // idempotent.
+    let reg = door_registry_new()
+    assert hh_door_registry_sync(w, mut reg) == 3u64
+    assert hh_door_registry_sync(w, mut reg) == 3u64
+    assert reg.doors.len() == 3u64
+    let (reg_face, found) = door_lookup(reg, "house-1")
+    assert found
+    let (decoded_hh, decoded_status)
+        = door_face_decode(reg_face)
+    assert decoded_hh == 1u64 && decoded_status == 2u64
+    assert reg_face.colour == face_b.identity_colour
+    // Knock/enter previews equal outcomes: member,
+    // suitor (wait, then answer), locked stranger,
+    // unlocked trespasser.
+    let head = w.households[1u64].head
+    let member_layers = hh_door_layers(w, 1u64, head)
+    assert member_layers.is_member
+    assert member_layers.can_set_locked
+    assert member_layers.knock_preview == HH_ADMIT
+    assert member_layers.enter_preview == HH_ADMIT
+    assert hh_knock(mut w, head, 1u64) == HH_ADMIT
+    assert hh_enter(mut w, head, 1u64) == HH_ADMIT
+    assert hh_court_act(mut w, suitor, 3u64, HH_ACT_MEET,
+        0.0).ok
+    let suitor_layers = hh_door_layers(w, 1u64, suitor)
+    assert !suitor_layers.is_member
+    assert !suitor_layers.can_set_locked
+    assert suitor_layers.knock_preview == HH_WAIT
+    assert suitor_layers.approval
+        < suitor_layers.approval_bar
+    assert hh_knock(mut w, suitor, 1u64) == HH_WAIT
+    assert hh_door_face(w, 1u64).knocker_person
+        == suitor
+    hh_step(mut w, 5.0)
+    // Locked: stranger preview refused, outcome refused;
+    // bar shows on the face. Unlocked: trespass preview.
+    assert hh_set_locked(mut w, head, 1u64, true)
+    assert hh_door_face(w, 1u64).bar
+    assert hh_door_face(w, 1u64).locked
+    assert hh_enter_preview(w, suitor, 1u64)
+        == HH_REFUSED
+    assert hh_enter(mut w, suitor, 1u64) == HH_REFUSED
+    assert !hh_set_locked(mut w, suitor, 1u64, false)
+    assert hh_set_locked(mut w, head, 1u64, false)
+    assert hh_enter_preview(w, suitor, 1u64)
+        == HH_TRESPASS
+    assert hh_enter(mut w, suitor, 1u64) == HH_TRESPASS
+    assert hh_door_layers_consistent(w, 1u64)
+    // Tris carry the layers and stay bounded.
+    let tris = hh_door_face_tris(w, 1u64)
+    assert tris.len() > 0u64 && tris.len() < 1200u64
+}
+
+test "rival trace quest bus publish and fade" {
+    let w = hh_demo_world()
+    let suitor = 8u64
+    assert hh_court_act(mut w, suitor, 3u64, HH_ACT_MEET,
+        0.0).ok
+    let gift = hh_court_gift(mut w, suitor, 3u64,
+        HH_GIFT_FLOWERS, 4.0)
+    assert gift.ok
+    // Publish the gift trace + a search pair to the
+    // quest bus; a witness near the door remembers both
+    // rivalry events (actor = npc link of the suitor).
+    let quests = quest_world_new()
+    quests.player_actor = 1u64
+    quests.witnesses.push(Witness { owner: 42u64,
+        pos: w.doors[1u64].pos, radius: 30.0 })
+    assert hh_trace_publish_quest(w, mut quests,
+        gift.trace)
+    let pairs = hh_search_pairs(w)
+    assert pairs.len() > 0u64
+    hh_search_pair_publish_quest(w, mut quests,
+        pairs[0u64])
+    let saw_trace = false
+    let saw_gift = false
+    let saw_search = false
+    for ev in quests.events {
+        if ev.kind == EV_RIVAL_TRACE { saw_trace = true }
+        if ev.kind == EV_COURT_GIFT {
+            saw_gift = true
+            assert ev.name == "flowers"
+            assert ev.target == 3u64
+        }
+        if ev.kind == EV_SEARCH_PAIR {
+            saw_search = true
+        }
+    }
+    assert saw_trace && saw_gift && saw_search
+    assert memory_query(quests, 42u64, EV_RIVAL_TRACE,
+        hh_person_bus_id(w, suitor), "") > 0.0
+    assert memory_query(quests, 42u64, EV_COURT_GIFT,
+        hh_person_bus_id(w, suitor), "flowers") > 0.0
+    // Traces fade after the max age; events do not.
+    let traces_before = w.traces.len()
+    let events_before = w.events.len()
+    for _d in 0..(HH_TRACE_MAX_AGE_DAYS + 2u64) {
+        hh_sleep_reckon(mut w)
+    }
+    assert w.traces.len() < traces_before
+    assert w.events.len() > events_before
+    let trace_events: u64 = 0
+    for e in w.events {
+        if e.kind == HH_EV_RIVAL_TRACE {
+            trace_events = trace_events + 1u64
+        }
+    }
+    assert trace_events >= traces_before
+}
+
+// Distribution: cap-8 witness selection is exactly fair
+// over a cycle -- every eligible person (any role, same
+// house or neighbour at 10 m or 19 m) witnesses equally
+// often; far/asleep/away/actor/target never do. Before
+// the rotation the first 8 ids witnessed every trace.
+test "peripheral witness distribution fair cap eight" {
+    let w = hh_world_new()
+    let eligible = Vec.new<u64>()
+    // Target house at 0: head + target + 7 more eligible.
+    let home = hh_add_household(mut w, v3(0.0, 0.0, 0.0),
+        0.0, 2u64, 50.0, 50.0)
+    eligible.push(hh_add_person(mut w, 0u64, home,
+        HH_ROLE_HEAD))
+    let target = hh_add_person(mut w, 1u64, home,
+        HH_ROLE_SPOUSE)
+    for role in [HH_ROLE_ELDER, HH_ROLE_CHILD,
+        HH_ROLE_GUEST, HH_ROLE_LODGER, HH_ROLE_LODGER,
+        HH_ROLE_ELDER, HH_ROLE_CHILD] {
+        eligible.push(hh_add_person(mut w, 2u64, home,
+            role))
+    }
+    // Neighbours at 10 m and 19 m, 8 eligible each,
+    // same role mix in both.
+    for hx in [10.0f64, -19.0] {
+        let hid = hh_add_household(mut w, v3(hx, 0.0, 0.0),
+            0.0, 1u64, 40.0, 40.0)
+        for role in [HH_ROLE_HEAD, HH_ROLE_SPOUSE,
+            HH_ROLE_CHILD, HH_ROLE_ELDER, HH_ROLE_LODGER,
+            HH_ROLE_GUEST, HH_ROLE_CHILD, HH_ROLE_ELDER] {
+            eligible.push(hh_add_person(mut w, 3u64,
+                hid, role))
+        }
+    }
+    // Never eligible: far house (40 m), asleep, away.
+    let far = hh_add_household(mut w, v3(40.0, 0.0, 0.0),
+        0.0, 1u64, 40.0, 40.0)
+    let far_head = hh_add_person(mut w, 4u64, far,
+        HH_ROLE_HEAD)
+    let asleep = hh_add_person(mut w, 5u64, home,
+        HH_ROLE_LODGER)
+    let ap = w.persons[asleep].clone()
+    ap.awake = false
+    w.persons[asleep] = ap
+    let away = hh_add_person(mut w, 6u64, home,
+        HH_ROLE_LODGER)
+    let wp = w.persons[away].clone()
+    wp.home_now = false
+    w.persons[away] = wp
+    let actor = hh_add_person(mut w, 7u64, HH_NONE,
+        HH_ROLE_LODGER)
+    assert eligible.len() == 24u64
+    let counts = Vec.new<u64>()
+    for _i in 0..w.persons.len() { counts.push(0u64) }
+    // 30 traces: cycle is 24/gcd(24,8) = 3 traces, so
+    // each eligible person witnesses exactly 10 times.
+    for _t in 0..30u64 {
+        let tid = hh_trace_add(mut w, actor, target, home,
+            HH_TRACE_TALK, 2.0, HH_GIFT_NONE)
+        let wit = w.traces[tid].witnesses.clone()
+        assert wit.len() == 8u64
+        for i in 0..wit.len() {
+            assert wit[i] != actor && wit[i] != target
+            for j in 0..wit.len() {
+                if i != j { assert wit[i] != wit[j] }
+            }
+            counts[wit[i]] = counts[wit[i]] + 1u64
+        }
+    }
+    for id in eligible { assert counts[id] == 10u64 }
+    assert counts[actor] == 0u64
+    assert counts[target] == 0u64
+    assert counts[far_head] == 0u64
+    assert counts[asleep] == 0u64
+    assert counts[away] == 0u64
+    // Role totals proportional to eligible headcount:
+    // children witness (6 x 10), guests included (3 x 10).
+    let by_role = Vec.new<u64>()
+    for _i in 0..6u64 { by_role.push(0u64) }
+    let by_house = Vec.new<u64>()
+    for _i in 0..4u64 { by_house.push(0u64) }
+    for id in eligible {
+        let role = w.persons[id].role
+        by_role[role] = by_role[role] + counts[id]
+        let hid = w.persons[id].household
+        by_house[hid] = by_house[hid] + counts[id]
+    }
+    assert by_role[HH_ROLE_CHILD] == 60u64
+    assert by_role[HH_ROLE_GUEST] == 30u64
+    assert by_role[HH_ROLE_HEAD] == 30u64
+    assert by_role[HH_ROLE_ELDER] == 60u64
+    // Household/distance: 10 m and 19 m neighbours and
+    // the target house each supply exactly 80 witness
+    // slots; the 40 m house supplies none.
+    assert by_house[0u64] == 80u64
+    assert by_house[1u64] == 80u64
+    assert by_house[2u64] == 80u64
+    assert by_house[3u64] == 0u64
+}
+
+// Peripheral search: capped at twice the suitor pairs,
+// suitor pairs always outrank peripheral, children
+// never search, and daily rotation is exact within each
+// stratum (vet candidates 5/10 days, trace candidates
+// 4/10) -- guest and both neighbour houses included.
+test "peripheral search pairs capped fair rotation" {
+    let w = hh_demo_world()
+    let guest = hh_add_person(mut w, 70u64, HH_NONE,
+        HH_ROLE_LODGER)
+    assert hh_guest_arrive(mut w, guest, 1u64,
+        w.day + 30u64)
+    let suitor = 8u64
+    let rival = hh_add_person(mut w, 71u64, HH_NONE,
+        HH_ROLE_LODGER)
+    assert hh_court_act(mut w, suitor, 3u64, HH_ACT_MEET,
+        0.0).ok
+    assert hh_court_act(mut w, rival, 3u64, HH_ACT_MEET,
+        0.0).ok
+    let counts = Vec.new<u64>()
+    for _i in 0..w.persons.len() { counts.push(0u64) }
+    for day in 1..11u64 {
+        w.day = day
+        // Fresh traces keep the 3-day witness window open;
+        // candidate pool is stable (8 eligible witnesses).
+        hh_trace_add(mut w, suitor, 3u64, 1u64,
+            HH_TRACE_TALK, 2.0, HH_GIFT_NONE)
+        hh_trace_add(mut w, rival, 3u64, 1u64,
+            HH_TRACE_TALK, 2.0, HH_GIFT_NONE)
+        let pairs = hh_search_pairs(w)
+        let suitor_n: u64 = 0
+        let peripheral_n: u64 = 0
+        let min_suitor = 1000.0
+        let max_peripheral = 0.0
+        for pair in pairs {
+            assert w.persons[pair.searcher].role
+                != HH_ROLE_CHILD
+            if pair.peripheral {
+                peripheral_n = peripheral_n + 1u64
+                counts[pair.searcher]
+                    = counts[pair.searcher] + 1u64
+                if pair.priority > max_peripheral {
+                    max_peripheral = pair.priority
+                }
+            } else {
+                suitor_n = suitor_n + 1u64
+                if pair.priority < min_suitor {
+                    min_suitor = pair.priority
+                }
+            }
+        }
+        // 2 court + 1 rival; peripheral capped at 2x,
+        // and every suitor pair outranks every
+        // peripheral pair.
+        assert suitor_n == 3u64
+        assert peripheral_n == 6u64
+        assert peripheral_n <= suitor_n * 2u64
+        assert min_suitor > max_peripheral
+    }
+    // Exact rotation over 10 days: head (2) and elder
+    // (5) vet on alternate days, both suitors each time
+    // (10 pairs); neighbour/guest trace searchers rotate
+    // through 4 of 10 days per sought suitor (8 pairs).
+    assert counts[2u64] == 10u64
+    assert counts[5u64] == 10u64
+    assert counts[0u64] == 8u64
+    assert counts[1u64] == 8u64
+    assert counts[6u64] == 8u64
+    assert counts[7u64] == 8u64
+    assert counts[guest] == 8u64
+    assert counts[4u64] == 0u64 // child never searches
+}
+
+// Rival lead >15: reachable by deeds, losable four ways
+// (rival acts + neglect decay, approval-cap compression,
+// disliked gifts, trespass refusal). Score deed weight
+// is capped so the score lead is losable too; ties go
+// to the recent deed, not the first beginner.
+test "rival lead over fifteen reachable and losable" {
+    // Build: suitor does talk+liked gift+task daily
+    // (+22), rival talk+gift (+10; the one rota job is
+    // taken). Day 3: approval 91 vs 55, lead 36.
+    let w = hh_demo_world()
+    let suitor = 8u64
+    let rival = hh_add_person(mut w, 71u64, HH_NONE,
+        HH_ROLE_LODGER)
+    assert hh_court_act(mut w, suitor, 3u64, HH_ACT_MEET,
+        0.0).ok
+    assert hh_court_act(mut w, rival, 3u64, HH_ACT_MEET,
+        0.0).ok
+    for d in 0..3u64 {
+        if d > 0u64 {
+            hh_sleep_reckon(mut w)
+            w.hour = 10.0
+        }
+        assert hh_court_act(mut w, suitor, 3u64,
+            HH_ACT_TALK, 0.0).ok
+        assert hh_court_gift(mut w, suitor, 3u64,
+            HH_GIFT_FLOWERS, 4.0).ok
+        assert hh_court_act(mut w, suitor, 3u64,
+            HH_ACT_TASK, 0.0).ok
+        assert hh_court_act(mut w, rival, 3u64,
+            HH_ACT_TALK, 0.0).ok
+        assert hh_court_gift(mut w, rival, 3u64,
+            HH_GIFT_FLOWERS, 4.0).ok
+        if d == 0u64 {
+            // One job a day: rival help is refused.
+            let no_job = hh_court_act(mut w, rival,
+                3u64, HH_ACT_TASK, 0.0)
+            assert !no_job.ok
+            assert no_job.reason == HH_REFUSE_NO_TASK
+        }
+    }
+    let si = hh_court_idx(w, suitor, 1u64)
+    let ri = hh_court_idx(w, rival, 1u64)
+    assert w.courts[si].approval == 91.0
+    assert w.courts[ri].approval == 55.0
+    assert w.courts[si].approval
+        > w.courts[ri].approval + 15.0
+    let field = hh_rivals_for(w, 3u64)
+    assert field[0u64].suitor == suitor
+    assert field[0u64].score > field[1u64].score + 15.0
+    assert hh_court_leading(w, 3u64) == suitor
+    // Lose it: suitor absent (decay -3/night), rival
+    // does full deeds (+22/day, takes the job). Two
+    // days later the rival leads and proposes; the old
+    // leader is refused as chosen-against.
+    for _d in 0..2u64 {
+        hh_sleep_reckon(mut w)
+        w.hour = 10.0
+        assert hh_court_act(mut w, rival, 3u64,
+            HH_ACT_TALK, 0.0).ok
+        assert hh_court_gift(mut w, rival, 3u64,
+            HH_GIFT_FLOWERS, 4.0).ok
+        assert hh_court_act(mut w, rival, 3u64,
+            HH_ACT_TASK, 0.0).ok
+    }
+    assert w.courts[ri].approval > w.courts[si].approval
+    assert hh_court_leading(w, 3u64) == rival
+    let propose = hh_court_act(mut w, rival, 3u64,
+        HH_ACT_PROPOSE, 0.0)
+    assert propose.ok
+    assert w.courts[si].stage == HH_COURT_REFUSED
+    // Deed weight capped: 30/30/30 deeds score as
+    // 4/4/7, so an absent leader at the approved floor
+    // (70 + 50) is always passable at full marks (150).
+    let farmed = w.courts[si].clone()
+    farmed.approval = 70.0
+    farmed.tasks = 30u64
+    farmed.gifts = 30u64
+    farmed.days_seen = 30u64
+    assert hh_court_score(farmed) == 120.0
+    // Cap compression: leader does everything daily and
+    // still loses the >15 lead once approval caps at
+    // 100 while the rival keeps climbing (+10/day).
+    let w2 = hh_demo_world()
+    let s2 = 8u64
+    let r2 = hh_add_person(mut w2, 72u64, HH_NONE,
+        HH_ROLE_LODGER)
+    assert hh_court_act(mut w2, s2, 3u64, HH_ACT_MEET,
+        0.0).ok
+    assert hh_court_act(mut w2, r2, 3u64, HH_ACT_MEET,
+        0.0).ok
+    let lead_day5 = 0.0
+    let lead_day7 = 0.0
+    for d in 0..7u64 {
+        if d > 0u64 {
+            hh_sleep_reckon(mut w2)
+            w2.hour = 10.0
+        }
+        assert hh_court_act(mut w2, s2, 3u64,
+            HH_ACT_TALK, 0.0).ok
+        assert hh_court_gift(mut w2, s2, 3u64,
+            HH_GIFT_FLOWERS, 4.0).ok
+        assert hh_court_act(mut w2, s2, 3u64,
+            HH_ACT_TASK, 0.0).ok
+        assert hh_court_act(mut w2, r2, 3u64,
+            HH_ACT_TALK, 0.0).ok
+        assert hh_court_gift(mut w2, r2, 3u64,
+            HH_GIFT_FLOWERS, 4.0).ok
+        let a = w2.courts[hh_court_idx(w2, s2, 1u64)]
+            .approval
+        let b = w2.courts[hh_court_idx(w2, r2, 1u64)]
+            .approval
+        if d == 4u64 { lead_day5 = a - b }
+        if d == 6u64 { lead_day7 = a - b }
+    }
+    assert lead_day5 == 25.0
+    assert lead_day7 == 5.0
+    // Disliked gifts + trespass: a 22-point lead built
+    // in one day is gone after two disliked gifts (-6
+    // each), and trespassing costs 15 more.
+    let w3 = hh_demo_world()
+    let s3 = 8u64
+    let r3 = hh_add_person(mut w3, 73u64, HH_NONE,
+        HH_ROLE_LODGER)
+    assert hh_court_act(mut w3, s3, 3u64, HH_ACT_MEET,
+        0.0).ok
+    assert hh_court_act(mut w3, r3, 3u64, HH_ACT_MEET,
+        0.0).ok
+    assert hh_court_act(mut w3, s3, 3u64, HH_ACT_TALK,
+        0.0).ok
+    assert hh_court_gift(mut w3, s3, 3u64,
+        HH_GIFT_FLOWERS, 4.0).ok
+    assert hh_court_act(mut w3, s3, 3u64, HH_ACT_TASK,
+        0.0).ok
+    let s3i = hh_court_idx(w3, s3, 1u64)
+    let r3i = hh_court_idx(w3, r3, 1u64)
+    assert w3.courts[s3i].approval
+        > w3.courts[r3i].approval + 15.0
+    for _d in 0..2u64 {
+        hh_sleep_reckon(mut w3)
+        w3.hour = 10.0
+        let bad = hh_court_gift(mut w3, s3, 3u64,
+            HH_GIFT_TOOL, 8.0)
+        assert bad.ok && bad.gift_reaction == -1.0
+    }
+    assert w3.courts[s3i].approval
+        <= w3.courts[r3i].approval + 15.0
+    let before = w3.courts[s3i].approval
+    assert hh_set_locked(mut w3, 2u64, 1u64, false)
+    assert hh_enter(mut w3, s3, 1u64) == HH_TRESPASS
+    assert w3.courts[s3i].approval == before - 15.0
+    // Tie-break: equal scores, the recent deed leads --
+    // not whoever began first.
+    let w4 = hh_demo_world()
+    let s4 = 8u64
+    let r4 = hh_add_person(mut w4, 74u64, HH_NONE,
+        HH_ROLE_LODGER)
+    assert hh_court_act(mut w4, s4, 3u64, HH_ACT_MEET,
+        0.0).ok
+    assert hh_court_act(mut w4, r4, 3u64, HH_ACT_MEET,
+        0.0).ok
+    hh_sleep_reckon(mut w4)
+    hh_trace_add(mut w4, r4, 3u64, 1u64, HH_TRACE_KNOCK,
+        10.0, HH_GIFT_NONE)
+    assert hh_court_leading(w4, 3u64) == r4
+    assert hh_rivals_for(w4, 3u64)[0u64].suitor == r4
+}
+
+// Soak lane: jobs are working state, pruned nightly to
+// today+tomorrow; ids stay monotonic and unique across
+// pruning (never reused from jobs.len()).
+test "household jobs pruned ids monotonic" {
+    let w = hh_demo_world()
+    for _n in 0..20u64 { hh_sleep_reckon(mut w) }
+    assert w.day == 21u64
+    // 3 houses x 2 days kept, however long it ran.
+    assert w.jobs.len() <= 6u64
+    assert w.next_job_id >= 60u64
+    for i in 0..w.jobs.len() {
+        assert w.jobs[i].day >= w.day - 1u64
+        for j in i + 1u64..w.jobs.len() {
+            assert w.jobs[i].id != w.jobs[j].id
+        }
+    }
+    // Rota still assigns and steps after pruning.
+    hh_rota_assign_day(mut w)
+    for _s in 0..3600u64 { hh_rota_step(mut w, 1.0 / 60.0) }
+    let done: u64 = 0
+    for job in w.jobs {
+        if job.day == w.day && job.state == HH_JOB_DONE {
+            done = done + 1u64
+        }
+    }
+    assert done == 3u64
+}
+
+// Soak lane: an expired guest departs exactly once.
+test "household guest departs once" {
+    let w = hh_demo_world()
+    let guest = hh_add_person(mut w, 70u64, HH_NONE,
+        HH_ROLE_LODGER)
+    assert hh_guest_arrive(mut w, guest, 0u64, w.day)
+    let left_total: u64 = 0
+    for _n in 0..5u64 {
+        let morning = hh_sleep_reckon(mut w)
+        left_total = left_total + morning.guests_left
+    }
+    assert left_total == 1u64
+    let left_events: u64 = 0
+    for e in w.events {
+        if e.kind == HH_EV_GUEST_LEFT && e.actor == guest {
+            left_events = left_events + 1u64
+        }
+    }
+    assert left_events == 1u64
 }

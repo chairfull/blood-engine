@@ -73,6 +73,19 @@ pub extern service WlLib {
     @c_symbol("cannibal_wl_keyboard_key")
     priv fn cb_keyboard_key()
         -> std.ffi.CFn<fn(u64, u64, u32, u32, u32, u32)>
+    @c_symbol("cannibal_wl_pointer_leave")
+    priv fn cb_pointer_leave()
+        -> std.ffi.CFn<fn(u64, u64, u32, u64)>
+    @c_symbol("cannibal_wl_keyboard_enter")
+    priv fn cb_keyboard_enter()
+        -> std.ffi.CFn<fn(u64, u64, u32, u64, u64)>
+    @c_symbol("cannibal_wl_keyboard_leave")
+    priv fn cb_keyboard_leave()
+        -> std.ffi.CFn<fn(u64, u64, u32, u64)>
+    @c_symbol("cannibal_wl_locked")
+    priv fn cb_locked() -> std.ffi.CFn<fn(u64, u64)>
+    @c_symbol("cannibal_wl_unlocked")
+    priv fn cb_unlocked() -> std.ffi.CFn<fn(u64, u64)>
     @c_symbol("cannibal_wl_relative_motion")
     priv fn cb_relative_motion()
         -> std.ffi.CFn<fn(u64, u64, u32, u32, i32, i32, i32, i32)>
@@ -137,6 +150,12 @@ pub struct WlShared {
     conf_h: u64
     closed: bool
     locked: bool
+    // Alt-tab hard rule: keyboard leave sets focus_lost
+    // (poll unlocks + clears, never auto re-grabs);
+    // compositor unlock sets unlock_pending only.
+    focused: bool
+    focus_lost: bool
+    unlock_pending: bool
 }
 
 pub fn wl_shared_new() -> WlShared {
@@ -152,6 +171,8 @@ pub fn wl_shared_new() -> WlShared {
         mouse_x: 0.0, mouse_y: 0.0, mouse_down: false,
         click: false, pointer_serial: 0u32, conf_w: 0u64,
         conf_h: 0u64, closed: false, locked: false,
+        focused: false, focus_lost: false,
+        unlock_pending: false,
     }
 }
 
@@ -187,6 +208,8 @@ pub fn wl_action_index(code: u32) -> u64 {
     if code == 22u32 { return 16u64 } // U use item
     if code == 45u32 { return 17u64 } // X drop
     if code == 20u32 { return 18u64 } // T give
+    if code == 23u32 || code == 15u32 {
+        return 19u64 } // I / Tab inventory
     99u64
 }
 
@@ -215,6 +238,41 @@ pub fn wl_apply_key(mut s: WlShared, code: u32, down: bool) {
             s.action_held = s.action_held & ~bit
         }
     }
+}
+
+// Focus loss (keyboard leave = alt-tab): drop every held
+// key/edge/delta and mark focus_lost for the poll, which
+// unlocks the cursor and drops lock_wanted. Nothing here
+// or on re-enter re-locks -- click/Esc only (hard rule).
+pub fn wl_apply_focus_lost(mut s: WlShared) {
+    s.focused = false
+    s.focus_lost = true
+    s.locked = false
+    s.held = 0u64
+    s.action_edges = 0u64
+    s.action_held = 0u64
+    s.mouse_dx = 0.0
+    s.mouse_dy = 0.0
+    s.mouse_down = false
+    s.click = false
+}
+
+// Compositor unlocked the pointer (user gesture /
+// constraint dropped): cursor free, focus may remain.
+pub fn wl_apply_unlocked(mut s: WlShared) {
+    s.locked = false
+    s.unlock_pending = true
+    s.mouse_dx = 0.0
+    s.mouse_dy = 0.0
+}
+
+pub fn wl_clear_focus_flags(mut wl: WlWindow) {
+    let _ = std.hot.try_with_box_mut<WlShared, bool>(wl.state,
+        |mut sh: WlShared| -> bool {
+            sh.focus_lost = false
+            sh.unlock_pending = false
+            true
+        })
 }
 
 // Registry global: record the globals we bind. Interface name
@@ -375,6 +433,55 @@ pub fn wl_cb_keyboard_key(data: u64, _proxy: u64,
     let _ = std.hot.try_with_box_mut<WlShared, bool>(data,
         |mut s: WlShared| -> bool {
             wl_apply_key(mut s, code, state == 1u32)
+            true
+        })
+}
+
+@c_fn("cannibal_wl_pointer_leave")
+pub fn wl_cb_pointer_leave(data: u64, _proxy: u64,
+    _serial: u32, _surface: u64) {
+    // Pointer left while NOT locked is normal mouse-out;
+    // while locked it means the compositor took the
+    // pointer (alt-tab) -- treat as focus loss.
+    let _ = std.hot.try_with_box_mut<WlShared, bool>(data,
+        |mut s: WlShared| -> bool {
+            if s.locked { wl_apply_focus_lost(mut s) }
+            true
+        })
+}
+
+@c_fn("cannibal_wl_keyboard_enter")
+pub fn wl_cb_keyboard_enter(data: u64, _proxy: u64,
+    _serial: u32, _surface: u64, _keys: u64) {
+    let _ = std.hot.try_with_box_mut<WlShared, bool>(data,
+        |mut s: WlShared| -> bool { s.focused = true; true })
+}
+
+@c_fn("cannibal_wl_keyboard_leave")
+pub fn wl_cb_keyboard_leave(data: u64, _proxy: u64,
+    _serial: u32, _surface: u64) {
+    let _ = std.hot.try_with_box_mut<WlShared, bool>(data,
+        |mut s: WlShared| -> bool {
+            wl_apply_focus_lost(mut s)
+            true
+        })
+}
+
+@c_fn("cannibal_wl_locked")
+pub fn wl_cb_locked(data: u64, _proxy: u64) {
+    let _ = std.hot.try_with_box_mut<WlShared, bool>(data,
+        |mut s: WlShared| -> bool {
+            s.locked = true
+            s.focused = true
+            true
+        })
+}
+
+@c_fn("cannibal_wl_unlocked")
+pub fn wl_cb_unlocked(data: u64, _proxy: u64) {
+    let _ = std.hot.try_with_box_mut<WlShared, bool>(data,
+        |mut s: WlShared| -> bool {
+            wl_apply_unlocked(mut s)
             true
         })
 }
@@ -1072,7 +1179,8 @@ pub fn wayland_service(mut wl: WlWindow)
             if wl.pointer != 0u64 {
                 let noop = WlLib.cb_noop().raw()
                 wl_listen(mut wl, wl.pointer,
-                    [WlLib.cb_pointer_enter().raw(), noop,
+                    [WlLib.cb_pointer_enter().raw(),
+                     WlLib.cb_pointer_leave().raw(),
                      WlLib.cb_pointer_motion().raw(),
                      WlLib.cb_pointer_button().raw(), noop, noop,
                      noop, noop, noop, noop, noop])
@@ -1094,8 +1202,10 @@ pub fn wayland_service(mut wl: WlWindow)
             if wl.keyboard != 0u64 {
                 let noop = WlLib.cb_noop().raw()
                 wl_listen(mut wl, wl.keyboard,
-                    [WlLib.cb_keyboard_keymap().raw(), noop,
-                     noop, WlLib.cb_keyboard_key().raw(), noop,
+                    [WlLib.cb_keyboard_keymap().raw(),
+                     WlLib.cb_keyboard_enter().raw(),
+                     WlLib.cb_keyboard_leave().raw(),
+                     WlLib.cb_keyboard_key().raw(), noop,
                      noop])
             }
         }
@@ -1171,6 +1281,18 @@ pub fn wayland_poll(mut wl: WlWindow, mut input: WinInput)
     if s.action_edges & 262144u64 != 0u64 {
         input.give_item = true
     }
+    if s.action_edges & 524288u64 != 0u64 {
+        input.toggle_inventory = true
+    }
+    if !s.focused {
+        // Alt-tabbed: no held keys / deltas leak through.
+        input.w = false; input.a = false
+        input.s = false; input.d = false
+        input.shift = false; input.space = false
+        input.ctrl = false
+        input.mouse_dx = 0.0; input.mouse_dy = 0.0
+        input.mouse_down = false; input.click = false
+    }
     if s.closed { input.quit = true }
     input.mouse_dx = input.mouse_dx + s.mouse_dx
     input.mouse_dy = input.mouse_dy + s.mouse_dy
@@ -1178,6 +1300,10 @@ pub fn wayland_poll(mut wl: WlWindow, mut input: WinInput)
     input.mouse_y = s.mouse_y
     input.mouse_down = s.mouse_down
     if s.click { input.click = true }
+    if !s.focused {
+        input.mouse_dx = 0.0; input.mouse_dy = 0.0
+        input.mouse_down = false; input.click = false
+    }
     let _ = std.hot.try_with_box_mut<WlShared, bool>(wl.state,
         |mut sh: WlShared| -> bool {
             sh.action_edges = 0u64
@@ -1188,8 +1314,11 @@ pub fn wayland_poll(mut wl: WlWindow, mut input: WinInput)
         })
 }
 
-// Mouse lock: zwp_pointer_constraints lock_pointer (persistent
-// lifetime = 2). No constraints global -> lock is a no-op and
+// Mouse lock: zwp_pointer_constraints lock_pointer with
+// ONESHOT lifetime (= 1), never persistent: persistent
+// re-locks by itself on refocus, which breaks the alt-tab
+// hard rule (cursor must stay free until click/Esc).
+// No constraints global -> lock is a no-op and
 // absolute-motion deltas carry look (documented degradation).
 pub fn wayland_grab(mut wl: WlWindow) -> bool
     needs { WlLib, std.Unsafe } {
@@ -1198,12 +1327,14 @@ pub fn wayland_grab(mut wl: WlWindow) -> bool
         return false
     }
     if wl.locked_pointer != 0u64 { return true }
+    if !wl_shared_snapshot(wl).focused { return false }
     wl.locked_pointer = wl_marshal(wl, wl.constraints, 1u32,
         wl.locked_iface, 1u32,
-        [0u64, wl.surface, wl.pointer, 0u64, 2u64])
+        [0u64, wl.surface, wl.pointer, 0u64, 1u64])
     if wl.locked_pointer == 0u64 { return false }
-    let noop = WlLib.cb_noop().raw()
-    wl_listen(mut wl, wl.locked_pointer, [noop, noop])
+    wl_listen(mut wl, wl.locked_pointer,
+        [WlLib.cb_locked().raw(),
+         WlLib.cb_unlocked().raw()])
     let _ = std.hot.try_with_box_mut<WlShared, bool>(wl.state,
         |mut sh: WlShared| -> bool { sh.locked = true; true })
     let _ = WlLib.display_flush(wl.fp[WL_FLUSH], wl.display)
@@ -1309,4 +1440,28 @@ test "wayland signature arg counts" {
         assert wl_sig_arg_count(cstr_addr(c"usun")) == 4u64
         assert wl_sig_arg_count(0u64) == 0u64
     }
+}
+
+test "wayland focus loss and inventory key" {
+    assert wl_action_index(23u32) == 19u64
+    assert wl_action_index(15u32) == 19u64
+    let shared = wl_shared_new()
+    shared.focused = true
+    shared.locked = true
+    shared.held = 999u64
+    shared.mouse_dx = 12.0
+    shared.click = true
+    wl_apply_focus_lost(mut shared)
+    assert !shared.focused && !shared.locked
+    assert shared.focus_lost
+    assert shared.held == 0u64 && !shared.click
+    assert shared.mouse_dx == 0.0
+    shared.focus_lost = false
+    shared.unlock_pending = false
+    // Esc-unlock keeps focus (click re-grab must work).
+    shared.focused = true
+    shared.locked = true
+    wl_apply_unlocked(mut shared)
+    assert shared.focused && !shared.locked
+    assert shared.unlock_pending && !shared.focus_lost
 }

@@ -666,7 +666,10 @@ fn stealth_transition(mut w: StealthWorld,
         let dur = if next == STEALTH_CURIOUS { 90u64 }
             else if next == STEALTH_SUSPICIOUS { 150u64 }
             else { 240u64 }
-        npc_telegraph(mut npcs, sense.npc_idx, line, dur)
+        npc_telegraph(mut npcs, sense.npc_idx, line, dur,
+            if next == STEALTH_SEARCHING {
+                BARK_SEARCHING
+            } else { BARK_SUSPICION })
     }
     if next == STEALTH_ALERTED
         && sense.npc_idx != PAWN_NONE

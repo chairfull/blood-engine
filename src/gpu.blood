@@ -105,7 +105,9 @@ fn push_col4(mut out: std.bytes.Bytes, c: Col, a: f64) {
 // colour, 3 lit eye (procedural in fragment, looks v3),
 // 4 lit hair cards (strand sheen in fragment, looks v3),
 // 5/6/7 outfit slots, 8 lit set (baked-colour terrain/set
-// modulated by sun/sky/shadow + clustered lights). pbr is
+// modulated by sun/sky/shadow + clustered lights), 9 water,
+// 10 lash/brow mesh, 11 hair mesh (dark albedo, sheen rough).
+// pbr is
 // output (metallic, roughness-with-mr-gate, normal scale,
 // ao strength).
 fn push_vertex(mut out: std.bytes.Bytes, p: V3, n: V3, u: f64, v: f64,
@@ -251,8 +253,10 @@ fn gpu_build_mesh(scene: SceneDraw) -> GpuMesh {
             let textured = mat_i == model.tex_material
                 && mat_i < model.mat_slot_base.len()
                 && model.mat_slot_base[mat_i] >= 0i64
-            let is_eye = mat_i < model.mat_names.len()
-                && str_contains_ci(model.mat_names[mat_i], "eye")
+            let kind = if mat_i < model.mat_names.len() {
+                mat_kind(model.mat_names[mat_i])
+            } else { MAT_KIND_OTHER }
+            let is_eye = kind == MAT_KIND_EYE
             let outfit_mode: f64 = if mat_i < model.mat_names.len()
                 && str_contains_ci(model.mat_names[mat_i],
                     "outfit0") { 5.0 }
@@ -263,6 +267,15 @@ fn gpu_build_mesh(scene: SceneDraw) -> GpuMesh {
                 && str_contains_ci(model.mat_names[mat_i],
                     "outfit2") { 7.0 } else { 0.0 }
             let albedo = if textured || is_eye { col(1.0, 1.0, 1.0) }
+                else if kind == MAT_KIND_HAIR
+                    || kind == MAT_KIND_LASH_BROW {
+                    // Their texture is not the uploaded map;
+                    // a white factor would render white hair.
+                    mat_dark_albedo(kind,
+                        if mat_i < model.mat_colors.len() {
+                            model.mat_colors[mat_i]
+                        } else { model.base_color })
+                }
                 else if mat_i < model.mat_colors.len() {
                     model.mat_colors[mat_i] }
                 else { model.base_color }
@@ -291,6 +304,8 @@ fn gpu_build_mesh(scene: SceneDraw) -> GpuMesh {
                 let vi = model.indices[tri * 3u64 + k]
                 vmode[vi] = if outfit_mode > 0.0 { outfit_mode }
                     else if is_eye { 3.0 }
+                    else if kind == MAT_KIND_LASH_BROW { 10.0 }
+                    else if kind == MAT_KIND_HAIR { 11.0 }
                     else if textured { 1.0 } else { 0.0 }
                 vcol[vi] = albedo
                 vpbr[vi] = packed.clone()
@@ -2904,7 +2919,7 @@ fn fs_main(v: VertexOut) -> @location(0) vec4<f32> {
         return vec4<f32>(
             tonemap(hair_shade(v, view, v.clip.xy)), 1.0);
     }
-    if (v.col.a > 8.5) {
+    if (v.col.a > 8.5 && v.col.a < 9.5) {
         // Water: v.col.g = depth below surface (m).
         // Fresnel sky reflection at grazing, deep colour
         // looking down, foam + dithered fade at shoreline
@@ -2932,7 +2947,7 @@ fn fs_main(v: VertexOut) -> @location(0) vec4<f32> {
         return vec4<f32>(tonemap(wc * mix(0.25, 1.0,
             g.params.z)) + vec3<f32>(dith), 1.0);
     }
-    if (v.col.a > 7.5) {
+    if (v.col.a > 7.5 && v.col.a < 8.5) {
         // Lit set: baked colour modulated by day/night +
         // cascade shadow, plus clustered light pools.
         var sn = normalize(v.nrm);
@@ -2949,11 +2964,15 @@ fn fs_main(v: VertexOut) -> @location(0) vec4<f32> {
         return vec4<f32>(tonemap(sc), 1.0);
     }
     let is_eye = v.col.a > 2.5 && v.col.a < 3.5;
+    // 10 lash/brow mesh, 11 hair mesh (looks.blood mat_kind):
+    // dark albedo rides in v.col; never sample the skin map.
+    let is_lash_brow = v.col.a > 9.5 && v.col.a < 10.5;
+    let is_hair_mesh = v.col.a > 10.5 && v.col.a < 11.5;
     var albedo = v.col.rgb;
     if (is_eye) {
         albedo = eye_albedo(v.uv,
             textureSample(eye_tex, albedo_sampler, v.uv).rgb);
-    } else if (v.col.a > 0.5) {
+    } else if (v.col.a > 0.5 && v.col.a < 9.5) {
         albedo = textureSample(albedo_tex, albedo_sampler, v.uv).rgb;
     }
     // PBR params (pbr_pack): metallic, roughness with the MR-map
@@ -2987,7 +3006,7 @@ fn fs_main(v: VertexOut) -> @location(0) vec4<f32> {
     // so it sharpens the close shot without shimmering far away.
     // Skipped where an authored normal map already perturbs.
     var skinness = 0.0;
-    if (!is_eye && v.col.a > 0.5) {
+    if (!is_eye && v.col.a > 0.5 && v.col.a < 9.5) {
         skinness = smoothstep(0.03, 0.15, albedo.r - albedo.b)
             * smoothstep(0.0, 0.04, albedo.r - albedo.g)
             * (1.0 - metallic);
@@ -3015,7 +3034,18 @@ fn fs_main(v: VertexOut) -> @location(0) vec4<f32> {
         roughness = mix(roughness, 0.42, skinness * 0.5);
     }
     if (is_eye) {
+        // Cornea: near-mirror, catchlights below do the rest.
         roughness = 0.07;
+        metallic = 0.0;
+    }
+    if (is_lash_brow) {
+        roughness = 0.50;
+        metallic = 0.0;
+    }
+    if (is_hair_mesh) {
+        // Mesh hair sheen: GGX/env specular over dark albedo
+        // (strand cards mode 4 keep their own shading).
+        roughness = 0.38;
         metallic = 0.0;
     }
     // Wet surfaces (weather): up-facing PBR darkens and
@@ -3595,6 +3625,7 @@ pub linear struct GpuPlay {
     probe_buf: bgpu.Buffer
     probe_grid: ProbeGrid
     ui_post_pipeline: bgpu.RenderPipeline
+    outline: OutlinePlay
     pub ms_vol: f64
     pub bytes_vol: u64
     prev_eye: V3
@@ -3758,6 +3789,412 @@ fn gpu_play_targets(device: bgpu.Device,
     (msaa_view, depth_view)
 }
 
+
+// ---- Outline in play (docs/OUTLINE.md) ----------------------
+// Mask redraw of hover/select character draws -> JFA
+// compute -> composite fragment after froxel post (or a
+// load pass over the surface when volumetric is off),
+// before top UI. Zero cost when nothing is hovered or
+// selected. Mask is Rgba8Uint (integer MSAA targets do
+// not resolve; seed reads sample 0), sample count matches
+// scene depth so hover depth-tests against the real scene.
+pub struct OutlinePlay {
+    mask_view: Vec<bgpu.TextureView>
+    seed_a: Vec<bgpu.Buffer>
+    seed_b: Vec<bgpu.Buffer>
+    uniform: bgpu.Buffer
+    mask_uniform: bgpu.Buffer
+    mask_group: bgpu.BindGroup
+    jfa_layout: bgpu.BindGroupLayout
+    comp_layout: bgpu.BindGroupLayout
+    jfa_groups: Vec<bgpu.BindGroup>
+    comp_group: Vec<bgpu.BindGroup>
+    mask_pipe_hover: bgpu.RenderPipeline
+    mask_pipe_select: bgpu.RenderPipeline
+    seed_pipe: bgpu.ComputePipeline
+    jfa_pipe: bgpu.ComputePipeline
+    comp_pipe: bgpu.RenderPipeline
+    w: u64
+    h: u64
+}
+
+fn outline_play_targets(mut o: OutlinePlay,
+    device: bgpu.Device, msaa: u32, w: u64, h: u64)
+    needs { bgpu.Gpu, std.Log } {
+    for v in o.mask_view { device.drop(v) }
+    for b in o.seed_a { device.drop(b) }
+    for b in o.seed_b { device.drop(b) }
+    o.mask_view = Vec.new<bgpu.TextureView>()
+    o.seed_a = Vec.new<bgpu.Buffer>()
+    o.seed_b = Vec.new<bgpu.Buffer>()
+    o.jfa_groups = Vec.new<bgpu.BindGroup>()
+    o.comp_group = Vec.new<bgpu.BindGroup>()
+    o.w = w
+    o.h = h
+    let tex = device.create_texture(label: "outline mask",
+        size: bgpu_types.Extent3d { width: w.to_u32(),
+            height: h.to_u32(), depth_or_array_layers: 1 },
+        sample_count: msaa,
+        format: bgpu_types.TextureFormat.Rgba8Uint,
+        usage: bgpu_types.TextureUsages.RENDER_ATTACHMENT
+            | bgpu_types.TextureUsages.TEXTURE_BINDING)
+    let view = device.create_view(tex)
+    device.drop(tex)
+    o.mask_view.push(view)
+    let storage = bgpu_types.BufferUsages.STORAGE
+        | bgpu_types.BufferUsages.COPY_DST
+    let seed_a = device.create_buffer(
+        label: "outline seed a", size: w * h * 16u64,
+        usage: storage)
+    let seed_b = device.create_buffer(
+        label: "outline seed b", size: w * h * 16u64,
+        usage: storage)
+    o.seed_a.push(seed_a)
+    o.seed_b.push(seed_b)
+    // jfa_groups: [seed -> a] [a -> b] [b -> a]. Steps
+    // [2, 1] (thickness 3) land the final seed in a,
+    // which the composite group binds.
+    let pairs = [(seed_b, seed_a), (seed_a, seed_b),
+        (seed_b, seed_a)]
+    for pair in pairs {
+        o.jfa_groups.push(device.create_bind_group(
+            layout: o.jfa_layout, entries: [
+                bgpu.BindGroupEntry { binding: 0u32,
+                    resource: .Buffer(bgpu.BufferBinding {
+                        buffer: o.uniform,
+                        size: .Some(32u64) }) },
+                bgpu.BindGroupEntry { binding: 1u32,
+                    resource: .TextureView(view) },
+                bgpu.BindGroupEntry { binding: 2u32,
+                    resource: .Buffer(bgpu.BufferBinding {
+                        buffer: pair.0, size: .None }) },
+                bgpu.BindGroupEntry { binding: 3u32,
+                    resource: .Buffer(bgpu.BufferBinding {
+                        buffer: pair.1, size: .None }) },
+            ]))
+    }
+    o.comp_group.push(device.create_bind_group(
+        layout: o.comp_layout, entries: [
+            bgpu.BindGroupEntry { binding: 0u32,
+                resource: .Buffer(bgpu.BufferBinding {
+                    buffer: o.uniform,
+                    size: .Some(32u64) }) },
+            bgpu.BindGroupEntry { binding: 1u32,
+                resource: .TextureView(view) },
+            bgpu.BindGroupEntry { binding: 2u32,
+                resource: .Buffer(bgpu.BufferBinding {
+                    buffer: seed_a, size: .None }) },
+        ]))
+}
+
+fn outline_play_create(device: bgpu.Device,
+    surface_format: bgpu_types.TextureFormat, msaa: u32,
+    w: u64, h: u64, globals: bgpu.Buffer,
+    joints: bgpu.Buffer) -> OutlinePlay
+    needs { bgpu.Gpu, std.Log } fails { bgpu.Error } {
+    let vertex_stage = bgpu_types.ShaderStages.VERTEX
+    let fragment_stage = bgpu_types.ShaderStages.FRAGMENT
+    let compute_stage = bgpu_types.ShaderStages.COMPUTE
+    let uniform = device.create_buffer(
+        label: "outline uniform", size: 256u64 * 4u64,
+        usage: bgpu_types.BufferUsages.UNIFORM
+            | bgpu_types.BufferUsages.COPY_DST)
+    let mask_uniform = device.create_buffer(
+        label: "outline mask uniform", size: 256u64 * 2u64,
+        usage: bgpu_types.BufferUsages.UNIFORM
+            | bgpu_types.BufferUsages.COPY_DST)
+    // Mask draw group: globals + joints + packed id, all
+    // dynamic-offset (per-instance / per-style slots).
+    let mask_layout = device.create_bind_group_layout(
+        entries: [
+            bgpu_types.BindGroupLayoutEntry { binding: 0u32,
+                visibility: vertex_stage,
+                ty: .Buffer { ty: .Uniform,
+                    has_dynamic_offset: true,
+                    min_binding_size: .Some(GLOBALS_SIZE) } },
+            bgpu_types.BindGroupLayoutEntry { binding: 1u32,
+                visibility: vertex_stage,
+                ty: .Buffer { ty: .Uniform,
+                    has_dynamic_offset: true,
+                    min_binding_size:
+                        .Some(GPU_MAX_JOINTS * 64u64) } },
+            bgpu_types.BindGroupLayoutEntry { binding: 2u32,
+                visibility: fragment_stage,
+                ty: .Buffer { ty: .Uniform,
+                    has_dynamic_offset: true,
+                    min_binding_size: .Some(16u64) } },
+        ])
+    let mask_group = device.create_bind_group(
+        layout: mask_layout, entries: [
+            bgpu.BindGroupEntry { binding: 0u32,
+                resource: .Buffer(bgpu.BufferBinding {
+                    buffer: globals,
+                    size: .Some(GLOBALS_SIZE) }) },
+            bgpu.BindGroupEntry { binding: 1u32,
+                resource: .Buffer(bgpu.BufferBinding {
+                    buffer: joints,
+                    size: .Some(GPU_MAX_JOINTS * 64u64) }) },
+            bgpu.BindGroupEntry { binding: 2u32,
+                resource: .Buffer(bgpu.BufferBinding {
+                    buffer: mask_uniform,
+                    size: .Some(16u64) }) },
+        ])
+    let mask_module = device.create_shader_module(
+        source: .Wgsl(outline_mask_wgsl()))
+    for message in device.get_compilation_info(
+        mask_module).messages {
+        if message.message_type is .Error {
+            fail bgpu.Error { kind: .Validation,
+                message: "outline mask shader: ${message.message}" }
+        }
+    }
+    let mask_pipe_layout = device.create_pipeline_layout(
+        bind_group_layouts: [.Some(mask_layout)])
+    let attributes = bgpu.vertex_attributes([
+        (0, .Float32x3), (1, .Float32x3), (2, .Float32x2),
+        (3, .Float32x4), (4, .Uint32x4), (5, .Float32x4),
+        (6, .Float32x4)])
+    let mask_target = bgpu_types.ColorTargetState {
+        format: bgpu_types.TextureFormat.Rgba8Uint }
+    let hover_depth = bgpu_types.DepthStencilState {
+        format: bgpu_types.TextureFormat.Depth32Float,
+        depth_write_enabled: .Some(false),
+        depth_compare: .Some(.LessEqual) }
+    let mask_pipe_hover = device.create_render_pipeline(
+        label: "outline mask hover",
+        layout: .Some(mask_pipe_layout),
+        vertex: bgpu.VertexState { module: mask_module,
+            entry_point: "vs_outline_mask",
+            buffers: [.Some(.{ array_stride: GPU_VERTEX_SIZE,
+                attributes: attributes })] },
+        fragment: .Some(bgpu.FragmentState {
+            module: mask_module,
+            entry_point: "fs_outline_mask",
+            targets: [.Some(mask_target.clone())] }),
+        primitive: bgpu_types.PrimitiveState {
+            cull_mode: .None },
+        depth_stencil: .Some(hover_depth),
+        multisample: bgpu_types.MultisampleState {
+            count: msaa })
+    // Select: depth-always mask, ring shows through walls.
+    let select_depth = bgpu_types.DepthStencilState {
+        format: bgpu_types.TextureFormat.Depth32Float,
+        depth_write_enabled: .Some(false),
+        depth_compare: .Some(.Always) }
+    let mask_pipe_select = device.create_render_pipeline(
+        label: "outline mask select",
+        layout: .Some(mask_pipe_layout),
+        vertex: bgpu.VertexState { module: mask_module,
+            entry_point: "vs_outline_mask",
+            buffers: [.Some(.{ array_stride: GPU_VERTEX_SIZE,
+                attributes: attributes.clone() })] },
+        fragment: .Some(bgpu.FragmentState {
+            module: mask_module,
+            entry_point: "fs_outline_mask",
+            targets: [.Some(mask_target)] }),
+        primitive: bgpu_types.PrimitiveState {
+            cull_mode: .None },
+        depth_stencil: .Some(select_depth),
+        multisample: bgpu_types.MultisampleState {
+            count: msaa })
+    // Seed + JFA compute.
+    let jfa_layout = device.create_bind_group_layout(
+        entries: [
+            bgpu_types.BindGroupLayoutEntry { binding: 0u32,
+                visibility: compute_stage,
+                ty: .Buffer { ty: .Uniform,
+                    has_dynamic_offset: true,
+                    min_binding_size: .Some(32u64) } },
+            bgpu_types.BindGroupLayoutEntry { binding: 1u32,
+                visibility: compute_stage,
+                ty: .Texture { multisampled: msaa > 1u32,
+                    sample_type: .Uint,
+                    view_dimension: .D2 } },
+            bgpu_types.BindGroupLayoutEntry { binding: 2u32,
+                visibility: compute_stage,
+                ty: .Buffer { ty: .Storage {
+                        read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: .Some(16u64) } },
+            bgpu_types.BindGroupLayoutEntry { binding: 3u32,
+                visibility: compute_stage,
+                ty: .Buffer { ty: .Storage {
+                        read_only: false },
+                    has_dynamic_offset: false,
+                    min_binding_size: .Some(16u64) } },
+        ])
+    let jfa_module = device.create_shader_module(
+        source: .Wgsl(outline_jfa_wgsl(msaa > 1u32)))
+    for message in device.get_compilation_info(
+        jfa_module).messages {
+        if message.message_type is .Error {
+            fail bgpu.Error { kind: .Validation,
+                message: "outline jfa shader: ${message.message}" }
+        }
+    }
+    let jfa_pipe_layout = device.create_pipeline_layout(
+        bind_group_layouts: [.Some(jfa_layout)])
+    let seed_pipe = device.create_compute_pipeline(
+        label: "outline seed",
+        layout: .Some(jfa_pipe_layout), module: jfa_module,
+        entry_point: "cs_outline_seed")
+    let jfa_pipe = device.create_compute_pipeline(
+        label: "outline jfa",
+        layout: .Some(jfa_pipe_layout), module: jfa_module,
+        entry_point: "cs_outline_jfa")
+    // Composite fragment (surface format, alpha blend).
+    let comp_layout = device.create_bind_group_layout(
+        entries: [
+            bgpu_types.BindGroupLayoutEntry { binding: 0u32,
+                visibility: fragment_stage,
+                ty: .Buffer { ty: .Uniform,
+                    has_dynamic_offset: true,
+                    min_binding_size: .Some(32u64) } },
+            bgpu_types.BindGroupLayoutEntry { binding: 1u32,
+                visibility: fragment_stage,
+                ty: .Texture { multisampled: msaa > 1u32,
+                    sample_type: .Uint,
+                    view_dimension: .D2 } },
+            bgpu_types.BindGroupLayoutEntry { binding: 2u32,
+                visibility: fragment_stage,
+                ty: .Buffer { ty: .Storage {
+                        read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: .Some(16u64) } },
+        ])
+    let comp_module = device.create_shader_module(
+        source: .Wgsl(outline_composite_wgsl(msaa > 1u32)))
+    for message in device.get_compilation_info(
+        comp_module).messages {
+        if message.message_type is .Error {
+            fail bgpu.Error { kind: .Validation,
+                message: "outline composite shader: ${message.message}" }
+        }
+    }
+    let comp_pipe_layout = device.create_pipeline_layout(
+        bind_group_layouts: [.Some(comp_layout)])
+    let comp_target = bgpu_types.ColorTargetState {
+        format: surface_format,
+        blend: .Some(bgpu_types.BlendState {
+            color: bgpu_types.BlendComponent {
+                src_factor: .SrcAlpha,
+                dst_factor: .OneMinusSrcAlpha,
+                operation: .Add },
+            alpha: bgpu_types.BlendComponent {
+                src_factor: .One,
+                dst_factor: .OneMinusSrcAlpha,
+                operation: .Add } }) }
+    let comp_pipe = device.create_render_pipeline(
+        label: "outline composite",
+        layout: .Some(comp_pipe_layout),
+        vertex: bgpu.VertexState { module: comp_module,
+            entry_point: "vs_outline_comp", buffers: [] },
+        fragment: .Some(bgpu.FragmentState {
+            module: comp_module,
+            entry_point: "fs_outline_comp",
+            targets: [.Some(comp_target)] }),
+        primitive: bgpu_types.PrimitiveState {
+            cull_mode: .None })
+    let o = OutlinePlay {
+        mask_view: Vec.new<bgpu.TextureView>(),
+        seed_a: Vec.new<bgpu.Buffer>(),
+        seed_b: Vec.new<bgpu.Buffer>(),
+        uniform: uniform, mask_uniform: mask_uniform,
+        mask_group: mask_group,
+        jfa_layout: jfa_layout, comp_layout: comp_layout,
+        jfa_groups: Vec.new<bgpu.BindGroup>(),
+        comp_group: Vec.new<bgpu.BindGroup>(),
+        mask_pipe_hover: mask_pipe_hover,
+        mask_pipe_select: mask_pipe_select,
+        seed_pipe: seed_pipe, jfa_pipe: jfa_pipe,
+        comp_pipe: comp_pipe, w: w, h: h }
+    outline_play_targets(mut o, device, msaa, w, h)
+    o
+}
+
+// Encode mask + seed + JFA for (instance, kind) draws.
+// Returns true when a composite draw is owed. Select
+// draws first so hover wins overlaps.
+fn outline_encode(device: bgpu.Device,
+    mut encoder: bgpu.CommandEncoder, o: OutlinePlay,
+    depth_view: bgpu.TextureView,
+    vertex_buffer: bgpu.Buffer, index_buffer: bgpu.Buffer,
+    char_first: u64, char_count: u64,
+    draws: Vec<(u64, u64)>) -> bool
+    needs { bgpu.Gpu, std.Log } {
+    if draws.is_empty() || char_count == 0u64
+        || o.mask_view.is_empty() {
+        return false
+    }
+    // Uniform slots in one write: seed, jfa2, jfa1, comp.
+    let uni = Vec.new<u8>()
+    for step in [1u64, 2u64, 1u64, 1u64] {
+        for v in [o.w, o.h, step, 0u64] {
+            uni.push(0u8); uni.push(0u8)
+            uni.push(0u8); uni.push(0u8)
+            gpu_write_u32(mut uni, uni.len() - 4u64,
+                v.to_u32())
+        }
+        for _k in 0..16u64 { uni.push(0u8) }
+        while uni.len() % 256u64 != 0u64 { uni.push(0u8) }
+    }
+    device.write_buffer(o.uniform, 0u64, uni)
+    // Mask packed slots: 0 select, 1 hover.
+    let muni = Vec.filled<u8>(512u64, 0u8)
+    for draw in draws {
+        let slot = if draw.1 == OUTLINE_SELECT {
+            0u64 } else { 1u64 }
+        gpu_write_u32(mut muni, slot * 256u64,
+            outline_pack(draw.0 + 1u64, draw.1).to_u32())
+    }
+    device.write_buffer(o.mask_uniform, 0u64, muni)
+    let pass = encoder.begin_render_pass(
+        color_attachments: [.Some(
+            bgpu.RenderPassColorAttachment {
+                view: o.mask_view[0u64],
+                ops: bgpu_types.Operations {
+                    load: .Clear(bgpu_types.Color {
+                        r: 0.0, g: 0.0, b: 0.0, a: 0.0 }) } })],
+        depth_stencil_attachment: .Some(
+            bgpu.RenderPassDepthStencilAttachment {
+                view: depth_view,
+                depth_ops: .Some(bgpu_types.Operations {
+                    load: .Load }) }))
+    pass.set_vertex_buffer(0u32, vertex_buffer)
+    pass.set_index_buffer(index_buffer, .Uint32)
+    for draw in draws {
+        let slot = if draw.1 == OUTLINE_SELECT {
+            0u64 } else { 1u64 }
+        pass.set_pipeline(if draw.1 == OUTLINE_SELECT {
+            o.mask_pipe_select } else { o.mask_pipe_hover })
+        pass.set_bind_group(0u32, o.mask_group,
+            [(GLOBALS_STRIDE * (draw.0 + 1u64)).to_u32(),
+             (draw.0 * GPU_MAX_JOINTS * 64u64).to_u32(),
+             (slot * 256u64).to_u32()])
+        pass.draw_indexed(char_first..char_first + char_count)
+    }
+    pass.end(mut encoder)
+    let cpass = encoder.begin_compute_pass()
+    let groups = (o.w * o.h + 63u64) / 64u64
+    cpass.set_pipeline(o.seed_pipe)
+    cpass.set_bind_group(0u32, o.jfa_groups[0u64], [0u32])
+    cpass.dispatch_workgroups(groups.to_u32())
+    cpass.set_pipeline(o.jfa_pipe)
+    cpass.set_bind_group(0u32, o.jfa_groups[1u64], [256u32])
+    cpass.dispatch_workgroups(groups.to_u32())
+    cpass.set_bind_group(0u32, o.jfa_groups[2u64], [512u32])
+    cpass.dispatch_workgroups(groups.to_u32())
+    cpass.end(mut encoder)
+    true
+}
+
+fn outline_composite_draw(o: OutlinePlay,
+    mut pass: bgpu.RenderPass) {
+    pass.set_pipeline(o.comp_pipe)
+    pass.set_bind_group(0u32, o.comp_group[0u64], [768u32])
+    pass.draw(0..3)
+}
+
 struct PlayPipelines {
     group: bgpu.BindGroup
     shadow_group: bgpu.BindGroup
@@ -3792,6 +4229,7 @@ struct PlayPipelines {
     depth_view: bgpu.TextureView
     vol: FroxelGpu
     ui_post_pipeline: bgpu.RenderPipeline
+    outline: OutlinePlay
 }
 
 // Every play pipeline/bindgroup, shared by gpu_play_open
@@ -4224,6 +4662,8 @@ fn gpu_play_pipelines(device: bgpu.Device, scene: SceneDraw,
     let vol = froxel_gpu_create(device, vol_tier,
         surface_format, msaa, hdr, w, h, lights_buf,
         cluster_buf, shadow_array_view, depth_view)?
+    let outline = outline_play_create(device,
+        surface_format, msaa, w, h, globals, joints)?
     PlayPipelines {
         group: group,
         shadow_group: shadow_group,
@@ -4258,6 +4698,7 @@ fn gpu_play_pipelines(device: bgpu.Device, scene: SceneDraw,
         depth_view: depth_view,
         vol: vol,
         ui_post_pipeline: ui_post_pipeline,
+        outline: outline,
     }
 }
 
@@ -4496,6 +4937,7 @@ pub fn gpu_play_open(move scene: SceneDraw, display: u64, window: u64,
     let depth_view = pp.depth_view
     let vol = pp.vol
     let ui_post_pipeline = pp.ui_post_pipeline
+    let outline = pp.outline
     // Shared quantised pose cache for the NPC clip (joints.blood),
     // same path as bench-gpu-crowd.
     let joint_prep = if scene.character is .Some(ch) {
@@ -4594,6 +5036,7 @@ pub fn gpu_play_open(move scene: SceneDraw, display: u64, window: u64,
         prev_up: v3(0.0, 1.0, 0.0),
         prev_tan: 0.6, prev_aspect: 1.0,
         ui_post_pipeline: ui_post_pipeline,
+        outline: outline,
         ts: ts,
     }
 }
@@ -4820,6 +5263,13 @@ pub fn gpu_validate_play(scene: SceneDraw, hdr: bool) -> str
     pass.set_index_buffer(pp.ui_indices, .Uint32)
     pass.draw_indexed(0u64..6u64)
     pass.end(mut encoder)
+    // Outline exact play objects: mask (both depth modes)
+    // + seed/JFA compute; composite in post below.
+    let outline_owed = outline_encode(device,
+        mut encoder, pp.outline, pp.depth_view,
+        vertex_buffer, index_buffer,
+        mesh.char_first, mesh.char_count,
+        [(0u64, OUTLINE_SELECT), (0u64, OUTLINE_HOVER)])
     let ts_bloom = Vec.new<Option<bgpu.PassTimestampWrites>>()
     ts_bloom.push(gpu_ts_writes(mut ts, ts_slot, 17u64))
     ts_bloom.push(gpu_ts_writes(mut ts, ts_slot, 19u64))
@@ -4838,6 +5288,9 @@ pub fn gpu_validate_play(scene: SceneDraw, hdr: bool) -> str
     post.set_pipeline(pp.vol.post_pipe[0u64])
     post.set_bind_group(0u32, pp.vol.post_group[0u64])
     post.draw(0u64..3u64)
+    if outline_owed {
+        outline_composite_draw(pp.outline, mut post)
+    }
     gpu_ts_mark_render(mut ts, ts_slot, mut post, 25u64)
     post.set_pipeline(pp.ui_post_pipeline)
     post.set_bind_group(0u32, pp.ui_group,
@@ -5248,6 +5701,8 @@ pub fn gpu_play_resize(mut g: GpuPlay, w: u64, h: u64)
     g.cloud_view = cv
     g.cloud_comp_group = cg
     froxel_gpu_resize(mut g.vol, g.device, w, h, g.depth_view)
+    outline_play_targets(mut g.outline, g.device, g.msaa,
+        w, h)
 }
 
 // One presented frame. Surface hiccups (timeout/occluded/
@@ -5255,7 +5710,8 @@ pub fn gpu_play_resize(mut g: GpuPlay, w: u64, h: u64)
 pub fn gpu_play_frame(mut g: GpuPlay, eye: V3, target: V3,
     placed: Vec<UiPlaced>,
     instances: Vec<CrowdInstance>, dyn_tris: Vec<Tri>,
-    dyn_static_n: u64, grass_actors: Vec<V3>)
+    dyn_static_n: u64, grass_actors: Vec<V3>,
+    hover_npc: u64, select_npc: u64)
     needs { bgpu.Gpu, std.Log } {
     let acquired = try {
         g.surface.get_current_texture(g.device)?
@@ -5967,6 +6423,31 @@ pub fn gpu_play_frame(mut g: GpuPlay, eye: V3, target: V3,
         }
     }
     pass.end(mut encoder)
+    // Outline mask+JFA (hover gold depth-tested, select
+    // cyan through-wall). Composite lands in the post
+    // pass below, or its own load pass when vol is off.
+    let outline_draws = Vec.new<(u64, u64)>()
+    if select_npc != PAWN_NONE && select_npc < npc_n {
+        outline_draws.push((select_npc, OUTLINE_SELECT))
+    }
+    if hover_npc != PAWN_NONE && hover_npc < npc_n
+        && hover_npc != select_npc {
+        outline_draws.push((hover_npc, OUTLINE_HOVER))
+    }
+    let outline_owed = outline_encode(g.device,
+        mut encoder, g.outline, g.depth_view,
+        g.vertex_buffer, g.index_buffer,
+        g.char_first, g.char_count, outline_draws)
+    if g.vol_tier >= 99u64 && outline_owed {
+        let opass = encoder.begin_render_pass(
+            color_attachments: [.Some(
+                bgpu.RenderPassColorAttachment {
+                    view: surface_view,
+                    ops: bgpu_types.Operations {
+                        load: .Load } })])
+        outline_composite_draw(g.outline, mut opass)
+        opass.end(mut encoder)
+    }
     if g.vol_tier < 99u64 {
         let t_post = std.perf.now_ns()
         let ts_bloom = Vec.new<Option<bgpu.PassTimestampWrites>>()
@@ -5988,6 +6469,9 @@ pub fn gpu_play_frame(mut g: GpuPlay, eye: V3, target: V3,
         post.set_pipeline(g.vol.post_pipe[0u64])
         post.set_bind_group(0u32, g.vol.post_group[0u64])
         post.draw(0..3)
+        if outline_owed {
+            outline_composite_draw(g.outline, mut post)
+        }
         if !placed.is_empty() {
             gpu_ts_mark_render(mut g.ts, ts_slot, mut post,
                 25u64)

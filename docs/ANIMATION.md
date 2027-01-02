@@ -43,6 +43,24 @@ IK/look no-op. Parent scale is assumed ~1 in FK.
   (renormalised over loco clips), so feet match ground
   speed at every blend — the no-foot-slide acceptance,
   asserted at 0.8/1.45/2.8/4.2 m/s in tests.
+- In-place forward clips are stride-matched from the clip
+  itself (`anim_clip_measured_stride`: ankle forward range
+  = step length, cycle = two steps), not metadata speed x
+  duration — the MPFB procedural walk swings wider than
+  1.83-2.08 m/cycle, so metadata phase slid the feet.
+  Measured stride drives phase/root (clamped 0.6-1.8x);
+  blend node keeps its ground speed so NPC-speed walkers
+  get the full pose at speed/stride cycles/s. Strafe/back keep
+  metadata (forward ankle range is not their stride).
+- Turn/accel lean: `AnimInput.facing_yaw` change gives a
+  damped turn rate; roll into the turn (turn_rate x speed,
+  clamped 0.22 rad) + accel/cruise pitch lean distribute
+  over hips/spine/neck/head (`anim_layer_lean`), legs
+  planted, IK after. NPC facing is rate-limited
+  (`npc_turn_toward`, walk 3.2 / flee 5.0 / social 2.2
+  rad/s) instead of snapping, so the blend reads the
+  transient strafe and lean can engage. Pose-cache key
+  carries a lean bucket.
 
 Single-clip assets derive the set: idle = cycle-mean-damped
 clip stretched to 2.6 s breath, walk = clip as authored,

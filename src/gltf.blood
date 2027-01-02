@@ -536,8 +536,10 @@ pub fn gltf_parse(data: Vec<u8>) -> GltfModel {
     let bin_header = 20u64 + json_len
     let bin_start = bin_header + 8u64
 
-    // Nodes.
+    // Nodes. Names are kept only for material tagging below
+    // (eyes/hair/brow/lash node -> its materials).
     let nodes_json = json_get(root, "nodes")
+    let node_names = Vec.new<str>()
     let nodes = Vec.new<GltfNode>()
     for ni in 0..json_count(nodes_json) {
         let n = json_at(nodes_json, ni)
@@ -554,6 +556,7 @@ pub fn gltf_parse(data: Vec<u8>) -> GltfModel {
                 rest_matrix.m[i] = json_num(json_at(matrix_json, i), 0.0)
             }
         }
+        node_names.push(json_str(json_get(n, "name")))
         let mesh_v = json_get(n, "mesh")
         let skin_v = json_get(n, "skin")
         nodes.push(GltfNode {
@@ -737,6 +740,52 @@ pub fn gltf_parse(data: Vec<u8>) -> GltfModel {
         mat_normal_scale.push(d.normal_scale)
         mat_ao_strength.push(d.ao_strength)
         mat_refs.push((-1i64, -1i64, -1i64, -1i64))
+    }
+    // Tag eye/hair/brow/lash materials from their node name:
+    // MPFB exports the eye mesh under node "eyes" with
+    // material "body.low-poly" (no "eye" in the material
+    // name), so name-only classification missed it and the
+    // crowd got white eyes/hair. A material is renamed
+    // "<tag>.<name>" only when every primitive using it
+    // belongs to a tagged mesh, so a material shared with
+    // the body is never retagged. Bake stores the tagged
+    // names, so baked assets classify the same way.
+    let mat_uses = Vec.filled<u64>(mat_names.len(), 0u64)
+    let mat_tagged_uses = Vec.filled<u64>(
+        mat_names.len(), 0u64)
+    let mat_tag = Vec.filled<str>(mat_names.len(), "")
+    for ni in 0..nodes.len() {
+        let tag = if ni < node_names.len()
+            && mat_kind(node_names[ni]) != MAT_KIND_OTHER {
+            node_names[ni].clone()
+        } else { "" }
+        let mesh_i = nodes[ni].mesh
+        if mesh_i < 0i64
+            || mesh_i.to_u64() >= json_count(meshes_json) {
+            continue
+        }
+        let prims = json_get(
+            json_at(meshes_json, mesh_i.to_u64()),
+            "primitives")
+        for pi in 0..json_count(prims) {
+            let mi = json_num(json_get(
+                json_at(prims, pi), "material"),
+                0.0).to_u64()
+            if mi >= mat_names.len() { continue }
+            mat_uses[mi] = mat_uses[mi] + 1u64
+            if tag != "" {
+                mat_tagged_uses[mi]
+                    = mat_tagged_uses[mi] + 1u64
+                mat_tag[mi] = tag.clone()
+            }
+        }
+    }
+    for mi in 0..mat_names.len() {
+        if mat_tag[mi] != "" && mat_uses[mi] > 0u64
+            && mat_tagged_uses[mi] == mat_uses[mi]
+            && mat_kind(mat_names[mi]) == MAT_KIND_OTHER {
+            mat_names[mi] = "${mat_tag[mi]}.${mat_names[mi]}"
+        }
     }
     // Resolve glTF texture indices to bank indices, decoding each
     // referenced image once (cache keyed by image index: several

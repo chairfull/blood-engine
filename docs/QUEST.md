@@ -74,6 +74,19 @@ stage take objective "Take the parcel" when item_taken actor=player item=parcel 
   all effects also queue for the host to drain
   (`quest_drain_effects`) — bark panel, spawn pawn,
   schedule hook are host policy.
+- Bark attribution: `bark "…" [by <id|player>]
+  [reason <name>]`. Authored attribution wins; omitted
+  parts are cast from the triggering event's actor
+  with reason `quest_stage`/`storylet` (passive stages
+  cast to `player_actor`). A bark with still no source
+  or reason is an orphan: dropped, counted
+  (`orphan_barks`), never queued. Drained bark effects
+  carry normalized `source`/`reason`; play pins the
+  panel on that speaker's NPC record, player-spoken
+  barks log only. `quest_last_bark` reads it back.
+- Courtship events: `court_gift`, `rival_trace`,
+  `search_pair` (household traces/search pairs publish
+  here; witnesses remember them like any salient event).
 - Last stage completion → quest done, `quest_done` event.
   Tracker lines (`> Title: objective`, `[x] Title`) render
   as a top-right HUD panel through the UI tree
@@ -139,6 +152,5 @@ document = empty quest world, play continues.
 
 Dialogue trees reading memory, HTN only for NPC job/quest
 execution (not authoring), save/load of quest+flag+memory
-state, staging verbs for actors in volumes, bark speaker
-casting, area shapes beyond sphere/box (capsule, polygon),
+state, staging verbs for actors in volumes, area shapes beyond sphere/box (capsule, polygon),
 storylet hour/place gates.

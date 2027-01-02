@@ -34,6 +34,7 @@
 //                               (docs/PBR.md)
 //   atrium bench-lights [n] [hour] [doc]  clustered lights +
 //                               cascades CPU bench (LIGHTING.md)
+//   atrium crowd-test [asset] [n]  MPFB crowd stress, no render
 //   atrium face-test [asset|-]  face/hair headless proof
 //                               (docs/FACE-HAIR.md)
 //   atrium shot-face [path] [asset] [atlas|-] [expr] [t]
@@ -47,8 +48,15 @@
 //   atrium anim-test [asset|-]  blend/root/IK/look/transition
 //                               proof (docs/ANIMATION.md)
 //   atrium household-test       doors/rota/courting/sleep proof
-//                               (docs/HOUSEHOLD.md)
+//   atrium soak [seeds] [all|dist|scale]  30/100-sleep town
+//                               distributions + tick scale
+//                               (docs/SOAK.md)
 //   atrium shot-household [path]  door-grammar lane, software
+//   atrium mural-test / mural-list [seed] [status] [wreath] [n]
+//   atrium shot-mural [path] [seed] [status] [wreath] [n]
+//                               seeded mural candidate gallery
+//   atrium counterweight-test / shot-counterweight [path]
+//                               STUB pulley/platform prototype
 //   atrium interior-test        portal rooms/house proof
 //                               (docs/INTERIORS.md)
 //   atrium shot-house [path] [outside|inside|kitchen]
@@ -129,8 +137,10 @@ pub fn render_model_tris(mut f: Frame, cam: Camera, model: GltfModel,
         let textured = mat_i < model.mat_slot_base.len()
             && model.mat_slot_base[mat_i] >= 0i64
             && mat_i == model.tex_material
-        let is_eye = studio && mat_i < model.mat_names.len()
-            && str_contains_ci(model.mat_names[mat_i], "eye")
+        let kind = if mat_i < model.mat_names.len() {
+            mat_kind(model.mat_names[mat_i])
+        } else { MAT_KIND_OTHER }
+        let is_eye = kind == MAT_KIND_EYE
         let rough = if mat_i < model.mat_rough.len() {
             model.mat_rough[mat_i] } else { 1.0 }
         let metal = if mat_i < model.mat_metal.len() {
@@ -138,15 +148,26 @@ pub fn render_model_tris(mut f: Frame, cam: Camera, model: GltfModel,
         // Software path is the parity/fallback renderer: GGX
         // specular by authored roughness, metallic-boosted. The
         // full map/env PBR is the GPU shader (docs/PBR.md).
-        let spec: f64 = if !studio { 1.2 }
-            else if is_eye { 1.1 }
+        let spec: f64 = if is_eye { 1.1 }
+            else if kind == MAT_KIND_HAIR { 1.6 }
+            else if kind == MAT_KIND_LASH_BROW { 0.7 }
+            else if !studio { 1.2 }
             else if textured { 3.2 }
             else if rough < 0.75 { 1.0 + metal * 2.0 }
             else { 0.25 + metal * 1.5 }
-        let use_rough: f64 = if !studio { 0.55 }
-            else if is_eye { 0.10 }
+        let use_rough: f64 = if is_eye { 0.07 }
+            else if kind == MAT_KIND_HAIR { 0.38 }
+            else if kind == MAT_KIND_LASH_BROW { 0.50 }
+            else if !studio { 0.55 }
             else { clampf(rough, 0.05, 1.0) }
         let albedo = if textured || is_eye { col(1.0, 1.0, 1.0) }
+            else if kind == MAT_KIND_HAIR
+                || kind == MAT_KIND_LASH_BROW {
+                mat_dark_albedo(kind,
+                    if mat_i < model.mat_colors.len() {
+                        model.mat_colors[mat_i]
+                    } else { model.base_color })
+            }
             else if mat_i < model.mat_colors.len() {
                 model.mat_colors[mat_i] }
             else { model.base_color }
@@ -978,6 +999,24 @@ pub fn main() fails { std.sys.IoError } {
                 std.sys.Fs.write_atomic(shot, png.view_of())?
             }
             out("bench-crowd ${asset} x${count} ${n} frames ${w}x${h} software verts/inst=${prep.count} tris/inst=${model.indices.len() / 3u64} load ${load_ms} ms | skin mean ${skin_total / n.to_f64()} ms raster mean ${raster_total / n.to_f64()} ms frame mean ${(skin_total + raster_total) / n.to_f64()} ms (checksum ${checksum})\n")?
+        } else if verb == "crowd-test" {
+            // crowd-test [asset] [n]: headless MPFB crowd
+            // stress (layout/materials/face/anim states),
+            // no render. Default the shipped baked female.
+            let asset = if args.len() > 1u64 { args[1u64] }
+                else { "assets/mpfb_female.atrium-asset" }
+            let count = if args.len() > 2u64 {
+                parse_u64(args[2u64])
+            } else { 500u64 }
+            let (model, load_ms) = load_any(asset, "-")?
+            let (passed, failed, log) =
+                crowd_stress(model, count)
+            out("crowd-test asset=${asset} n=${count} load ${load_ms} ms\n${log}")?
+            out("crowd-test pass=${passed} fail=${failed}\n")?
+            if failed > 0u64 {
+                fail std.sys.IoError { kind: .Invalid,
+                    path: "crowd-test" }
+            }
         } else if verb == "shot-terrain" {
             // shot-terrain [path] [doc] [tile_n]
             let path = if args.len() > 1u64 { args[1u64] } else { "shot-terrain.png" }
@@ -2151,6 +2190,30 @@ pub fn main() fails { std.sys.IoError } {
             }
             out("  draws/frame main=${main_draws} (sky+set+dyn+${instances} instances+UI<=3) shadow-avg=${avg_shadow_draws} (dyn worst case; static redraws/240f=${redraws_static}) set-tris=${set_tris} shadow-tris/frame-avg=${avg_shadow_tris} (excl. character tris)\n")?
             out("  gpu ms: yours -- ./bin/cannibal play --lights ${n} --time ${hour} --uncapped (frame-mean + shadow-redraws/skips + cluster-assign on exit)\n")?
+        } else if verb == "soak" {
+            // Long-run town soak + tick scale (docs/SOAK.md).
+            // Self-times-out by construction: fixed seeds,
+            // fixed sleeps, fixed bench iterations.
+            let seeds_req = if args.len() > 1u64 {
+                parse_u64(args[1u64]) } else { 8u64 }
+            let seeds = if seeds_req == 0u64 { 8u64 }
+                else { std.num.min(seeds_req, 32u64) }
+            let mode = if args.len() > 2u64 { args[2u64] }
+                else { "all" }
+            let ok = true
+            if mode != "scale" {
+                let (log, dist_ok) = soak_report(seeds)
+                out("${log}")?
+                if !dist_ok { ok = false }
+            }
+            if mode != "dist" {
+                out("${soak_scale_report()}")?
+            }
+            out("soak ${if ok { "pass" } else { "FAIL" }}\n")?
+            if !ok {
+                fail std.sys.IoError { kind: .Invalid,
+                    path: "soak" }
+            }
         } else if verb == "household-test" {
             let (passed, failed, log) = hh_self_test()
             out("household-test ${log}pass=${passed} fail=${failed}\n")?
@@ -2182,6 +2245,84 @@ pub fn main() fails { std.sys.IoError } {
             let png = frame_png(frame)
             std.sys.Fs.write_atomic(path, png.view_of())?
             out("shot-household ${path} 1280x720 tris=${tri_n} events=${w.events.len()}, ${png.len()} bytes\n")?
+        } else if verb == "mural-test" {
+            let (passed, failed, log) = mural_self_test()
+            out("mural-test ${log}pass=${passed} fail=${failed}\n")?
+            if failed > 0u64 {
+                fail std.sys.IoError { kind: .Invalid,
+                    path: "mural-test" }
+            }
+        } else if verb == "mural-list" {
+            // mural-list [seed] [status] [wreath] [n]
+            // wreath: 0 none 1 courting 2 mourning 3 festival.
+            let seed = if args.len() > 1u64 {
+                parse_u64(args[1u64]) } else { 42u64 }
+            let status = if args.len() > 2u64 {
+                parse_u64(args[2u64]) } else { 2u64 }
+            let wreath = if args.len() > 3u64 {
+                parse_u64(args[3u64]) } else { 0u64 }
+            let n = if args.len() > 4u64 {
+                parse_u64(args[4u64]) } else { 8u64 }
+            out("mural-list seed=${seed} status=${status} wreath=${wreath} (* = default pick)\n")?
+            out(mural_list(seed, status, wreath, n))?
+        } else if verb == "shot-mural" {
+            // shot-mural [path] [seed] [status] [wreath] [n]
+            // Candidate gallery on plain walls, software
+            // render: pick by eye, compare mural-list hashes.
+            let path = if args.len() > 1u64 { args[1u64] }
+                else { "shot-mural.png" }
+            let seed = if args.len() > 2u64 {
+                parse_u64(args[2u64]) } else { 42u64 }
+            let status = if args.len() > 3u64 {
+                parse_u64(args[3u64]) } else { 2u64 }
+            let wreath = if args.len() > 4u64 {
+                parse_u64(args[4u64]) } else { 0u64 }
+            let n = if args.len() > 5u64 {
+                parse_u64(args[5u64]) } else { 8u64 }
+            let rows = mural_gallery_rows(n)
+            let frame = frame_new(1280u64, 720u64)
+            frame_reset(mut frame, col(0.55, 0.65, 0.80),
+                col(0.85, 0.88, 0.92))
+            let mid_y = 1.75 + (rows - 1u64).to_f64() * 1.65
+            let dist = 13.0 + (rows - 1u64).to_f64() * 7.0
+            let cam = camera_look(v3(0.0, mid_y + 0.6, -dist),
+                v3(0.0, mid_y, 0.0), 50.0, 720u64)
+            let tris = mural_gallery_tris(seed, status,
+                wreath, n)
+            let tri_n = tris.len()
+            frame_render(mut frame, cam, tris)
+            let png = frame_png(frame)
+            std.sys.Fs.write_atomic(path, png.view_of())?
+            out("shot-mural ${path} 1280x720 seed=${seed} status=${status} wreath=${wreath} n=${n} tris=${tri_n}, ${png.len()} bytes\n")?
+            out(mural_list(seed, status, wreath, n))?
+        } else if verb == "counterweight-test" {
+            // STUB prototype (src/counterweight.blood).
+            let (passed, failed, log) = cw_self_test()
+            out("counterweight-test ${log}pass=${passed} fail=${failed}\n")?
+            if failed > 0u64 {
+                fail std.sys.IoError { kind: .Invalid,
+                    path: "counterweight-test" }
+            }
+        } else if verb == "shot-counterweight" {
+            // STUB visual: deck mid-lift under a heavy
+            // counterweight, software render.
+            let path = if args.len() > 1u64 { args[1u64] }
+                else { "shot-counterweight.png" }
+            let cw = cw_new(0.0, 6.0, 7.5, 80.0, 150.0)
+            for _i in 0..150u64 {
+                cw_step(mut cw, 1.0 / 60.0)
+            }
+            let frame = frame_new(960u64, 720u64)
+            frame_reset(mut frame, col(0.55, 0.65, 0.80),
+                col(0.85, 0.88, 0.92))
+            let cam = camera_look(v3(6.5, 4.2, -11.0),
+                v3(0.0, 3.4, 0.0), 50.0, 720u64)
+            let tris = cw_tris(cw)
+            let tri_n = tris.len()
+            frame_render(mut frame, cam, tris)
+            let png = frame_png(frame)
+            std.sys.Fs.write_atomic(path, png.view_of())?
+            out("shot-counterweight STUB ${path} 960x720 deck-y=${cw.platform_y} counter-y=${cw_counter_y(cw)} tris=${tri_n}, ${png.len()} bytes\n")?
         } else if verb == "interior-test" {
             let (passed, failed, log) = house_self_test()
             out("interior-test ${log}pass=${passed} fail=${failed}\n")?
@@ -2366,6 +2507,18 @@ pub fn main() fails { std.sys.IoError } {
                 total_pass = total_pass + passed
                 total_fail = total_fail + failed
                 out("household-test ${log}pass=${passed} fail=${failed}\n")?
+            }
+            if run_all {
+                let (passed, failed, log) = mural_self_test()
+                total_pass = total_pass + passed
+                total_fail = total_fail + failed
+                out("mural-test ${log}pass=${passed} fail=${failed}\n")?
+            }
+            if run_all {
+                let (passed, failed, log) = cw_self_test()
+                total_pass = total_pass + passed
+                total_fail = total_fail + failed
+                out("counterweight-test ${log}pass=${passed} fail=${failed}\n")?
             }
             if run_all {
                 let (passed, failed, log) = prof_self_test()
@@ -2596,7 +2749,7 @@ pub fn main() fails { std.sys.IoError } {
             let worst_ms = worst_ns.to_f64() / 1000000.0
             out("bench ${n} frames 960x540 software: mean ${mean_ms} ms, worst ${worst_ms} ms (checksum ${checksum})\n")?
         } else {
-out("atrium — headless engine verbs:\n  shot [path] [time]  render one frame to PNG (default shot.png, t=0.35)\n  shot-gltf [path] [asset] [time] [sw|gpu]\n  shot-studio [path] [asset] [atlas|-] [yaw] [mode] [w] [h] [anim|-] [anim_index] [t] [hair] [sw|gpu]\n  shot-gpu [path] [asset] [atlas|-] [yaw] [mode] [w] [h] [anim|-] [anim_index] [t] [hair]\n  bench-gpu [frames] [asset] [atlas|-]  1920x1080 GPU frames\n  bench-gpu-crowd [n] [frames] [shot|-] [asset] [atlas|-]  N skinned instances, 1920x1080 GPU\n  bake [in.glb] [atlas|-] [out.atrium-asset]\n  shot-baked [path] [asset] [atlas|-] [yaw] [mode] [w] [h]\n  bench-load [in.glb] [atlas|-] [baked] [iters]\n  bench-skin [asset] [atlas|-] [iters]\n  bench-crowd [asset] [atlas|-] [count] [frames] [w] [h] [shot|-]\n  bench-cluster [asset] [n instances]  Nanite-lite CPU select sweep\n  bench-cluster-gpu [asset] [n] [frames] [dist] [hiz]  compute cull + indirect arms (all/cpu/gpu)\n  bench-lights [n] [hour] [doc]  clustered lights/cascades CPU bench\n  play --shadows low|med|high|ultra  shadow tier (default med; high far 320 m)\n  bench-grass [tier] [frames] [doc]  GPU instanced grass blades/cards\n  bench-volumetric [tier] [frames] [lights]  froxel fog/shafts+bloom post\n  bench-outline [frames] [thickness]  mask+JFA outline compute\n  play --volumetric off|low|med  froxel fog (default low)\n  validate-gpu  ship gate: all play/bench pipelines, 1 tiny frame/arm, nonzero on validation error\n  play --grass[=low|med|high]  grass field in play\n  play --ring-lighting  ring-world local day/night zones\n  play G fly/noclip, Space up Ctrl down Shift faster\n  play --lights N --time H [--cycle]  demo light rig + day/night\n  shot-pbr [path] [w] [h] [gpu|sw]  PBR material grid demo\n  shot-cluster [path] [asset] [dist]  selected clusters, debug colours\n  shot-terrain [path] [doc] [tile_n]\n  nav-test [doc] [tile_n]  grid A* over terrain walkable mask\n  play [--uncapped] [--npcs N] [--npc-asset path] [doc] [w] [h] [frames]  window: WASD + mouse, NPCs on nav paths (default 20, 0=none), Esc mouse lock, Q quit, frame HUD\n  replay [script|-] [doc]  headless step/input/expect proof\n  ui-test  headless 3D-native UI layout/raycast/projection proof\n  face-test [asset|-]  face/hair proof: sparse morphs, layers, visemes, hair LOD\n  shot-face [path] [asset] [atlas|-] [expr] [t] [hair-lod] [sw|gpu] [w] [h]  face closeup\n  stream-test [doc]  headless streaming cells: traversal/residency/bake/eviction/portal\n  quest-test [doc]  headless areas/look-at/event-bus/quest/storylet/memory replay\n  anim-test [asset|-]  blend/root/IK/look/transition/ACL headless proof\n  play --stream [doc] [w] [h] [frames]  streamed 4x4 cells x2 regions, portal at pad\n  systems-test        AAA systems v1 cores: audio/particles/save/phys/npc/platform/profile\n  audio-test | particles-test | save-test | phys-test | npc-test | platform-test\n  profile [frames]    CPU zones + pass ring over systems workload (P = HUD in play)\n  play --dynres       dynamic resolution controller (default off, R9 verdict owed)\n  play --world large  4x world, streamed cells + horizon ring (~1.9 km visible)\n  bench-cloud         volumetric cloud bench + quality steps\n  snow-test           snow accumulation/footprints/clearing/drift/breath proof\n  shot-snow [path] [w] [h]  night snow field: drift, cleared path, trail, snowfall\n  bench-trees [tier] [frames] [doc]  GPU instanced pine/birch + LOD cards/impostors\n  shot-trees [path] [tier] [doc]  tree forest PNG\n  play --trees[=low|med|high]  instanced trees in play\n  play --weather clear|overcast|rain|storm|snow|fog|wind|auto  weather (default clear)\n  weather-test  states/transitions/wetness/gusts/lightning/shelter proof\n  play click shoot (hitscan), R reload, civilians flee, guards aggro\n  audio-test | particles-test | save-test | phys-test | npc-test | stealth-test | platform-test\n  memory-test [png|-]  actor memory/gossip/chronicle mural/doors proof + PNG\n  interior-test  portal rooms: seamless enter, culling, resident\n  shot-house [path] [outside|inside|kitchen]  demo house render\n  edit <op> <doc> [...] [--out path]  list|validate|add-stamp|add-road|move-stamp|move-road|delete-stamp|delete-road|paint|set-biome|set-height (docs/EDITOR.md)\n  play --watch [doc]  hot-reload stamp doc in play (edit verbs / text editor)\n  shot-diff <a.png> <b.png> [--threshold N] [--max-changed-frac F] [--out diff.png]  QA gate, nonzero on change over budget\n  inspect [doc] [tile_n]  scene inspect JSON (stamps/roads/tile stats)\n  editor-test [doc]   headless editor-lane proof\n  play [--demo] [--uncapped] [--npcs N] [--npc-asset path] [doc] [w] [h] [frames]  window: WASD + mouse, NPCs on nav paths (default 20, 0=none), Esc mouse lock, Q quit, frame HUD\n  bench [frames]      render N frames, print mean frame ms\n  bench-gltf [frames] [asset]\n")?
+out("atrium — headless engine verbs:\n  shot [path] [time]  render one frame to PNG (default shot.png, t=0.35)\n  shot-gltf [path] [asset] [time] [sw|gpu]\n  shot-studio [path] [asset] [atlas|-] [yaw] [mode] [w] [h] [anim|-] [anim_index] [t] [hair] [sw|gpu]\n  shot-gpu [path] [asset] [atlas|-] [yaw] [mode] [w] [h] [anim|-] [anim_index] [t] [hair]\n  bench-gpu [frames] [asset] [atlas|-]  1920x1080 GPU frames\n  bench-gpu-crowd [n] [frames] [shot|-] [asset] [atlas|-]  N skinned instances, 1920x1080 GPU\n  bake [in.glb] [atlas|-] [out.atrium-asset]\n  shot-baked [path] [asset] [atlas|-] [yaw] [mode] [w] [h]\n  bench-load [in.glb] [atlas|-] [baked] [iters]\n  bench-skin [asset] [atlas|-] [iters]\n  bench-crowd [asset] [atlas|-] [count] [frames] [w] [h] [shot|-]\n  crowd-test [asset] [n]  headless crowd stress: materials/face/anim\n  bench-cluster [asset] [n instances]  Nanite-lite CPU select sweep\n  bench-cluster-gpu [asset] [n] [frames] [dist] [hiz]  compute cull + indirect arms (all/cpu/gpu)\n  bench-lights [n] [hour] [doc]  clustered lights/cascades CPU bench\n  play --shadows low|med|high|ultra  shadow tier (default med; high far 320 m)\n  bench-grass [tier] [frames] [doc]  GPU instanced grass blades/cards\n  bench-volumetric [tier] [frames] [lights]  froxel fog/shafts+bloom post\n  play --volumetric off|low|med  froxel fog (default low)\n  validate-gpu  ship gate: all play/bench pipelines, 1 tiny frame/arm, nonzero on validation error\n  play --grass[=low|med|high]  grass field in play\n  play --ring-lighting  ring-world local day/night zones\n  play G fly/noclip, Space up Ctrl down Shift faster\n  play --lights N --time H [--cycle]  demo light rig + day/night\n  shot-pbr [path] [w] [h] [gpu|sw]  PBR material grid demo\n  shot-cluster [path] [asset] [dist]  selected clusters, debug colours\n  shot-terrain [path] [doc] [tile_n]\n  nav-test [doc] [tile_n]  grid A* over terrain walkable mask\n  play [--uncapped] [--npcs N] [--npc-asset path] [doc] [w] [h] [frames]  window: WASD + mouse, NPCs on nav paths (default 20, 0=none), Esc mouse lock, Q quit, frame HUD\n  replay [script|-] [doc]  headless step/input/expect proof\n  ui-test  headless 3D-native UI layout/raycast/projection proof\n  face-test [asset|-]  face/hair proof: sparse morphs, layers, visemes, hair LOD\n  shot-face [path] [asset] [atlas|-] [expr] [t] [hair-lod] [sw|gpu] [w] [h]  face closeup\n  stream-test [doc]  headless streaming cells: traversal/residency/bake/eviction/portal\n  quest-test [doc]  headless areas/look-at/event-bus/quest/storylet/memory replay\n  anim-test [asset|-]  blend/root/IK/look/transition/ACL headless proof\n  play --stream [doc] [w] [h] [frames]  streamed 4x4 cells x2 regions, portal at pad\n  systems-test        AAA systems v1 cores: audio/particles/save/phys/npc/platform/profile\n  audio-test | particles-test | save-test | phys-test | npc-test | platform-test\n  profile [frames]    CPU zones + pass ring over systems workload (P = HUD in play)\n  play --dynres       dynamic resolution controller (default off, R9 verdict owed)\n  play --world large  4x world, streamed cells + horizon ring (~1.9 km visible)\n  bench-cloud         volumetric cloud bench + quality steps\n  snow-test           snow accumulation/footprints/clearing/drift/breath proof\n  shot-snow [path] [w] [h]  night snow field: drift, cleared path, trail, snowfall\n  bench-trees [tier] [frames] [doc]  GPU instanced pine/birch + LOD cards/impostors\n  shot-trees [path] [tier] [doc]  tree forest PNG\n  play --trees[=low|med|high]  instanced trees in play\n  play --weather clear|overcast|rain|storm|snow|fog|wind|auto  weather (default clear)\n  weather-test  states/transitions/wetness/gusts/lightning/shelter proof\n  play click shoot (hitscan), R reload, civilians flee, guards aggro\n  audio-test | particles-test | save-test | phys-test | npc-test | stealth-test | platform-test\n  memory-test [png|-]  actor memory/gossip/chronicle mural/doors proof + PNG\n  soak [seeds] [all|dist|scale]  30/100-sleep town distributions + tick scale\n  mural-test | mural-list [seed] [status] [wreath] [n] | shot-mural [path] [seed] [status] [wreath] [n]  seeded wall-mural candidates, gallery PNG\n  counterweight-test | shot-counterweight [path]  STUB pulley/platform prototype\n  interior-test  portal rooms: seamless enter, culling, resident\n  shot-house [path] [outside|inside|kitchen]  demo house render\n  edit <op> <doc> [...] [--out path]  list|validate|add-stamp|add-road|move-stamp|move-road|delete-stamp|delete-road|paint|set-biome|set-height (docs/EDITOR.md)\n  play --watch [doc]  hot-reload stamp doc in play (edit verbs / text editor)\n  shot-diff <a.png> <b.png> [--threshold N] [--max-changed-frac F] [--out diff.png]  QA gate, nonzero on change over budget\n  inspect [doc] [tile_n]  scene inspect JSON (stamps/roads/tile stats)\n  editor-test [doc]   headless editor-lane proof\n  play [--demo] [--uncapped] [--npcs N] [--npc-asset path] [doc] [w] [h] [frames]  window: WASD + mouse, NPCs on nav paths (default 20, 0=none), Esc mouse lock, Q quit, frame HUD\n  bench [frames]      render N frames, print mean frame ms\n  bench-gltf [frames] [asset]\n")?
         }
         }
        }

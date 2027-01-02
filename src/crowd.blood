@@ -253,6 +253,207 @@ pub fn crowd_scene(move model: GltfModel, count: u64)
     (scene, instances, layout)
 }
 
+// ---- crowd stress (crowd-test verb) ----------------------
+// Headless MPFB crowd proof, no render: layout/instances
+// determinism, eye/lash/brow/hair material classification,
+// face weights for every instance, and N anim states
+// stepped 3 s with turning facings (stride phase, foot-
+// plant transitions, turn lean, pose-cache quantisation).
+// Returns (passed, failed, log). Asset gaps that are known
+// (no brow/lash mesh, no morphs on the shipped MPFB bake)
+// are logged, not failed; eye/hair classification failing
+// IS a failure -- that was white eyes/hair in the crowd.
+pub fn crowd_stress(model: GltfModel, count: u64)
+    -> (u64, u64, str) {
+    let passed: u64 = 0
+    let failed: u64 = 0
+    let log = ""
+    let n = if count == 0u64 { 1u64 } else { count }
+
+    // Layout + instances: deterministic, bounded, spread.
+    let layout = crowd_layout(n)
+    let base = character_place(model, 0.5, 0.35)
+    let inst = crowd_instances(base, n, model.duration,
+        layout)
+    let inst2 = crowd_instances(base, n, model.duration,
+        layout)
+    let layout_ok = inst.len() == n
+        && layout.cols * layout.rows >= n
+    let phases = Vec.new<u64>()
+    for i in 0..n {
+        if inst[i].place.m[12u64] != inst2[i].place.m[12u64]
+            || inst[i].phase != inst2[i].phase {
+            layout_ok = false
+        }
+        // Feet plane: every instance shares base_place's y.
+        if inst[i].place.m[13u64] != base.m[13u64] {
+            layout_ok = false
+        }
+        let bucket = (inst[i].phase * 30.0).to_u64()
+        let seen = false
+        for b in phases { if b == bucket { seen = true } }
+        if !seen { phases.push(bucket) }
+    }
+    if layout_ok { passed = passed + 1u64 }
+    else { failed = failed + 1u64 }
+    log = "${log}layout n=${n} grid=${layout.cols}x${layout.rows} phase-buckets=${phases.len()}\n"
+
+    // Material classification (eyes/lashes/brows/hair).
+    let kind_counts = Vec.filled<u64>(4u64, 0u64)
+    let kind_names = ""
+    for name in model.mat_names {
+        let kind = mat_kind(name)
+        kind_counts[kind] = kind_counts[kind] + 1u64
+        if kind != MAT_KIND_OTHER {
+            kind_names = "${kind_names} ${name}=${kind}"
+        }
+    }
+    let mat_ok = kind_counts[MAT_KIND_EYE] >= 1u64
+        && kind_counts[MAT_KIND_HAIR] >= 1u64
+    if mat_ok { passed = passed + 1u64 }
+    else { failed = failed + 1u64 }
+    log = "${log}materials eye=${kind_counts[MAT_KIND_EYE]} lash-brow=${kind_counts[MAT_KIND_LASH_BROW]} hair=${kind_counts[MAT_KIND_HAIR]} other=${kind_counts[MAT_KIND_OTHER]}:${kind_names}\n"
+
+    // Face weights for every instance: finite, in range,
+    // blink/expression variety across seeds.
+    let face_rig = face_rig_from_model(model)
+    let face_ok = true
+    let blink_max: f64 = 0.0
+    let expr_seen = Vec.filled<u64>(FACE_EXPR_COUNT, 0u64)
+    for i in 0..n {
+        let t = i.to_f64() * 0.37
+        let pose = face_compose(
+            face_expr_cycle(t, i + 1u64),
+            Vec.filled<f64>(FACE_VISEME_COUNT, 0.0),
+            face_blink_at(t, i + 1u64),
+            face_breath_at(t, i + 1u64))
+        if pose.blink > blink_max { blink_max = pose.blink }
+        for e in 0..FACE_EXPR_COUNT {
+            if pose.channels[e] > 0.4 {
+                expr_seen[e] = expr_seen[e] + 1u64
+            }
+        }
+        let w = face_morph_weights(face_rig, pose)
+        if w.len() != model.morph_count { face_ok = false }
+        for x in w {
+            if x != x || x < 0.0 || x > 1.0 {
+                face_ok = false
+            }
+        }
+    }
+    if face_ok && blink_max > 0.5 { passed = passed + 1u64 }
+    else { failed = failed + 1u64 }
+    log = "${log}face morphs=${model.morph_count} mapped=${face_rig.mapped_channels}/20 blink-max=${blink_max} expr-seen=${expr_seen[0u64]}/${expr_seen[1u64]}/${expr_seen[2u64]}/${expr_seen[3u64]}\n"
+
+    // Anim rig + stride/footplant on the real skeleton.
+    let rig = anim_rig_new(model)
+    let place_scale = base.m[5u64]
+    let set = anim_clip_set(model, rig, place_scale)
+    let walk = set.loco[1u64]
+    let measured = anim_clip_measured_stride(walk, rig)
+    let (contact_l, contact_r) = anim_clip_contacts(walk,
+        rig)
+    let apart = (contact_l - contact_r).abs()
+    let (_off, score_before, score_after) =
+        anim_solve_transition(set.loco[0u64], 0.1, walk, rig)
+    let stride_ok = rig.valid && walk.stride > 0.1
+        && walk.speed > 0.5 && walk.speed < 3.0
+        && apart > 0.25 && apart < 0.75
+        && score_after <= score_before + 0.000001
+    if stride_ok { passed = passed + 1u64 }
+    else { failed = failed + 1u64 }
+    log = "${log}rig valid=${rig.valid} walk stride=${walk.stride} measured=${measured} node-speed=${walk.speed} dur=${walk.duration} contacts=${contact_l}/${contact_r} transition ${score_before}->${score_after}\n"
+
+    // N anim states, 3 s at 60 Hz, turning facings.
+    let states = Vec.new<AnimState>()
+    for _i in 0..n {
+        states.push(anim_state_new(rig, set.loco.len()))
+    }
+    let speeds = [0.0f64, 0.8, 1.45, 1.65, 2.8, 4.4]
+    let ticks: u64 = 180
+    let t0 = std.perf.now_ns()
+    for tick in 0..ticks {
+        let t = tick.to_f64() / 60.0
+        for i in 0..n {
+            let speed = speeds[i % 6u64]
+                + face_hash01(i + 1u64, 7u64) * 0.2
+            let yaw = (t * 0.7
+                + i.to_f64() * 0.6180339887).sin() * 0.9
+                + i.to_f64() * 0.37
+            anim_state_step(mut states[i], set.loco, rig,
+                AnimInput {
+                    vel_right: speed * 0.15
+                        * (t * 0.7
+                            + i.to_f64()).cos(),
+                    vel_fwd: speed,
+                    look_yaw: 0.0, look_pitch: 0.0,
+                    look_w: 0.0,
+                    ground_l: 0.0, ground_r: 0.0,
+                    ik_w: 1.0, facing_yaw: yaw,
+                    dt: 1.0 / 60.0 }, place_scale)
+        }
+    }
+    let step_ms = (std.perf.now_ns() - t0).to_f64()
+        / 1000000.0
+    let anim_ok = true
+    let lean_max: f64 = 0.0
+    let phase_sum: f64 = 0.0
+    let buckets = Vec.new<u64>()
+    for i in 0..n {
+        let st = states[i]
+        let wsum: f64 = 0.0
+        for w in st.weights { wsum = wsum + w }
+        if (wsum - 1.0).abs() > 0.01 { anim_ok = false }
+        if st.phase != st.phase || st.phase < 0.0 {
+            anim_ok = false
+        }
+        if st.lean_roll.abs() > 0.23
+            || st.lean_pitch.abs() > 0.15 {
+            anim_ok = false
+        }
+        if st.lean_roll.abs() > lean_max {
+            lean_max = st.lean_roll.abs()
+        }
+        phase_sum = phase_sum + st.phase
+        let key = anim_cache_key(st.vel_right, st.vel_fwd,
+            st.phase + st.phase_offset, st.look_yaw,
+            st.look_w, st.lean_roll)
+        let seen = false
+        for b in buckets { if b == key { seen = true } }
+        if !seen { buckets.push(key) }
+    }
+    // Moving actors actually cycled; lean engaged in turns.
+    if phase_sum / n.to_f64() < 0.5 { anim_ok = false }
+    if lean_max < 0.01 { anim_ok = false }
+    if anim_ok { passed = passed + 1u64 }
+    else { failed = failed + 1u64 }
+    log = "${log}anim states=${n} ticks=${ticks} step ${step_ms} ms (${step_ms * 1000.0 / (n * ticks).to_f64()} us/actor-tick) lean-max=${lean_max} phase-mean=${phase_sum / n.to_f64()} cache-buckets=${buckets.len()}\n"
+
+    // Near-tier pose eval + joint bytes for a subset.
+    let prep = joint_prep(model)
+    let near = std.num.min(n, 50u64)
+    let checksum: u64 = 0
+    let t1 = std.perf.now_ns()
+    for i in 0..near {
+        anim_state_pose_set(mut states[i], set, rig)
+        let buf = Vec.new<u8>()
+        let written = anim_pose_joint_bytes(mut prep, rig,
+            states[i].pose, mut buf)
+        if written == 0u64 { checksum = 0 }
+        for k in 0..buf.len() {
+            if k % 97u64 == 0u64 {
+                checksum = checksum + buf[k].to_u64()
+            }
+        }
+    }
+    let pose_ms = (std.perf.now_ns() - t1).to_f64()
+        / 1000000.0
+    if checksum > 0u64 { passed = passed + 1u64 }
+    else { failed = failed + 1u64 }
+    log = "${log}pose near=${near} eval+bytes ${pose_ms} ms checksum=${checksum}\n"
+    (passed, failed, log)
+}
+
 test "crowd layout covers count and grows with it" {
     for n in [1u64, 10u64, 50u64, 100u64, 250u64, 500u64] {
         let layout = crowd_layout(n)

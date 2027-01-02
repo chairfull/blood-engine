@@ -37,11 +37,21 @@ Kill: >0.5 ms → half-res mask default.
 ./bin/cannibal validate-gpu   # outline arm included
 ```
 
-## Wiring owed
+## Wiring (play)
 
-Play mask pass: main pass needs an MRT id target (or a
-mask-only redraw of outlined draws — dyn/NPC ranges are
-already known) + composite after froxel post, before
-top UI. Core, WGSL, CPU reference, bench and validate
-arm are in; hover target id comes from the existing
-centre-ray interact pick.
+Mask-only redraw of the outlined character draws into
+an Rgba8Uint mask (sample count = scene MSAA; integer
+targets don't resolve, seed reads sample 0). Hover =
+prompt talk target, depth-tested (LessEqual vs scene
+depth), gold 2px. Select = last talked-to / possessed
+NPC, depth-always mask so the cyan 3px ring shows
+through walls (solid ring; dashed-occluded not in the
+play composite). JFA steps [2,1], composite after
+froxel post before top UI; volumetric off = load pass
+over the surface (ring can cross HUD corners). Zero
+cost when nothing hovered/selected. Mount/item/quest
+hover stays prompt-label only. Uniform slots use
+dynamic offsets, one write per frame (rewriting one
+uniform between passes in an encoder never worked --
+queue writes land before submit; bench fixed too).
+validate-gpu exercises the exact play objects.

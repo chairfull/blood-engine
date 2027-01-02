@@ -73,6 +73,85 @@ pub const NPC_MEM_CAP: u64 = 16
 // approval cannot be farmed by talk-spam (probe below).
 pub const NPC_TALK_REL_COOLDOWN: u64 = 3600
 
+// Bark attribution: every bark carries its source person
+// and a reason; there are no orphan barks. A bark with no
+// source, no reason, or no line is dropped and counted
+// (NpcWorld.bark_orphans / QuestWorld.orphan_barks), never
+// pinned on an arbitrary NPC. Source ids are in the
+// caller's id space (npc index here, pawn/person id on the
+// quest bus); PAWN_NONE is never a valid source.
+pub const BARK_REASON_NONE: u64 = 0
+pub const BARK_GREET: u64 = 1
+pub const BARK_NOTICE: u64 = 2
+pub const BARK_DIALOGUE: u64 = 3
+pub const BARK_MEMORY: u64 = 4
+pub const BARK_SUSPICION: u64 = 5
+pub const BARK_SEARCHING: u64 = 6
+pub const BARK_HARM: u64 = 7
+pub const BARK_QUEST_STAGE: u64 = 8
+pub const BARK_STORYLET: u64 = 9
+pub const BARK_GIFT_LIKED: u64 = 10
+pub const BARK_GIFT_DISLIKED: u64 = 11
+pub const BARK_GIFT_NEUTRAL: u64 = 12
+pub const BARK_RIVAL_TRACE: u64 = 13
+pub const BARK_DOOR: u64 = 14
+pub const BARK_CUSTOM: u64 = 15
+// Quest-doc sentinel: `do bark "..." by player`, resolved
+// to QuestWorld.player_actor when the effect applies.
+pub const BARK_SOURCE_PLAYER: u64 = 18446744073709551614
+
+pub struct Bark {
+    source: u64 // person/pawn/npc id, never PAWN_NONE
+    reason: u64 // BARK_*, never BARK_REASON_NONE
+    line: str
+}
+
+pub fn bark_new(source: u64, reason: u64, line: str)
+    -> Bark {
+    Bark { source: source, reason: reason,
+        line: line.clone() }
+}
+
+pub fn bark_valid(b: Bark) -> bool {
+    b.source != PAWN_NONE
+        && b.source != BARK_SOURCE_PLAYER
+        && b.reason != BARK_REASON_NONE && b.line != ""
+}
+
+pub fn bark_reason_name(reason: u64) -> str {
+    match reason {
+        1u64 => "greet", 2u64 => "notice",
+        3u64 => "dialogue", 4u64 => "memory",
+        5u64 => "suspicion", 6u64 => "searching",
+        7u64 => "harm", 8u64 => "quest_stage",
+        9u64 => "storylet", 10u64 => "gift_liked",
+        11u64 => "gift_disliked",
+        12u64 => "gift_neutral",
+        13u64 => "rival_trace", 14u64 => "door",
+        15u64 => "custom", _ => "none",
+    }
+}
+
+pub fn bark_reason_from_name(name: str) -> u64 {
+    if name == "greet" { BARK_GREET }
+    else if name == "notice" { BARK_NOTICE }
+    else if name == "dialogue" { BARK_DIALOGUE }
+    else if name == "memory" { BARK_MEMORY }
+    else if name == "suspicion" { BARK_SUSPICION }
+    else if name == "searching" { BARK_SEARCHING }
+    else if name == "harm" { BARK_HARM }
+    else if name == "quest_stage" { BARK_QUEST_STAGE }
+    else if name == "storylet" { BARK_STORYLET }
+    else if name == "gift_liked" { BARK_GIFT_LIKED }
+    else if name == "gift_disliked" {
+        BARK_GIFT_DISLIKED }
+    else if name == "gift_neutral" { BARK_GIFT_NEUTRAL }
+    else if name == "rival_trace" { BARK_RIVAL_TRACE }
+    else if name == "door" { BARK_DOOR }
+    else if name == "custom" { BARK_CUSTOM }
+    else { BARK_REASON_NONE }
+}
+
 pub fn npc_kind_name(kind: u64) -> str {
     match kind {
         1u64 => "worker", 2u64 => "guard", _ => "social",
@@ -177,9 +256,11 @@ pub struct NpcWorld {
     bark: str
     barks: u64
     // Speaker + line + expiry for world-space bark panels.
-    bark_idx: u64
+    bark_idx: u64 // source npc index, PAWN_NONE = none
     bark_line: str
     bark_until: u64
+    bark_reason: u64 // BARK_* for the live bark
+    bark_orphans: u64 // dropped unattributed barks
 }
 
 // Group size for the next group: pairs, every third group a
@@ -212,6 +293,26 @@ fn npc_dist_xz(a: V3, b: V3) -> f64 {
     let dx = a.x - b.x
     let dz = a.z - b.z
     (dx * dx + dz * dz).sqrt()
+}
+
+// Groups spawn contiguous and are never reordered (combat
+// may promote a mate to slot 0, it does not move anyone),
+// so a group is a short contiguous range. Scanning the
+// whole world to find 2-3 groupmates made rel/state/
+// leader lookups O(npcs) each -- O(npcs^2) across a tick
+// of brain decisions (soak lane scale bench).
+fn npc_group_range(w: NpcWorld, i: u64) -> (u64, u64) {
+    let group = w.npcs[i].group
+    let start = i
+    while start > 0u64
+        && w.npcs[start - 1u64].group == group {
+        start = start - 1u64
+    }
+    let end = i + 1u64
+    while end < w.npcs.len() && w.npcs[end].group == group {
+        end = end + 1u64
+    }
+    (start, end)
 }
 
 // Formation offset of `goal` for a slot, rotated into the
@@ -345,9 +446,11 @@ pub fn npc_world_new(move grid: NavGrid, count: u64, seed: u64,
         player_air: false,
         bark: "",
         barks: 0u64,
-        bark_idx: 0u64,
+        bark_idx: PAWN_NONE,
         bark_line: "",
         bark_until: 0u64,
+        bark_reason: BARK_REASON_NONE,
+        bark_orphans: 0u64,
     }
     let placed: u64 = 0
     let group_index: u64 = 0
@@ -548,20 +651,18 @@ pub fn npc_memory_salience(w: NpcWorld, idx: u64,
 pub fn npc_rel_adjust(mut w: NpcWorld, idx: u64,
     delta: f64) {
     if idx >= w.npcs.len() { return }
-    let group = w.npcs[idx].group
-    for i in 0..w.npcs.len() {
+    let (start, end) = npc_group_range(w, idx)
+    for i in start..end {
         let npc = w.npcs[i].clone()
         if i == idx {
             npc.rel_player = clampf(npc.rel_player + delta,
                 -100.0, 100.0)
-        } else if npc.group == group {
+        } else {
             // Groupmates hear about it, diluted.
             npc.rel_player = clampf(
                 npc.rel_player + delta * 0.25, -100.0, 100.0)
             npc.rel_group = clampf(npc.rel_group + 0.5,
                 -100.0, 100.0)
-        } else {
-            continue
         }
         w.npcs[i] = npc
     }
@@ -576,17 +677,17 @@ pub fn npc_dialogue_line(w: NpcWorld, idx: u64) -> str {
     if npc_memory_salience(w, idx, MEM_WITNESSED_CRIME)
         > 0.35 {
         return if npc.kind == NPC_KIND_GUARD {
-            "I saw what you did. Hands where I can see them."
+            "I saw that. Hands where I can see them."
         } else { "I saw that. Stay away from me." }
     }
     if npc_memory_salience(w, idx, MEM_REPORTED_CRIME)
         > 0.35 && npc.kind == NPC_KIND_GUARD {
-        return "A crime was reported. We are looking into it."
+        return "A crime was reported. We are on it."
     }
     if npc_memory_salience(w, idx, MEM_SPOTTED) > 0.4
         && npc.dialogue_stage % 2u64 == 0u64 {
         return if npc.kind == NPC_KIND_GUARD {
-            "There you are. I have my eye on you."
+            "There you are. I see you."
         } else { "You startled me earlier." }
     }
     if npc_memory_salience(w, idx, MEM_HEARD_NOISE) > 0.4
@@ -596,7 +697,7 @@ pub fn npc_dialogue_line(w: NpcWorld, idx: u64) -> str {
     if npc_memory_salience(w, idx, MEM_SAW_RUNNING) > 0.4
         && npc.dialogue_stage % 2u64 == 0u64 {
         return if npc.kind == NPC_KIND_GUARD {
-            "I saw you running earlier. Keep it calm."
+            "You were running earlier. Keep calm."
         } else { "You were in a hurry earlier." }
     }
     if npc.rel_player < -20.0 {
@@ -611,7 +712,7 @@ pub fn npc_dialogue_line(w: NpcWorld, idx: u64) -> str {
         if w.hour >= 9.0 && w.hour < 17.0 {
             return match stage {
                 0u64 => "On shift until five.",
-                1u64 => "Work keeps the town running.",
+                1u64 => "Work keeps town running.",
                 _ => "Mind the crates, please.",
             }
         }
@@ -647,12 +748,49 @@ pub fn npc_dialogue_line(w: NpcWorld, idx: u64) -> str {
     }
 }
 
-fn npc_bark(mut w: NpcWorld, idx: u64, line: str) {
+// Why this NPC would say their dialogue line: memory
+// lines are BARK_MEMORY, the rest BARK_DIALOGUE. Mirrors
+// npc_dialogue_line's memory branches.
+pub fn npc_dialogue_reason(w: NpcWorld, idx: u64) -> u64 {
+    if idx >= w.npcs.len() { return BARK_REASON_NONE }
+    if npc_memory_salience(w, idx, MEM_WITNESSED_CRIME)
+        > 0.35
+        || npc_memory_salience(w, idx,
+            MEM_REPORTED_CRIME) > 0.35
+        || npc_memory_salience(w, idx, MEM_SPOTTED) > 0.4
+        || npc_memory_salience(w, idx,
+            MEM_HEARD_NOISE) > 0.4
+        || npc_memory_salience(w, idx,
+            MEM_SAW_RUNNING) > 0.4 {
+        return BARK_MEMORY
+    }
+    BARK_DIALOGUE
+}
+
+// The one bark door. Source + reason + line, or the bark
+// is dropped and counted as an orphan -- never shown,
+// never attributed to whoever happens to be NPC 0.
+pub fn npc_bark_reason(mut w: NpcWorld, idx: u64,
+    line: str, reason: u64) -> bool {
+    if idx >= w.npcs.len() || line == ""
+        || reason == BARK_REASON_NONE {
+        w.bark_orphans = w.bark_orphans + 1u64
+        return false
+    }
     w.bark = "${npc_name(w.npcs[idx].name_idx)}: ${line}"
     w.barks = w.barks + 1u64
     w.bark_idx = idx
     w.bark_line = line.clone()
+    w.bark_reason = reason
     w.bark_until = w.ticks + 300u64 // 5 s panel
+    true
+}
+
+pub fn npc_live_bark(w: NpcWorld) -> Bark {
+    if w.ticks >= w.bark_until {
+        return bark_new(PAWN_NONE, BARK_REASON_NONE, "")
+    }
+    bark_new(w.bark_idx, w.bark_reason, w.bark_line)
 }
 
 // Body telegraph (docs/STEALTH.md): suspicion is read off
@@ -663,7 +801,7 @@ fn npc_bark(mut w: NpcWorld, idx: u64, line: str) {
 // guard only barks -- overwriting FLEE/AGGRO with GREET
 // silently cancelled return fire (merged stealth+combat).
 pub fn npc_telegraph(mut w: NpcWorld, idx: u64, line: str,
-    ticks: u64) {
+    ticks: u64, reason: u64) {
     if idx >= w.npcs.len() { return }
     let npc = w.npcs[idx].clone()
     if npc.dead || npc.mounted || npc.possessed { return }
@@ -672,7 +810,8 @@ pub fn npc_telegraph(mut w: NpcWorld, idx: u64, line: str,
         npc.state_until = w.ticks + ticks
         w.npcs[idx] = npc
     }
-    npc_bark(mut w, idx, line)
+    let _barked = npc_bark_reason(mut w, idx, line,
+        reason)
 }
 
 // Player interaction (E prompt): group greets, speaker barks.
@@ -682,18 +821,18 @@ pub fn npc_interact(mut w: NpcWorld, idx: u64) -> bool {
     if w.npcs[idx].dead || w.npcs[idx].state == NPC_FLEE
         || w.npcs[idx].state == NPC_AGGRO { return false }
     // Interact with the group leader's state so pairs turn.
-    let group = w.npcs[idx].group
     let leader = idx
-    for i in 0..w.npcs.len() {
-        if w.npcs[i].group == group
-            && w.npcs[i].slot == 0u64 {
+    let (gstart, gend) = npc_group_range(w, idx)
+    for i in gstart..gend {
+        if w.npcs[i].slot == 0u64 {
             leader = i
             break
         }
     }
     npc_set_group_state(mut w, leader, NPC_GREET, 240u64)
     let line = npc_dialogue_line(w, idx)
-    npc_bark(mut w, idx, line)
+    npc_bark_reason(mut w, idx, line,
+        npc_dialogue_reason(w, idx))
     let npc = w.npcs[idx].clone()
     // Relationship gain only when the last talk is at
     // least a game hour old (read before the record
@@ -735,9 +874,8 @@ pub fn npc_order_to(mut w: NpcWorld, i: u64, goal: V3) -> bool {
 
 fn npc_set_group_state(mut w: NpcWorld, leader: u64,
     state: u64, ticks: u64) {
-    let group = w.npcs[leader].group
-    for i in 0..w.npcs.len() {
-        if w.npcs[i].group != group { continue }
+    let (start, end) = npc_group_range(w, leader)
+    for i in start..end {
         if w.npcs[i].dead { continue }
         if state != NPC_FLEE && state != NPC_AGGRO
             && (w.npcs[i].state == NPC_FLEE
@@ -769,9 +907,8 @@ fn npc_brain_decide(mut w: NpcWorld, li: u64) {
         // Walk home first, rest on arrival; worker to post.
         let home = if want == NPC_REST {
             w.npcs[li].home } else { w.npcs[li].post }
-        let group = w.npcs[li].group
-        for i in 0..w.npcs.len() {
-            if w.npcs[i].group != group { continue }
+        let (gstart, gend) = npc_group_range(w, li)
+        for i in gstart..gend {
             let slot_goal = npc_slot_goal(home,
                 w.npcs[i].pos, w.npcs[i].slot)
             npc_retarget(mut w, i, slot_goal, home)
@@ -838,11 +975,11 @@ fn npc_brain_tick(mut w: NpcWorld, i: u64) {
                 npc_memory_record(mut w, i, MEM_WARNED,
                     0u64, 0.9)
             }
-            npc_bark(mut w, i,
+            npc_bark_reason(mut w, i,
                 if w.player_air { "Whoa--" }
                 else if w.npcs[i].kind == NPC_KIND_GUARD {
                     "Hey-- slow down." }
-                else { "In a hurry?" })
+                else { "In a hurry?" }, BARK_NOTICE)
         } else if d <= 9.0 && (facing || d <= 4.0)
             && w.ticks >= npc.greet_ready
             && npc.state != NPC_REST {
@@ -852,10 +989,10 @@ fn npc_brain_tick(mut w: NpcWorld, i: u64) {
             npc_set_group_state(mut w, i, NPC_GREET, 150u64)
             npc_memory_record(mut w, i, MEM_GREETED, 0u64, 0.6)
             npc_rel_adjust(mut w, i, 1.0)
-            npc_bark(mut w, i,
+            npc_bark_reason(mut w, i,
                 if w.hour < 12.0 { "Morning." }
                 else if w.hour < 18.0 { "Afternoon." }
-                else { "Evening." })
+                else { "Evening." }, BARK_GREET)
             return
         }
     }
@@ -872,6 +1009,18 @@ pub fn npc_world_observe(mut w: NpcWorld, pos: V3,
     w.player_pos = pos
     w.player_speed = speed
     w.player_air = air
+}
+
+// Turn yaw toward target at a bounded rate (rad/s):
+// facing used to snap to travel/partner in one tick, which
+// broke foot planting and made turn lean impossible (the
+// anim state derives lean from facing change). Shortest
+// arc; returns the new yaw unwrapped near the old one.
+pub fn npc_turn_toward(yaw: f64, target: f64,
+    max_rate: f64, dt: f64) -> f64 {
+    let diff = anim_wrap_pi(target - yaw)
+    let step = clampf(diff, -max_rate * dt, max_rate * dt)
+    yaw + step
 }
 
 // One fixed 60 Hz step for every NPC: agent velocity, avoidance
@@ -939,10 +1088,10 @@ pub fn npc_world_step(mut w: NpcWorld, tile: TerrainTile) {
         if w.ticks - w.npcs[i].retarget_tick < 240u64 {
             continue
         }
-        // Find this group's leader.
-        for j in 0..w.npcs.len() {
-            if w.npcs[j].group == w.npcs[i].group
-                && w.npcs[j].slot == 0u64 {
+        // Find this group's leader (contiguous range).
+        let (gstart, gend) = npc_group_range(w, i)
+        for j in gstart..gend {
+            if w.npcs[j].slot == 0u64 {
                 if npc_dist_xz(w.npcs[i].pos, w.npcs[j].pos)
                     > 6.0 {
                     let leader_pos = w.npcs[j].pos
@@ -955,9 +1104,40 @@ pub fn npc_world_step(mut w: NpcWorld, tile: TerrainTile) {
         }
     }
     // Desired velocities from agents (snapshot positions so
-    // avoidance sees one consistent frame).
+    // avoidance sees one consistent frame). Avoidance
+    // neighbours come from a spatial hash, not all pairs:
+    // building an (n-1)-vec per walker and scanning it in
+    // nav_avoidance_velocity was O(n^2) per tick -- the
+    // 500-thinker census hid it by demoting everyone.
+    // Cell = avoidance range (0.35*2+0.5 = 1.2 m), so the
+    // 3x3 cells hold every neighbour that can react;
+    // indices are re-sorted so the push sum is in the
+    // same order as the old all-pairs scan.
     let positions = Vec.new<V3>()
     for i in 0..w.npcs.len() { positions.push(w.npcs[i].pos) }
+    let any_avoid = false
+    for npc in w.npcs {
+        if npc.promoted && !npc.dead && !npc.mounted
+            && !npc.possessed
+            && (npc.state == NPC_WALK
+                || npc.state == NPC_FLEE
+                || npc.state == NPC_AGGRO) {
+            any_avoid = true
+        }
+    }
+    let packed = Vec.new<u64>()
+    if any_avoid {
+        for i in 0..positions.len() {
+            let cx = clampf(
+                (positions[i].x / 1.2).floor() + 524288.0,
+                0.0, 1048575.0).to_u64()
+            let cz = clampf(
+                (positions[i].z / 1.2).floor() + 524288.0,
+                0.0, 1048575.0).to_u64()
+            packed.push((cx << 40u64) | (cz << 20u64) | i)
+        }
+        packed.sort_by_key(|x: u64| -> u64 { x })
+    }
     for i in 0..w.npcs.len() {
         if w.npcs[i].mounted || w.npcs[i].possessed { continue }
         if w.npcs[i].dead { continue }
@@ -989,11 +1169,47 @@ pub fn npc_world_step(mut w: NpcWorld, tile: TerrainTile) {
             nav_agent_next_velocity(mut agent, npc.pos)
         } else { v3(0.0, 0.0, 0.0) }
         npc.agent = agent
-        let vel = if walking && npc.promoted {
-            let neighbours = Vec.new<V3>()
-            for j in 0..positions.len() {
-                if j != i { neighbours.push(positions[j]) }
+        let vel = if walking && npc.promoted
+            && (desired.x * desired.x
+                + desired.z * desired.z) > 0.000000000001 {
+            let near = Vec.new<u64>()
+            let ccx = clampf(
+                (npc.pos.x / 1.2).floor() + 524288.0,
+                0.0, 1048575.0).to_i64()
+            let ccz = clampf(
+                (npc.pos.z / 1.2).floor() + 524288.0,
+                0.0, 1048575.0).to_i64()
+            for dcx in 0..3u64 {
+                for dcz in 0..3u64 {
+                    let gx = ccx + dcx.to_i64() - 1i64
+                    let gz = ccz + dcz.to_i64() - 1i64
+                    if gx < 0i64 || gz < 0i64
+                        || gx > 1048575i64
+                        || gz > 1048575i64 { continue }
+                    let prefix = ((gx.to_u64() << 40u64)
+                        | (gz.to_u64() << 20u64))
+                    // Lower bound of this cell in packed.
+                    let lo: u64 = 0
+                    let hi = packed.len()
+                    while lo < hi {
+                        let mid = (lo + hi) / 2u64
+                        if packed[mid] < prefix {
+                            lo = mid + 1u64
+                        } else { hi = mid }
+                    }
+                    let k = lo
+                    while k < packed.len()
+                        && (packed[k] >> 20u64)
+                            == (prefix >> 20u64) {
+                        let j = packed[k] & 1048575u64
+                        if j != i { near.push(j) }
+                        k = k + 1u64
+                    }
+                }
             }
+            near.sort_by_key(|x: u64| -> u64 { x })
+            let neighbours = Vec.new<V3>()
+            for j in near { neighbours.push(positions[j]) }
             nav_avoidance_velocity(npc.pos, desired,
                 neighbours, 0.35)
         } else { desired }
@@ -1010,7 +1226,8 @@ pub fn npc_world_step(mut w: NpcWorld, tile: TerrainTile) {
             let lx = look.x - npc.pos.x
             let lz = look.z - npc.pos.z
             if lx * lx + lz * lz > 0.04 {
-                npc.yaw = lx.atan2(lz)
+                npc.yaw = npc_turn_toward(npc.yaw,
+                    lx.atan2(lz), 2.2, dt)
             }
         }
         let step_x = vel.x * dt
@@ -1025,13 +1242,21 @@ pub fn npc_world_step(mut w: NpcWorld, tile: TerrainTile) {
             let lx = w.player_pos.x - npc.pos.x
             let lz = w.player_pos.z - npc.pos.z
             if lx * lx + lz * lz > 0.04 {
-                npc.yaw = lx.atan2(lz)
+                npc.yaw = npc_turn_toward(npc.yaw,
+                    lx.atan2(lz), 5.0, dt)
             }
         }
         if moved > 0.0001 {
             // Face travel; model forward is +Z at yaw 0.
+            // Rate-limited: walkers turn over ~0.3 s, fleeing
+            // faster; the anim blend reads the transient
+            // strafe component and leans into the turn.
             if npc.state != NPC_AGGRO {
-                npc.yaw = vel.x.atan2(vel.z)
+                let rate = if npc.state == NPC_FLEE {
+                    5.0
+                } else { 3.2 }
+                npc.yaw = npc_turn_toward(npc.yaw,
+                    vel.x.atan2(vel.z), rate, dt)
             }
             // Stride-matched: one cycle per ~2.2 m travelled,
             // not per second (walk looked frantic).
@@ -1266,7 +1491,7 @@ test "telegraph and orders never stomp combat states" {
     g.state = NPC_AGGRO
     g.combat_until = w.ticks + 900u64
     w.npcs[0u64] = g
-    npc_telegraph(mut w, 0u64, "Stop!", 240u64)
+    npc_telegraph(mut w, 0u64, "Stop!", 240u64, BARK_SUSPICION)
     assert w.npcs[0u64].state == NPC_AGGRO
     assert w.barks == 1u64
     assert !npc_order_to(mut w, 0u64, v3(0.0, 0.0, 0.0))
@@ -1277,13 +1502,13 @@ test "telegraph and orders never stomp combat states" {
     f.state = NPC_FLEE
     f.combat_until = w.ticks + 420u64
     w.npcs[1u64] = f
-    npc_telegraph(mut w, 1u64, "Help!", 240u64)
+    npc_telegraph(mut w, 1u64, "Help!", 240u64, BARK_HARM)
     assert w.npcs[1u64].state == NPC_FLEE
     // Calm NPC: telegraph still stops and faces (GREET).
     let c = w.npcs[1u64].clone()
     c.state = NPC_WALK
     w.npcs[1u64] = c
-    npc_telegraph(mut w, 1u64, "Hmm?", 90u64)
+    npc_telegraph(mut w, 1u64, "Hmm?", 90u64, BARK_SUSPICION)
     assert w.npcs[1u64].state == NPC_GREET
 }
 
@@ -1514,4 +1739,59 @@ test "talk-spam" {
     w.ticks = w.ticks + NPC_TALK_REL_COOLDOWN + 1u64
     assert npc_interact(mut w, 0u64)
     assert w.npcs[0u64].rel_player == rel0 + 6.0
+}
+
+test "bark source attribution no orphans" {
+    let grid = nav_grid_new(100u64, 100u64, 4.0, -200.0,
+        -200.0)
+    let w = npc_world_new(move grid, 2u64, 42u64,
+        v3(0.0, 0.0, 0.0))
+    // No live bark yet: source is none, not NPC 0.
+    assert w.bark_idx == PAWN_NONE
+    assert !bark_valid(npc_live_bark(w))
+    // Orphans: bad source, no reason, empty line -- all
+    // dropped and counted, none shown.
+    assert !npc_bark_reason(mut w, 99u64, "hi", BARK_GREET)
+    assert !npc_bark_reason(mut w, 0u64, "hi",
+        BARK_REASON_NONE)
+    assert !npc_bark_reason(mut w, 0u64, "", BARK_GREET)
+    assert w.bark_orphans == 3u64 && w.barks == 0u64
+    assert w.bark_idx == PAWN_NONE
+    // Attributed bark lands with source + reason.
+    assert npc_bark_reason(mut w, 1u64, "Morning.",
+        BARK_GREET)
+    let live = npc_live_bark(w)
+    assert bark_valid(live) && live.source == 1u64
+    assert live.reason == BARK_GREET
+    assert w.bark_reason == BARK_GREET
+    // Interact dialogue bark is attributed to the speaker.
+    assert npc_interact(mut w, 0u64)
+    assert w.bark_idx == 0u64
+    assert w.bark_reason == BARK_DIALOGUE
+        || w.bark_reason == BARK_MEMORY
+    // Reason names roundtrip.
+    for r in 1u64..16u64 {
+        assert bark_reason_from_name(
+            bark_reason_name(r)) == r
+    }
+}
+
+test "npc turn toward is rate limited shortest arc" {
+    // 90-degree turn at 3.2 rad/s: one 60 Hz tick moves
+    // only rate*dt, ~0.3 s to complete, no snap.
+    let yaw = npc_turn_toward(0.0, 1.5707963, 3.2,
+        1.0 / 60.0)
+    assert yaw > 0.04 && yaw < 0.06
+    let y2: f64 = 0.0
+    for _i in 0..30u64 {
+        y2 = npc_turn_toward(y2, 1.5707963, 3.2,
+            1.0 / 60.0)
+    }
+    assert (y2 - 1.5707963).abs() < 0.001
+    // Shortest arc across the pi wrap.
+    let y3 = npc_turn_toward(3.10, -3.10, 3.2, 1.0 / 60.0)
+    assert y3 > 3.10 && y3 < 3.20
+    // Already facing: unchanged.
+    assert npc_turn_toward(0.5, 0.5, 3.2, 1.0 / 60.0)
+        == 0.5
 }

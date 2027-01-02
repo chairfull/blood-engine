@@ -946,7 +946,13 @@ pub fn cluster_assign(lights: Vec<Light>, eye: V3,
         let vx = vdot(rel, right)
         let vy = vdot(rel, up)
         let vz = vdot(rel, fwd)
-        let r = light.radius
+        // Assignment margin: lists are cached against a
+        // quantised camera key, so the eye that reads a
+        // list can be ~0.5 m from the eye that built it.
+        // Assign with radius + 1 m; shaders cull by the
+        // true radius, so over-inclusion is free and a
+        // lamp cannot pop at a tile/slice edge (shimmer).
+        let r = light.radius + 1.0
         if vz + r < CLUSTER_NEAR || vz - r > CLUSTER_FAR {
             culled = culled + 1u64
             continue
@@ -1319,6 +1325,16 @@ test "cluster assignment counts, culling and cap" {
         == CLUSTER_SLICES - 1u64
     assert cluster_slice_for_depth(2.0)
         < cluster_slice_for_depth(20.0)
+    // Assignment margin: a small lamp just behind the
+    // near plane still assigns (cached lists read from a
+    // quantised eye must not pop it at the edge);
+    // shaders cull by true radius.
+    let edge = Vec.new<Light>()
+    edge.push(light_point(v3(0.0, 2.0, 0.4),
+        col(1.0, 1.0, 1.0), 10.0, 0.2))
+    let f = cluster_assign(edge, eye, target, 62.0,
+        16.0 / 9.0)
+    assert f.culled == 0u64 && f.total > 0u64
 }
 
 test "static shadow cache invalidation and stagger" {

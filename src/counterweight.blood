@@ -1,0 +1,205 @@
+// STUB: counterweight pulley/platform prototype.
+// docs/COUNTERWEIGHT.md. Deliberately minimal and labelled:
+// a 1D vertical platform hung from a rope over one pulley,
+// counterweight on the other end, brake, end stops. Enough to
+// judge feel (balance point, travel time, stop behaviour) and
+// to hang tris on; NOT a lift system.
+//
+// Missing on purpose (stub scope): rider/pawn coupling and
+// boarding, collision, rope sway, multiple pulleys/reeving,
+// play-mode wiring, sound, save. Nothing else should depend
+// on this shape yet.
+//
+// Model: net accel = g*(mc - mp)/(mc + mp) - damping*v,
+// mp = platform + load, mc = counterweight. Rope length is
+// conserved by construction: counterweight height is derived
+// from platform height, never integrated separately.
+namespace atrium
+
+pub const CW_GRAVITY: f64 = 9.81
+
+@derive(Copy)
+pub struct Counterweight {
+    platform_y: f64   // deck height, metres
+    vel: f64          // m/s, + up
+    y_min: f64        // bottom stop
+    y_max: f64        // top stop
+    pulley_y: f64     // pulley centre height
+    platform_mass: f64
+    load_mass: f64    // rider/cargo, set by caller
+    counter_mass: f64
+    damping: f64      // 1/s velocity damping (rope/friction)
+    brake: bool       // held: no motion regardless of balance
+    at_top: bool
+    at_bottom: bool
+}
+
+pub fn cw_new(y_min: f64, y_max: f64, pulley_y: f64,
+    platform_mass: f64, counter_mass: f64) -> Counterweight {
+    Counterweight {
+        platform_y: y_min, vel: 0.0,
+        y_min: y_min, y_max: std.num.max(y_max, y_min),
+        pulley_y: std.num.max(pulley_y, y_max + 0.5),
+        platform_mass: std.num.max(platform_mass, 1.0),
+        load_mass: 0.0,
+        counter_mass: std.num.max(counter_mass, 0.0),
+        damping: 0.35, brake: false,
+        at_top: false, at_bottom: true }
+}
+
+// Derived, never stored: rope over the pulley conserves
+// (pulley_y - platform_y) + (pulley_y - counter_y) = const,
+// fixed by the bottom-stop geometry.
+pub fn cw_counter_y(cw: Counterweight) -> f64 {
+    2.0 * cw.pulley_y - cw.platform_y
+        - (cw.y_max - cw.y_min)
+}
+
+pub fn cw_rope_len(cw: Counterweight) -> f64 {
+    (cw.pulley_y - cw.platform_y)
+        + (cw.pulley_y - cw_counter_y(cw))
+}
+
+// Signed imbalance: + counterweight wins (platform rises).
+pub fn cw_imbalance(cw: Counterweight) -> f64 {
+    cw.counter_mass - (cw.platform_mass + cw.load_mass)
+}
+
+pub fn cw_step(mut cw: Counterweight, dt: f64) {
+    if dt <= 0.0 { return }
+    if cw.brake {
+        cw.vel = 0.0
+        return
+    }
+    // Substep so a big frame dt cannot tunnel through a stop.
+    let steps = std.num.max(1u64,
+        (dt / (1.0 / 240.0)).to_u64())
+    let h = dt / steps.to_f64()
+    for _i in 0..steps {
+        let mp = cw.platform_mass + cw.load_mass
+        let total = mp + cw.counter_mass
+        let accel = CW_GRAVITY * (cw.counter_mass - mp)
+            / total - cw.damping * cw.vel
+        cw.vel = cw.vel + accel * h
+        cw.platform_y = cw.platform_y + cw.vel * h
+        if cw.platform_y >= cw.y_max {
+            cw.platform_y = cw.y_max
+            if cw.vel > 0.0 { cw.vel = 0.0 }
+        }
+        if cw.platform_y <= cw.y_min {
+            cw.platform_y = cw.y_min
+            if cw.vel < 0.0 { cw.vel = 0.0 }
+        }
+    }
+    cw.at_top = cw.platform_y >= cw.y_max - 0.0001
+    cw.at_bottom = cw.platform_y <= cw.y_min + 0.0001
+}
+
+// Tris for judging the prototype: two posts, crossbeam,
+// pulley disc, rope runs, deck, counterweight block. Static
+// frame at origin, deck travels y_min..y_max. STUB visual:
+// flat boxes/segments, no rider.
+pub fn cw_tris(cw: Counterweight) -> Vec<Tri> {
+    let tris = Vec.new<Tri>()
+    let timber = col(0.42, 0.32, 0.22)
+    let dark = col(0.20, 0.17, 0.14)
+    let deck_c = col(0.55, 0.42, 0.28)
+    let stone = col(0.45, 0.45, 0.48)
+    for sx in [-1.1f64, 1.1] {
+        add_box(mut tris, v3(sx, cw.pulley_y * 0.5, 0.0),
+            v3(0.18, cw.pulley_y, 0.18), timber, 0.0)
+    }
+    add_box(mut tris, v3(0.0, cw.pulley_y + 0.25, 0.0),
+        v3(2.6, 0.2, 0.24), timber, 0.0)
+    add_ellipsoid(mut tris, v3(0.0, cw.pulley_y, 0.0),
+        v3(0.32, 0.32, 0.09), dark, 0.0)
+    // Rope: deck up to pulley, pulley down to counterweight.
+    add_segment(mut tris, v3(-0.55, cw.platform_y + 0.1, 0.0),
+        v3(-0.10, cw.pulley_y, 0.0), 0.025, 0.025, 0.025,
+        0.025, dark)
+    add_segment(mut tris, v3(0.10, cw.pulley_y, 0.0),
+        v3(0.85, cw_counter_y(cw) + 0.45, 0.0), 0.025, 0.025,
+        0.025, 0.025, dark)
+    // Deck + low rails.
+    add_box(mut tris, v3(-0.55, cw.platform_y, 0.0),
+        v3(1.3, 0.12, 1.1), deck_c, 0.0)
+    for sz in [-0.5f64, 0.5] {
+        add_box(mut tris,
+            v3(-0.55, cw.platform_y + 0.45, sz),
+            v3(1.3, 0.07, 0.07), timber, 0.0)
+    }
+    // Counterweight block.
+    add_box(mut tris, v3(0.85, cw_counter_y(cw), 0.0),
+        v3(0.55, 0.9, 0.55), stone, 0.0)
+    tris
+}
+
+pub fn cw_self_test() -> (u64, u64, str) {
+    let passed: u64 = 0
+    let failed: u64 = 0
+    let log = "STUB "
+    // Balanced: stays put.
+    let bal = cw_new(0.0, 6.0, 7.5, 80.0, 80.0)
+    bal.platform_y = 3.0
+    for _i in 0..600u64 { cw_step(mut bal, 1.0 / 60.0) }
+    if bal.platform_y > 2.99 && bal.platform_y < 3.01 {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+    log = "${log}balanced y=${bal.platform_y} "
+    // Heavy counterweight lifts empty deck to the top stop
+    // and holds there without jitter past it.
+    let lift = cw_new(0.0, 6.0, 7.5, 80.0, 160.0)
+    for _i in 0..1800u64 { cw_step(mut lift, 1.0 / 60.0) }
+    if lift.at_top && lift.platform_y == 6.0
+        && lift.vel == 0.0 {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+    log = "${log}lift-to-top "
+    // Loaded deck outweighs counterweight: descends to bottom.
+    let drop = cw_new(0.0, 6.0, 7.5, 80.0, 120.0)
+    drop.platform_y = 6.0
+    drop.load_mass = 90.0
+    for _i in 0..1800u64 { cw_step(mut drop, 1.0 / 60.0) }
+    if drop.at_bottom && drop.platform_y == 0.0
+        && cw_imbalance(drop) < 0.0 {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+    log = "${log}load-descends "
+    // Brake holds an unbalanced deck mid-travel.
+    let held = cw_new(0.0, 6.0, 7.5, 80.0, 200.0)
+    held.platform_y = 2.5
+    held.brake = true
+    for _i in 0..600u64 { cw_step(mut held, 1.0 / 60.0) }
+    if held.platform_y == 2.5 && held.vel == 0.0 {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+    log = "${log}brake-holds "
+    // Rope conserved across the whole travel; counterweight
+    // mirrors the deck.
+    let rope = cw_new(0.0, 6.0, 7.5, 80.0, 160.0)
+    let len0 = cw_rope_len(rope)
+    let counter0 = cw_counter_y(rope)
+    for _i in 0..1800u64 { cw_step(mut rope, 1.0 / 60.0) }
+    let len1 = cw_rope_len(rope)
+    if len1 > len0 - 0.0001 && len1 < len0 + 0.0001
+        && cw_counter_y(rope) < counter0 - 5.9 {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+    log = "${log}rope=${len0} "
+    // Tris exist and the deck visibly moves with platform_y.
+    let low = cw_tris(cw_new(0.0, 6.0, 7.5, 80.0, 120.0))
+    let high_cw = cw_new(0.0, 6.0, 7.5, 80.0, 120.0)
+    high_cw.platform_y = 6.0
+    let high = cw_tris(high_cw)
+    if low.len() > 50u64 && high.len() == low.len() {
+        passed = passed + 1u64
+    } else { failed = failed + 1u64 }
+    log = "${log}tris=${low.len()} "
+    (passed, failed, log)
+}
+
+test "counterweight stub balance lift brake rope" {
+    let (passed, failed, _log) = cw_self_test()
+    assert failed == 0u64
+    assert passed >= 6u64
+}

@@ -493,7 +493,7 @@ pub fn inv_hud_line(w: InvWorld, owner: u64) -> str {
         if w.inventories[i].owner == owner { idx = i }
     }
     if idx >= w.inventories.len() {
-        return "1-5 -  E PICK UP"
+        return ""
     }
     let inv = w.inventories[idx].clone()
     let line = ""
@@ -511,7 +511,7 @@ pub fn inv_hud_line(w: InvWorld, owner: u64) -> str {
             "${line}  ${slot + 1u64}${mark}:${cell}"
         }
     }
-    "${line}  ${ui_fmt_fixed(inv_weight(w, idx), 1u64)}/${ui_fmt_fixed(inv.max_weight, 0u64)}kg R USE X DROP T GIVE"
+    "${line}  ${ui_fmt_fixed(inv_weight(w, idx), 1u64)}/${ui_fmt_fixed(inv.max_weight, 0u64)}kg  U use  X drop  T give"
 }
 
 pub fn inv_self_test() -> (u64, u64, str) {

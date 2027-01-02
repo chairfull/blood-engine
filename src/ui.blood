@@ -145,6 +145,61 @@ pub fn ui_text_width(text: str, size: f64) -> f64 {
 
 pub fn ui_text_height(size: f64) -> f64 { size * 1.15 }
 
+// ---- Text audit rules (docs/TEXT.md) ---------------------------
+// Caps for player-facing strings. The stroke font is printable
+// ASCII only (unknown bytes draw '?'), so every label must be
+// ASCII; barks/objectives stay one short line; action prompts
+// carry no target name when the name is already shown.
+pub const UI_TEXT_BARK_MAX: u64 = 48
+pub const UI_TEXT_OBJECTIVE_MAX: u64 = 40
+pub const UI_TEXT_PROMPT_MAX: u64 = 16
+pub const UI_TEXT_LABEL_MAX: u64 = 24
+
+pub fn ui_text_ascii(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 32u8 || b > 126u8 { return false }
+    }
+    true
+}
+
+pub fn ui_text_ok(s: str, cap: u64) -> bool {
+    s.len() <= cap && ui_text_ascii(s)
+}
+
+// Ids are not labels: "lantern-oil" reads "lantern oil".
+pub fn ui_pretty_id(id: str) -> str {
+    let bytes = std.bytes.Bytes.new()
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        bytes.push_byte(if b == 45u8 || b == 95u8 {
+            32u8 } else { b })
+    }
+    match try bytes.to_str() {
+        Result.Ok(s) => s,
+        Result.Err(_) => id.clone(),
+    }
+}
+
+// No label in a tree repeats another (duplication rule).
+pub fn ui_tree_texts_unique(node: UiNode) -> bool {
+    let seen = Vec.new<str>()
+    ui_tree_collect(node, mut seen)
+}
+
+fn ui_tree_collect(node: UiNode, mut seen: Vec<str>) -> bool {
+    if node.text != "" {
+        for s in seen.clone() {
+            if s == node.text { return false }
+        }
+        seen.push(node.text.clone())
+    }
+    for c in node.children.clone() {
+        if !ui_tree_collect(c, mut seen) { return false }
+    }
+    true
+}
+
 // Fixed-decimal formatting for HUD labels (no printf in Blood).
 pub fn ui_fmt_fixed(x: f64, decimals: u64) -> str {
     let neg = x < 0.0
@@ -1318,12 +1373,12 @@ pub fn ui_dawn_tree(st: UiDawnState, width: f64) -> UiNode {
         "Table ${ui_fmt_fixed(st.table_food, 0u64)} meals",
         18.0))
     kids.push(ui_label(
-        "Work ${st.jobs_done} done ${st.jobs_missed} missed",
+        "Work ${st.jobs_done}/${st.jobs_done + st.jobs_missed}",
         18.0))
     if st.hungry > 0u64 {
         kids.push(ui_label("${st.hungry} hungry", 18.0))
     }
-    if st.line != "" { kids.push(ui_label(st.line, 16.0)) }
+    // st.line repeats the rows above; not shown (docs/TEXT.md).
     let panel = ui_panel(kids)
     panel.w = width
     panel
@@ -2208,4 +2263,37 @@ test "ui minimap fog compass zoom" {
     ui_map_reveal(mut m, 0.0, 0.0, 25.0)
     assert ui_map_explored_at(m, 0.0, 0.0)
     assert ui_compass_label(-1.5707963267948966) == "W"
+}
+
+// Text audit (docs/TEXT.md): live player-facing strings obey
+// length/ASCII caps; no tree repeats a label.
+test "text audit caps ascii duplication" {
+    assert ui_text_ok("E Talk", UI_TEXT_PROMPT_MAX)
+    assert !ui_text_ok("E Talk to the very tall guard",
+        UI_TEXT_PROMPT_MAX)
+    assert ui_text_ascii("day 2 - work 1/2")
+    assert ui_pretty_id("lantern-oil") == "lantern oil"
+    for o in ui_settings_defaults().opts {
+        assert ui_text_ok(o.label, UI_TEXT_LABEL_MAX)
+        for opt in o.options {
+            assert ui_text_ok(opt, UI_TEXT_LABEL_MAX)
+        }
+    }
+    for r in 1u64..12u64 {
+        assert ui_text_ok(hh_refuse_label(r),
+            UI_TEXT_LABEL_MAX)
+    }
+    for i in 0u64..20u64 {
+        assert ui_text_ok(npc_name(i), UI_TEXT_LABEL_MAX)
+    }
+    let w = hh_demo_world()
+    let morning = hh_sleep_reckon(mut w)
+    assert ui_text_ok(morning.line, UI_TEXT_BARK_MAX)
+    let dawn = ui_dawn_tree(
+        ui_dawn_refresh(morning, w, 0u64), 420.0)
+    assert ui_tree_texts_unique(dawn)
+    let dup = ui_panel(Vec.new<UiNode>())
+    dup.children.push(ui_label("Same", 16.0))
+    dup.children.push(ui_label("Same", 16.0))
+    assert !ui_tree_texts_unique(dup)
 }

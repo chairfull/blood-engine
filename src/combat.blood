@@ -282,11 +282,7 @@ fn combat_alarm(mut world: NpcWorld, victim: u64,
     if !world.npcs[victim].dead {
         let line = if world.npcs[victim].kind
             == NPC_KIND_GUARD { "Contact!" } else { "Help!" }
-        world.bark = "${npc_name(world.npcs[victim].name_idx)}: ${line}"
-        world.barks = world.barks + 1u64
-        world.bark_idx = victim
-        world.bark_line = line.clone()
-        world.bark_until = world.ticks + 300u64
+        npc_bark_reason(mut world, victim, line, BARK_HARM)
     }
     for i in 0..world.npcs.len() {
         let npc = world.npcs[i].clone()

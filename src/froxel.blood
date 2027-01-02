@@ -281,14 +281,21 @@ fn cs_inject(@builtin(global_invocation_id) gid: vec3<u32>) {
     let x = idx % gw;
     let y = (idx / gw) % gh;
     let z_i = idx / (gw * gh);
-    // Per-frame jitter (golden-ratio sequence in time)
-    // so temporal accumulation resolves slice banding.
-    let jit = fract(fu.cam_pos.w * 0.618034);
+    // Static per-froxel hash jitter (no time term): the
+    // old golden-ratio time jitter sawtoothed in Y every
+    // ~14 frames and the sample point swept through the
+    // steep near-lamp attenuation gradient -- the lamp
+    // shimmer, worse closer. Hash jitter breaks slice
+    // banding and is constant while the camera is still;
+    // history reprojection smooths it while moving.
+    let jx = f_hash(x, y, z_i) - 0.5;
+    let jy = f_hash(y, z_i, x + 57u) - 0.5;
+    let jz = f_hash(z_i, x, y + 131u) - 0.5;
     let uv = vec2<f32>(
-        (f32(x) + 0.5 + (jit - 0.5) * 0.15) / fu.grid.x,
-        (f32(y) + 0.5 + (fract(jit * 7.0) - 0.5) * 0.15)
-            / fu.grid.y);
-    let view_z = froxel_slice_depth(f32(z_i));
+        (f32(x) + 0.5 + jx * 0.8) / fu.grid.x,
+        (f32(y) + 0.5 + jy * 0.8) / fu.grid.y);
+    let view_z = froxel_slice_depth(f32(z_i))
+        * exp(jz * 0.8 * log(256.0) / fu.grid.z);
     let world = froxel_world(uv, view_z);
     let view_dir = normalize(world - fu.cam_pos.xyz);
     // Height fog x noise breakup, wind-drifted.
@@ -368,7 +375,19 @@ fn cs_inject(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
         let q = dist / radius;
         let window = clamp(1.0 - q * q * q * q, 0.0, 1.0);
-        let att = window * window / (dist * dist + 1.0);
+        // Near-lamp prefilter: a froxel represents its
+        // whole cell, so soften attenuation by the cell
+        // footprint -- a centre passing close to the lamp
+        // must not spike (point sample of 1/(d^2+1) did).
+        let cell_w = 2.0 * fu.cam_fwd.w * fu.cam_right.w
+            * view_z / fu.grid.x;
+        let cell_h = 2.0 * fu.cam_fwd.w * view_z
+            / fu.grid.y;
+        let cell_d = view_z * log(256.0) / fu.grid.z;
+        let cell_r = 0.5 * max(cell_w,
+            max(cell_h, cell_d));
+        let att = window * window
+            / (dist * dist + 1.0 + cell_r * cell_r);
         // Isotropic-ish phase for lamps (g ~ 0.2).
         let lphase = f_hg(dot(view_dir,
             to_light / dist), 0.2) * 12.566370614;
@@ -378,7 +397,14 @@ fn cs_inject(@builtin(global_invocation_id) gid: vec3<u32>) {
     var value = vec4<f32>(radiance * density, density);
     let hist = f_history(world);
     if (hist.x >= 0.0 && fu.grid.w > 0.0) {
-        value = mix(value, hist, fu.grid.w);
+        // Clamp history to a sane band around current so
+        // a stale bright froxel (lamp passed, camera cut)
+        // cannot ghost/shimmer against the new value.
+        let clamped = vec4<f32>(
+            clamp(hist.rgb, vec3<f32>(0.0),
+                value.rgb * 4.0 + vec3<f32>(0.05)),
+            clamp(hist.w, 0.0, value.w * 4.0 + 0.01));
+        value = mix(value, clamped, fu.grid.w);
     }
     inject_out[idx] = value;
 }
@@ -1417,4 +1443,14 @@ test "froxel tiers slices density integrate uniform" {
     let (passed, failed, _log) = froxel_self_test()
     assert failed == 0u64
     assert passed >= 7u64
+}
+
+test "froxel jitter static no time shimmer" {
+    // Lamp shimmer root cause: time jitter. Inject must
+    // use per-froxel hash jitter, near-lamp cell
+    // prefilter, and clamped history.
+    assert FROXEL_INJECT_WGSL.contains("f_hash(x, y, z_i)")
+    assert !FROXEL_INJECT_WGSL.contains("0.618034")
+    assert FROXEL_INJECT_WGSL.contains("cell_r * cell_r")
+    assert FROXEL_INJECT_WGSL.contains("clamp(hist.rgb")
 }

@@ -5,17 +5,16 @@ bus (docs/QUEST.md). Generic engine system; names/places are
 host data. Proof: `memory-test [png|-]` (mural PNG default
 `memory-mural.png`) + unit tests.
 
-## Event type registry (28 types)
+## Event type registry (46 types)
 
-Kinds 1–28 (`EV_*` in quest.blood, names roundtrip through
-documents): area_entered/exited/stay, look_at, npc_greeted,
-item_taken/given, pawn_mounted/dismounted, quest_stage/done,
-storylet, custom, flag_set, help, harm, threat, trade,
-trespass, rescue, insult, praise, lie, arrival, departure,
-door_forced, celebration, death. `event_type_info(kind)` is
-the registry row: base salience, decay/s, valence −1..1,
-memorable / gossipable / chronicle flags. Subscriber kind
-masks are u64 bit-per-kind, so 28 fits with room.
+Kinds 1–46 (`EV_*` in quest.blood, names roundtrip through
+documents): areas/look/greet/items/pawn/quest/storylet/
+custom/flag, stealth senses + crime, inventory, social
+(help…death), and courtship (`court_gift`, `rival_trace`,
+`search_pair`). `event_type_info(kind)` is the registry
+row: base salience, decay/s, valence −1..1, memorable /
+gossipable / chronicle flags. Subscriber kind masks are
+u64 bit-per-kind, so 46 fits with room.
 
 ## Actor memory (sparse, cap 64)
 
@@ -60,7 +59,10 @@ Decay/prune the memories and opinion moves with them.
 `memory_bark(owner)` speaks the strongest memory only —
 "I saw …" witnessed, "Heard about …" hearsay, "Maybe …?"
 low-confidence — and returns "" when there is no memory:
-no canned fallback line.
+no canned fallback line. `memory_bark_attributed(owner)`
+returns the same line as a `Bark` sourced to the
+rememberer with reason `memory`; no memory = invalid
+bark (silence), never an orphan.
 
 ## Chronicle (append-only town log + mural)
 
@@ -91,11 +93,16 @@ strip for the headless PNG proof.
 the face reads back (`door_face_decode`):
 
 - household = colour band (8) × knocker shape (6: ring/hand/
-  lion/key/bell/disc) × panel pattern (4) — exact < 192
+  lion/key/bell/disc) × pattern count (drawn modulo 4
+  panel styles) — exact for every household id
 - status 0–5 = material (pine/oak/painted/ironbound/bronze/
-  marble) + lintel pips, exact
+  marble) + lintel pips, exact (household status is the
+  canonical 0–3 subset; `hh_door_registry_sync` mirrors
+  it, `hh_door_layers` unifies identity/status/access)
 - same household rising in status keeps colour/knocker,
   gains material/pips and a richer finish of the same colour
+- wreath is live household state (`door_face_wreath`),
+  never derived from the household id
 
 So a door is an address: whose house and how it stands,
 legible from the face alone (`door_face_label`:
@@ -110,7 +117,6 @@ barks) feed memory/chronicle through the bus as before.
 
 ## Next
 
-Dialogue reading opinion/gossip, bark speaker casting from
-memory holders, chronicle day pages + mural ageing/fading,
+Dialogue reading opinion/gossip, chronicle day pages + mural ageing/fading,
 door faces on real house geometry (needs houses), turned/
 Affected memory-off mode, gossip relationship weighting.

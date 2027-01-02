@@ -77,3 +77,8 @@ repair, quality/mods generation, sort/filter UI, drag
 gestures, encumbrance consequences beyond speed. Save:
 v1 lines cover carry/hotbar/ground; containers/equipped/
 policy save is next slice (defs by id, same pattern).
+
+Play panel: I/Tab toggles a centre panel (list rows,
+selected marked, weight, key hints; equipment rows
+when slots exist), cursor unlocks while open, Esc/I
+closes and re-locks. Owner = controlled pawn.

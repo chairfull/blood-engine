@@ -29,6 +29,16 @@ the leader thinks, companions share state and formation goals.
   (> 10 m/s) or airborne ≤ 18 m and facing → notice bark,
   30 s cooldown. Barks print `bark Name: line` in play;
   replay field `npc-barks`.
+- Bark attribution: every bark has a source person and
+  a reason (`Bark {source, reason, line}`, `BARK_*`:
+  greet/notice/dialogue/memory/suspicion/searching/
+  harm/quest_stage/storylet/gift_*/rival_trace/door).
+  `npc_bark_reason` is the one door: bad source, no
+  reason, or empty line drops the bark and counts it
+  (`bark_orphans`) — never pinned on NPC 0. Live bark
+  source starts at none; `npc_live_bark` reads it back.
+  Dialogue, greet, notice, stealth telegraph, combat
+  harm, memory and quest barks all carry attribution.
 - Promote/demote at 180 m from player: demoted = record +
   nav movement, no avoidance, slower brain; still arrives.
 

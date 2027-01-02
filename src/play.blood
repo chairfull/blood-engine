@@ -16,7 +16,8 @@ pub struct Player {
     vy: f64
     grounded: bool
     third_person: bool
-    boom: f64 // current camera boom length
+    boom: f64 // target boom length (5 on foot, 9 vehicle)
+    boom_cur: f64 // spring length: instant in, eased out
     face_yaw: f64
     speed_now: f64
     yaw: f64   // 0 faces -Z, positive turns right (+X)
@@ -54,6 +55,7 @@ pub fn play_spawn(doc: StampDoc) -> Player {
     }
     Player { x: cx, y: 0.0, z: cz + 85.0, vy: 0.0,
         grounded: false, third_person: true, boom: 5.0,
+        boom_cur: 5.0,
         face_yaw: 0.0, speed_now: 0.0, yaw: 0.0, pitch: -0.04,
         dist: 0.0, ticks: 0u64, fly: false, crouch: false }
 }
@@ -70,9 +72,105 @@ pub fn play_eye(p: Player, tile: TerrainTile) -> V3 {
     play_eye_boom(p, tile, Vec.new<PhysBox>())
 }
 
-// Third-person boom: pull in instantly on obstruction, ease out
-// only when clear at the current length (springarm trap: a cast
-// only reaches current boom, so clear = hit reached it).
+// Third-person spring boom. Obstruction length is a
+// SPHERE cast (radius BOOM_RADIUS, covers the 0.05 near
+// plane + margin) along head->want: expanded-AABB slab
+// test for boxes (continuous -- the old 12 point samples
+// stepped over thin walls) and sampled+bisected terrain
+// height. NO length floor: the old 1.4/2.6 m floors put
+// the eye INSIDE the wall whenever the player backed
+// close to one (clipping, and its test asserted it).
+// Collapsed boom = eye at the head; the play loop hides
+// the body then, so no head-fill either.
+// Spring: pull-in is instant (never clip, even between
+// sim ticks -- play_eye_boom clamps to the cast), ease-out
+// is rate-limited in play_boom_update so releasing from a
+// wall glides instead of popping a quantised step/frame.
+pub const BOOM_RADIUS: f64 = 0.28
+
+// Earliest t in [0,1] where the boom sphere touches a box
+// (segment vs box expanded by radius, slab method), or
+// 1.0 when clear. Head already inside -> 0.
+pub fn boom_box_t(head: V3, want: V3, b: PhysBox) -> f64 {
+    let d = vsub(want, head)
+    let lo = [b.min.x - BOOM_RADIUS, b.min.y - BOOM_RADIUS,
+        b.min.z - BOOM_RADIUS]
+    let hi = [b.max.x + BOOM_RADIUS, b.max.y + BOOM_RADIUS,
+        b.max.z + BOOM_RADIUS]
+    let o = [head.x, head.y, head.z]
+    let dd = [d.x, d.y, d.z]
+    let t0: f64 = 0.0
+    let t1: f64 = 1.0
+    for axis in 0..3u64 {
+        if dd[axis].abs() < 0.0000001 {
+            if o[axis] < lo[axis] || o[axis] > hi[axis] {
+                return 1.0
+            }
+        } else {
+            let ta = (lo[axis] - o[axis]) / dd[axis]
+            let tb = (hi[axis] - o[axis]) / dd[axis]
+            let near = std.num.min(ta, tb)
+            let far = std.num.max(ta, tb)
+            if near > t0 { t0 = near }
+            if far < t1 { t1 = far }
+            if t0 > t1 { return 1.0 }
+        }
+    }
+    clampf(t0, 0.0, 1.0)
+}
+
+// Obstruction-limited boom length in metres (<= p.boom).
+pub fn play_boom_limit(p: Player, tile: TerrainTile,
+    boxes: Vec<PhysBox>) -> f64 {
+    let head = play_head(p, tile)
+    let cp = p.pitch.cos()
+    let fwd = v3(p.yaw.sin() * cp, p.pitch.sin(),
+        -p.yaw.cos() * cp)
+    let want = v3(head.x - fwd.x * p.boom,
+        head.y - fwd.y * p.boom + 0.4, head.z - fwd.z * p.boom)
+    let seg = vlen(vsub(want, head))
+    if seg < 0.0001 { return 0.0 }
+    let clear_t: f64 = 1.0
+    for b in boxes {
+        let t = boom_box_t(head, want, b)
+        if t < clear_t { clear_t = t }
+    }
+    // Terrain: first sample where the sphere dips into
+    // the ground, bisected to ~cm. 24 samples over <=9 m
+    // is 0.4 m spacing; tile_sample is smooth (bilinear),
+    // so no ridge hides between samples at sphere radius.
+    let prev_t: f64 = 0.0
+    for i in 1..=24u64 {
+        let t = i.to_f64() / 24.0
+        if t >= clear_t { break }
+        let x = head.x + (want.x - head.x) * t
+        let y = head.y + (want.y - head.y) * t
+        let z = head.z + (want.z - head.z) * t
+        if y < tile_sample(tile, x, z) + BOOM_RADIUS {
+            let lo_t = prev_t
+            let hi_t = t
+            for _k in 0..8u64 {
+                let mid = (lo_t + hi_t) * 0.5
+                let mx = head.x + (want.x - head.x) * mid
+                let my = head.y + (want.y - head.y) * mid
+                let mz = head.z + (want.z - head.z) * mid
+                if my < tile_sample(tile, mx, mz)
+                    + BOOM_RADIUS {
+                    hi_t = mid
+                } else { lo_t = mid }
+            }
+            clear_t = lo_t
+            break
+        }
+        prev_t = t
+    }
+    // Small epsilon off the contact surface; never past
+    // the boom target (segment is longer than boom when
+    // pitched, by the +0.4 lift).
+    std.num.min(p.boom,
+        std.num.max(clear_t * seg - 0.02, 0.0))
+}
+
 pub fn play_eye_boom(p: Player, tile: TerrainTile,
     boxes: Vec<PhysBox>) -> V3 {
     let head = play_head(p, tile)
@@ -80,40 +178,41 @@ pub fn play_eye_boom(p: Player, tile: TerrainTile,
     let cp = p.pitch.cos()
     let fwd = v3(p.yaw.sin() * cp, p.pitch.sin(),
         -p.yaw.cos() * cp)
+    // Instant pull-in against the cast (teleport / wall
+    // moved / 0-step frame can never leave eye in geometry);
+    // ease-out state is boom_cur, updated per sim tick.
+    let limit = play_boom_limit(p, tile, boxes)
+    let cur = if p.boom_cur > 0.0 { p.boom_cur }
+        else { p.boom }
+    let len = std.num.min(cur, limit)
+    // Eye exactly on the cast segment at `len` metres, so
+    // the sphere-cast guarantee applies to the eye itself.
     let want = v3(head.x - fwd.x * p.boom,
         head.y - fwd.y * p.boom + 0.4, head.z - fwd.z * p.boom)
-    // Analytic obstruction: terrain + boxes along boom.
-    let clear: f64 = 1.0
-    let box_hit = false
-    for i in 1..=12u64 {
-        let t = i.to_f64() / 12.0
-        let x = head.x + (want.x - head.x) * t
-        let y = head.y + (want.y - head.y) * t
-        let z = head.z + (want.z - head.z) * t
-        if y < tile_sample(tile, x, z) + 0.25 {
-            clear = t
-            break
-        }
-        for b in boxes {
-            if x > b.min.x && x < b.max.x && y > b.min.y
-                && y < b.max.y && z > b.min.z && z < b.max.z {
-                clear = t
-                box_hit = true
-                break
-            }
-        }
-        if clear < 1.0 { break }
+    let seg = std.num.max(vlen(vsub(want, head)), 0.0001)
+    let t = clampf(len / seg, 0.0, 1.0)
+    v3(head.x + (want.x - head.x) * t,
+        head.y + (want.y - head.y) * t,
+        head.z + (want.z - head.z) * t)
+}
+
+// Spring update, once per sim tick for the VIEW pawn:
+// snap in, glide out (exponential + rate cap, no
+// overshoot past the obstruction limit).
+pub fn play_boom_update(mut player: Player, pawns: PawnWorld,
+    tile: TerrainTile, boxes: Vec<PhysBox>) {
+    let view = pawn_view_player(player, pawns)
+    let limit = play_boom_limit(view, tile, boxes)
+    if player.boom_cur <= 0.0 { player.boom_cur = limit }
+    if limit < player.boom_cur {
+        player.boom_cur = limit
+    } else {
+        let dt = sim_step_dt()
+        let gap = limit - player.boom_cur
+        let step = std.num.min(gap,
+            gap * dt * 5.0 + dt * 1.2)
+        player.boom_cur = player.boom_cur + step
     }
-    // Never collapse into the body: obstruction shortens the
-    // boom to a 2.6 m floor and lifts over terrain instead of
-    // pulling the camera into the head (body invisible bug).
-    let len = clampf(p.boom * clear,
-        if box_hit { 1.4 } else { 2.6 }, p.boom)
-    let ex = head.x - fwd.x * len
-    let ez = head.z - fwd.z * len
-    let ey = head.y - fwd.y * len + 0.4
-    let floor_y = tile_sample(tile, ex, ez) + 0.5
-    v3(ex, if ey < floor_y { floor_y } else { ey }, ez)
 }
 
 pub fn play_target(p: Player, tile: TerrainTile) -> V3 {
@@ -778,6 +877,7 @@ pub fn play_controller_step(mut player: Player,
         hp.yaw = player.face_yaw
         pawns.pawns[pawns.home] = hp
         pawn_sync_npcs(mut pawns, mut world)
+        play_boom_update(mut player, pawns, tile, boxes)
         return
     }
     // Manual look for every non-capsule case (play_step would
@@ -820,7 +920,8 @@ pub fn play_controller_step(mut player: Player,
             x: c.pos.x, y: c.pos.y, z: c.pos.z, vy: c.vy,
             grounded: c.grounded,
             third_person: player.third_person,
-            boom: player.boom, face_yaw: c.yaw, speed_now: 0.0,
+            boom: player.boom, boom_cur: player.boom_cur,
+            face_yaw: c.yaw, speed_now: 0.0,
             yaw: player.yaw, pitch: player.pitch,
             dist: c.dist, ticks: 1u64, fly: player.fly,
             crouch: player.crouch }
@@ -857,6 +958,7 @@ pub fn play_controller_step(mut player: Player,
             player.boom - sim_step_dt() * 3.0, boom_want, 12.0)
     }
     play_sync_actor(mut player, mut pawns, mut world)
+    play_boom_update(mut player, pawns, tile, boxes)
 }
 
 // Camera proxy: view rides the controlled pawn (seat point +
@@ -1158,6 +1260,7 @@ pub fn replay_run(script: str, doc: StampDoc, tile: TerrainTile)
     let stealth = stealth_world_new()
     let inv = inv_demo_setup(player, tile, pawns, world)
     let demo_mode = false
+    let inv_open = false
     let passed: u64 = 0
     let failed: u64 = 0
     // Face layer state for `face` replay verbs (face.blood):
@@ -1200,6 +1303,11 @@ pub fn replay_run(script: str, doc: StampDoc, tile: TerrainTile)
             input.use_item = has_key(keys, "U")
             input.drop_item = has_key(keys, "X")
             input.give_item = has_key(keys, "T")
+            input.toggle_inventory = has_key(keys, "I")
+                || has_key(keys, "TAB")
+            if input.toggle_inventory {
+                inv_open = !inv_open
+            }
             for slot in 1..=5u64 {
                 if has_key(keys, "${slot}") {
                     input.hotbar = slot
@@ -1216,6 +1324,7 @@ pub fn replay_run(script: str, doc: StampDoc, tile: TerrainTile)
                     tick_input.give_item = false
                     tick_input.toggle_view = false
                     tick_input.toggle_fly = false
+                    tick_input.toggle_inventory = false
                     tick_input.click = false
                     tick_input.reload = false
                 }
@@ -1498,6 +1607,11 @@ pub fn replay_run(script: str, doc: StampDoc, tile: TerrainTile)
                     tile_sample(tile, player.x, player.z) }
                 else if field == "ticks" {
                     player.ticks.to_f64() }
+                else if field == "inv-open" {
+                    if inv_open { 1.0 } else { 0.0 } }
+                else if field == "inv-panel-rows" {
+                    play_inv_panel_lines(inv,
+                        pawns.controlled).len().to_f64() }
                 else if field == "inv-apples" {
                     inv_count(inv, pawns.controlled,
                         inv_def_index(inv, "apple")).to_f64() }
@@ -2039,6 +2153,11 @@ goto-place sign-ring
 step 10
 expect quests-done ~ 3
 expect demo-won ~ 1
+input I --ticks 1
+expect inv-open ~ 1
+expect inv-panel-rows > 3
+input I --ticks 1
+expect inv-open ~ 0
 "
 }
 
@@ -2076,14 +2195,10 @@ fn play_ui_hud(font: UiFont, ptr: UiPointer, hud_ms: f64,
     combat: CombatState, inv_line: str)
     -> Vec<UiPlaced> {
     let out = Vec.new<UiPlaced>()
-    let fps = if hud_ms > 0.0 { 1000.0 / hud_ms } else { 0.0 }
     let ms_label = ui_label(
-        "${ui_fmt_fixed(hud_ms, 1u64)} ms", 34.0)
+        "${ui_fmt_fixed(hud_ms, 1u64)} ms", 22.0)
     ms_label.r = 0.55; ms_label.g = 1.0; ms_label.b = 0.65
     ms_label.weight = 1.25
-    let fps_label = ui_label(
-        "${ui_fmt_fixed(fps, 0u64)} fps", 18.0)
-    fps_label.r = 0.75; fps_label.g = 0.85; fps_label.b = 0.95
     // Rolling frame graph: 64 bottom-aligned bars, 33 ms full.
     let bars = Vec.new<UiNode>()
     for i in 0..64u64 {
@@ -2112,8 +2227,7 @@ fn play_ui_hud(font: UiFont, ptr: UiPointer, hud_ms: f64,
     pawn_lbl.r = 1.0; pawn_lbl.g = 0.85; pawn_lbl.b = 0.55
     let kids = Vec.new<UiNode>()
     kids.push(ms_label)
-    kids.push(fps_label)
-    kids.push(pawn_lbl)
+    if pawn_label != "" { kids.push(pawn_lbl) }
     for line in profile_lines {
         let prof_lbl = ui_label(line, 14.0)
         prof_lbl.r = 0.65; prof_lbl.g = 0.95; prof_lbl.b = 0.75
@@ -2170,9 +2284,6 @@ fn play_ui_hud(font: UiFont, ptr: UiPointer, hud_ms: f64,
             surface: ui_surface_screen(hx, hy, UI_DEPTH_TOP),
             draw: hd })
     }
-    // Crosshair for the centre-ray pointer.
-    let cross = ui_label("+", 20.0)
-    cross.a = 0.8
     let cd = ui_draw_new()
     ui_emit_root(mut cd, font, cross, ptr)
     let (cx, cy) = ui_anchor_origin(UI_ANCHOR_MC, 0.0,
@@ -2220,6 +2331,42 @@ fn play_ui_hud(font: UiFont, ptr: UiPointer, hud_ms: f64,
     out
 }
 
+// Inventory panel (I/Tab): centre screen panel over the
+// hotbar line. Rows come from play_inv_panel_lines (pure,
+// testable); this only lays them out.
+fn play_ui_inventory(font: UiFont, ptr: UiPointer,
+    lines: Vec<str>, screen_w: f64, screen_h: f64)
+    -> UiPlaced {
+    let kids = Vec.new<UiNode>()
+    for i in 0..lines.len() {
+        let lbl = ui_label(lines[i].clone(),
+            if i == 0u64 { 22.0 } else { 17.0 })
+        if i == 0u64 {
+            lbl.weight = 1.3
+            lbl.r = 1.0; lbl.g = 0.88; lbl.b = 0.55
+        } else if lines[i].contains("*") {
+            lbl.r = 0.55; lbl.g = 0.95; lbl.b = 1.0
+        } else {
+            lbl.r = 0.92; lbl.g = 0.90; lbl.b = 0.82
+        }
+        kids.push(lbl)
+    }
+    let panel = ui_panel(kids)
+    panel.pad = 18.0
+    panel.gap = 6.0
+    panel.bg_r = 0.04; panel.bg_g = 0.05
+    panel.bg_b = 0.07; panel.bg_a = 0.92
+    panel.border = 2.0
+    panel.bd_r = 0.85; panel.bd_g = 0.65; panel.bd_b = 0.35
+    let d = ui_draw_new()
+    ui_emit_root(mut d, font, panel, ptr)
+    let (ox, oy) = ui_anchor_origin(UI_ANCHOR_MC, 0.0,
+        d.root_w, d.root_h, screen_w, screen_h)
+    UiPlaced {
+        surface: ui_surface_screen(ox, oy, UI_DEPTH_TOP),
+        draw: d }
+}
+
 fn play_ui_sign(font: UiFont, ptr: UiPointer, centre: V3,
     npc_count: u64, hour: f64, quests: QuestWorld,
     demo: bool) -> UiPlaced {
@@ -2227,9 +2374,7 @@ fn play_ui_sign(font: UiFont, ptr: UiPointer, centre: V3,
         if demo { "LANTERN ROW" } else { "TOWN PAD" }, 36.0)
     title.weight = 1.3
     title.r = 1.0; title.g = 0.92; title.b = 0.75
-    let sub = ui_label(
-        "NPCS ${npc_count}   HOUR ${ui_fmt_fixed(hour, 1u64)}",
-        20.0)
+    let _ = npc_count
     let day = ui_progress((hour / 24.0 * 64.0).floor()
         / 64.0, 300.0, 14.0)
     day.r = 0.95; day.g = 0.75; day.b = 0.35
@@ -2237,7 +2382,6 @@ fn play_ui_sign(font: UiFont, ptr: UiPointer, centre: V3,
     hint.r = 0.70; hint.g = 0.78; hint.b = 0.85
     let kids = Vec.new<UiNode>()
     kids.push(title)
-    kids.push(sub)
     kids.push(day)
     kids.push(hint)
     // Mural: recent chronicle tail on the town sign.
@@ -2274,10 +2418,15 @@ fn play_ui_build(font: UiFont, ptr: UiPointer, player: Player,
     prompt_anchor: V3, quests: QuestWorld,
     profile_lines: Vec<str>,
     combat: CombatState, inv_line: str, demo: bool,
-    tile: TerrainTile) -> Vec<UiPlaced> {
+    tile: TerrainTile, inv_panel: Vec<str>)
+    -> Vec<UiPlaced> {
     let placed = play_ui_hud(font, ptr, hud_ms, times,
         screen_w, screen_h, pawn_label, profile_lines,
         combat, inv_line)
+    if !inv_panel.is_empty() {
+        placed.push(play_ui_inventory(font, ptr, inv_panel,
+            screen_w, screen_h))
+    }
     for tp in quest_tracker_ui_at(quests, font, ptr,
         screen_w, screen_h,
         v3(player.x, player.y, player.z), true) {
@@ -2285,6 +2434,26 @@ fn play_ui_build(font: UiFont, ptr: UiPointer, player: Player,
     }
     placed.push(play_ui_sign(font, ptr, sign_centre,
         world.npcs.len(), world.hour, quests, demo))
+    // Minimap panel top-right: player-centred, NPC + sign
+    // markers, fog revealed around player (batch2 host-wire).
+    let mmap = ui_minimap_new(180.0, player.x - 500.0,
+        player.z - 500.0, 25.0, 40u64, 40u64)
+    mmap.cx = player.x; mmap.cz = player.z
+    ui_map_reveal(mut mmap, player.x, player.z, 90.0)
+    let markers = Vec.new<UiMapMarker>()
+    markers.push(UiMapMarker { x: sign_centre.x,
+        z: sign_centre.z, kind: 1u64, id: 0u64, label: "" })
+    for i in 0..world.npcs.len() {
+        if world.npcs[i].dead { continue }
+        markers.push(UiMapMarker { x: world.npcs[i].pos.x,
+            z: world.npcs[i].pos.z, kind: 0u64, id: i, label: "" })
+    }
+    let md = ui_draw_new()
+    ui_minimap_emit(mut md, font, mmap, markers, player.yaw,
+        0.0, 0.0)
+    placed.push(UiPlaced {
+        surface: ui_surface_screen(screen_w - 196.0, 16.0,
+            UI_DEPTH_TOP), draw: md })
     if demo {
         for hp in demo_hud_ui(quests, font, ptr, screen_w,
             screen_h) {
@@ -2295,8 +2464,8 @@ fn play_ui_build(font: UiFont, ptr: UiPointer, player: Player,
             placed.push(sp.clone())
         }
     }
-    // Nearest NPC (prompt) + nameplate candidates within 45 m,
-    // nearest 14 by simple selection.
+    // Nearest NPC (prompt) + nameplate candidates within 28 m,
+    // nearest 10 by simple selection (docs/TEXT.md).
     let nearest: u64 = world.npcs.len()
     let nearest_d: f64 = 1000000.0
     let cand = Vec.new<f64>() // interleaved dist, index
@@ -2309,14 +2478,14 @@ fn play_ui_build(font: UiFont, ptr: UiPointer, player: Player,
             nearest_d = dist
             nearest = i
         }
-        if dist < 45.0 {
+        if dist < 28.0 {
             cand.push(dist)
             cand.push(i.to_f64())
         }
     }
     let shown: u64 = 0
     let used = Vec.filled<u64>(cand.len() / 2u64, 0u64)
-    while shown < 14u64 && shown < cand.len() / 2u64 {
+    while shown < 10u64 && shown < cand.len() / 2u64 {
         let best: u64 = cand.len()
         let best_d: f64 = 1000000.0
         for c in 0..cand.len() / 2u64 {
@@ -2335,16 +2504,16 @@ fn play_ui_build(font: UiFont, ptr: UiPointer, player: Player,
         // extremes), fading out 25-45 m.
         // Quantised fade: continuous alpha re-uploaded
         // every nameplate every frame (perf3).
-        let fade = clampf(((45.0 - best_d) / 20.0 * 16.0)
-            .floor() / 16.0, 0.12, 1.0)
-        let name = ui_label(npc_name(npc.name_idx), 15.0)
+        let fade = clampf(((28.0 - best_d) / 14.0 * 16.0)
+            .floor() / 16.0, 0.0, 1.0)
+        let name = ui_label(npc_name(npc.name_idx), 14.0)
         name.weight = 1.15
         name.a = fade
         let kids = Vec.new<UiNode>()
         kids.push(name)
         if world.bark_idx == i
             && world.ticks < world.bark_until {
-            let bark = ui_label(world.bark_line, 14.0)
+            let bark = ui_label(world.bark_line, 15.0)
             bark.r = 1.0; bark.g = 0.88; bark.b = 0.60
             kids.push(bark)
         }
@@ -2380,7 +2549,7 @@ fn play_ui_build(font: UiFont, ptr: UiPointer, player: Player,
         let dz = item.pos.z - player.z
         let idist = (dx * dx + dz * dz).sqrt()
         let mlbl = ui_label(
-            "! ${item.name} ${ui_fmt_fixed(idist, 0u64)} m",
+            "! ${ui_pretty_id(item.name)} ${ui_fmt_fixed(idist, 0u64)} m",
             17.0)
         mlbl.r = 1.0; mlbl.g = 0.82; mlbl.b = 0.35
         mlbl.weight = 1.3
@@ -2555,11 +2724,17 @@ fn quest_demo_effects(mut quests: QuestWorld,
     let log = ""
     for fx in quest_drain_effects(mut quests) {
         if fx.kind == FX_BARK {
-            log = "${log}quest bark: ${fx.text}\n"
-            if !world.npcs.is_empty() {
-                world.bark_idx = 0u64
-                world.bark_line = fx.text.clone()
-                world.bark_until = world.ticks + 300u64
+            // Attributed by the quest layer (source pawn +
+            // reason); pin the panel on that speaker's NPC
+            // record. A player-spoken bark logs only --
+            // never pinned on an arbitrary NPC.
+            log = "${log}quest bark: ${fx.text} by=${fx.source} reason=${bark_reason_name(fx.reason)}\n"
+            for ni in 0..world.npcs.len() {
+                if world.npcs[ni].pawn_id == fx.source {
+                    npc_bark_reason(mut world, ni,
+                        fx.text, fx.reason)
+                    break
+                }
             }
         } else if fx.kind == FX_SPAWN {
             let at = quest_place_pos(quests, fx.place)
@@ -2706,6 +2881,36 @@ pub fn play_inv_input(mut inv: InvWorld,
         return "inv give ${inv.defs[def].name} -> ${best_name} rc=${rc}"
     }
     ""
+}
+
+// Inventory panel rows for the controlled pawn: title,
+// every stack (inv_view list: name xN, rarity, weight),
+// selected hotbar item marked *, carry weight, key hints.
+// Empty carry still shows the panel (never a dead key).
+pub fn play_inv_panel_lines(inv: InvWorld, owner: u64)
+    -> Vec<str> {
+    let lines = Vec.new<str>()
+    lines.push("INVENTORY  (I close)")
+    let rows = inv_view(inv, owner, 0u64)
+    let selected = inv_selected_def(inv, owner)
+    if rows.is_empty() {
+        lines.push("(empty)")
+    }
+    for row in rows {
+        let mark = if selected != INV_NONE
+            && selected < inv.defs.len()
+            && inv.defs[selected].name == row.label {
+            "*" } else { " " }
+        lines.push("${mark} ${ui_pretty_id(row.label)} x${row.count}  ${row.detail}")
+    }
+    // Equipment rows when the game defines slots.
+    let doll = inv_view(inv, owner, 3u64)
+    for row in doll {
+        lines.push("${row.label}: ${row.detail}")
+    }
+    lines.push(inv_hud_line(inv, owner))
+    lines.push("1-5 select  U use  X drop  T give  E pick up")
+    lines
 }
 
 pub fn play_inv_pickup(mut inv: InvWorld,
@@ -2924,6 +3129,8 @@ pub fn play_anim_step(mut anim: PlayAnim,
             ik_w: if p_mounted { 0.0 }
                 else if player.grounded { 1.0 }
                 else { 0.15 },
+            facing_yaw: 3.14159265358979
+                - player.face_yaw,
             dt: dt }, anim.place_scale)
     anim_state_pose_step(mut anim.player_state, dt)
     // NPCs: model-frame facing, look at the player head
@@ -3009,6 +3216,7 @@ pub fn play_anim_step(mut anim: PlayAnim,
                     anim.npc_states[i].foot_r),
                 ik_w: if npc.mounted || npc.possessed {
                     0.0 } else { 1.0 },
+                facing_yaw: npc.yaw,
                 dt: dt }, anim.place_scale)
         anim_state_pose_step(mut anim.npc_states[i], dt)
     }
@@ -3099,7 +3307,8 @@ pub fn play_anim_fill(mut anim: PlayAnim,
             let key = anim_cache_key(state.vel_right,
                 state.vel_fwd,
                 state.phase + state.phase_offset,
-                state.look_yaw, state.look_w)
+                state.look_yaw, state.look_w,
+                state.lean_roll)
             let hit = anim_cache_get(mut anim.cache, key)
             if hit >= 0i64 {
                 instances[i].joints
@@ -3276,6 +3485,7 @@ pub fn play_loop(mut doc: StampDoc, mut tile: TerrainTile, w: u64,
         tile_sample(tile, pad_x + 30.0, pad_z + 34.0) + 0.12)
     for t in house_shell_tris(house) { scene.set.push(t) }
     let house_vis_tris: u64 = 0
+    let town_boxes_list = Vec.new<PhysBox>()
     let demo_lights = lighting_demo_lights(light_count,
         v3(pad_x, pad_y, pad_z))
     for l in house_lights(house) { demo_lights.push(l.clone()) }
@@ -3301,6 +3511,18 @@ pub fn play_loop(mut doc: StampDoc, mut tile: TerrainTile, w: u64,
         for l in demo_lamp_lights(tile, pad_x, pad_z) {
             demo_lights.push(l.clone())
         }
+        // Generated town east of the village (batch2 town gen,
+        // host-wired): tris + lamps join scene/lights, boxes
+        // join colliders below via town_boxes_list.
+        let town = town_generate(7u64, 0u64, pad_x + 150.0,
+            pad_z, 90.0, npc_count)
+        for t in town_tris(tile, town) { scene.set.push(t) }
+        for l in town_lamp_lights(tile, town) {
+            demo_lights.push(l.clone())
+        }
+        for b in town_boxes(tile, town) {
+            town_boxes_list.push(b.clone())
+        }
     }
     let play_lighting = lighting_at_hour(hour, demo_lights.clone(),
         140.0)
@@ -3308,6 +3530,7 @@ pub fn play_loop(mut doc: StampDoc, mut tile: TerrainTile, w: u64,
     weather_apply_lighting(weather, mut play_lighting)
     scene_set_lighting(mut scene, move play_lighting)
     let boxes = phys_town_boxes(pad_x, pad_y, pad_z)
+    for b in town_boxes_list { boxes.push(b.clone()) }
     for b in house_colliders(house) { boxes.push(b.clone()) }
     let pawns = pawn_demo_world(player, tile)
     pawn_sync_npcs(mut pawns, mut world)
@@ -3368,6 +3591,11 @@ pub fn play_loop(mut doc: StampDoc, mut tile: TerrainTile, w: u64,
     let pass_ui = prof_pass_slot(mut prof, "ui")
     let pass_gpu = prof_pass_slot(mut prof, "gpu-submit")
     let profile_on = false
+    let inv_open = false // I/Tab inventory panel
+    // Outline select target: last talked-to / possessed
+    // NPC index (PAWN_NONE = none). Hover is per-frame
+    // from the prompt target.
+    let select_npc: u64 = PAWN_NONE
     let pad = pad_probe()
     let dynres = dynres_new(16.6)
     dynres.enabled = dynres_on
@@ -3392,7 +3620,7 @@ pub fn play_loop(mut doc: StampDoc, mut tile: TerrainTile, w: u64,
     window_loading(mut win, 1.0, "Ready")
     window_loading_done(mut win)
     errdefer gpu_play_close(move gpu)
-    out("play ${win.w}x${win.h} gpu-error=\"${gpu.gpu_error}\" adapter=\"${gpu.adapter_label}\" msaa=${gpu.msaa_count} present=${gpu.present_label} tris=${tris} npcs=${world.npcs.len()} quests=${quests.quests.len()} quest-errors=${quests.errors.len()} lights=${light_count} grass-recentres=${grass_field.recentres} grass-tiles=${grass_field.tiles_placed} grass-upload-bytes=${grass_field.upload_bytes} tree-recentres=${tree_field.recentres} tree-upload-bytes=${tree_field.upload_bytes} clouds=${cloud_tier_label(cloud_tier)} volumetric=${froxel_tier_label(vol_tier)} shadows=${shadow_tier_label(shadow_tier)} grass=${grass_tier_label(grass_tier)} grass-instances=${grass_field_total(grass_field)} trees=${tree_tier_label(tree_tier)} tree-instances=${tree_field_total(tree_field)} tree-tiles=${tree_field.tiles_placed} time=${hour} cycle=${cycle} audio=${audio_out.label} pad=${if pad.present { pad.path } else { "none" }} dynres=${dynres_on} crates=${phys.crates.len()} WASD + mouse, Shift run, Space jump, E use/pickup (sit/drive/talk), 1-5 hotbar, U use item, X drop, T give, F possess, V view, O outfit, G fly, P profile, F5 save, F9 load, click shoot, R reload, Ctrl crouch, Esc mouse lock, Q quit weather=${weather_label(weather_state)} house=(${house.origin.x},${house.origin.z}) resident=${house_room_name(house.resident_room)} demo=${demo}\n")?
+    out("play ${win.w}x${win.h} gpu-error=\"${gpu.gpu_error}\" adapter=\"${gpu.adapter_label}\" msaa=${gpu.msaa_count} present=${gpu.present_label} tris=${tris} npcs=${world.npcs.len()} quests=${quests.quests.len()} quest-errors=${quests.errors.len()} lights=${light_count} grass-recentres=${grass_field.recentres} grass-tiles=${grass_field.tiles_placed} grass-upload-bytes=${grass_field.upload_bytes} tree-recentres=${tree_field.recentres} tree-upload-bytes=${tree_field.upload_bytes} clouds=${cloud_tier_label(cloud_tier)} volumetric=${froxel_tier_label(vol_tier)} shadows=${shadow_tier_label(shadow_tier)} grass=${grass_tier_label(grass_tier)} grass-instances=${grass_field_total(grass_field)} trees=${tree_tier_label(tree_tier)} tree-instances=${tree_field_total(tree_field)} tree-tiles=${tree_field.tiles_placed} time=${hour} cycle=${cycle} audio=${audio_out.label} pad=${if pad.present { pad.path } else { "none" }} dynres=${dynres_on} crates=${phys.crates.len()} WASD + mouse, Shift run, Space jump, E use/pickup (sit/drive/talk), I inventory, 1-5 hotbar, U use item, X drop, T give, F possess, V view, O outfit, G fly, P profile, F5 save, F9 load, click shoot, R reload, Ctrl crouch, Esc mouse lock, Q quit weather=${weather_label(weather_state)} house=(${house.origin.x},${house.origin.z}) resident=${house_room_name(house.resident_room)} demo=${demo}\n")?
     let input = win_input_new()
     let sim = sim_new()
     let frames: u64 = 0
@@ -3483,6 +3711,7 @@ pub fn play_loop(mut doc: StampDoc, mut tile: TerrainTile, w: u64,
         input.save_game = false
         input.load_game = false
         input.hotbar = 0u64
+        input.toggle_inventory = false
         input.use_item = false
         input.drop_item = false
         input.give_item = false
@@ -3660,12 +3889,35 @@ pub fn play_loop(mut doc: StampDoc, mut tile: TerrainTile, w: u64,
                 out("load ${SAVE_PATH} refused (missing/checksum/version)\n")?
             }
         }
-        if input.toggle_lock {
-            input.toggle_lock = false
-            if win.grabbed {
+        if input.toggle_inventory {
+            input.toggle_inventory = false
+            inv_open = !inv_open
+            if inv_open {
+                // Panel needs the cursor: unlock (focus
+                // stays; closing re-locks below).
                 win.lock_wanted = false
                 window_ungrab(mut win)
-            } else {
+            } else if win.focused {
+                win.lock_wanted = true
+                window_grab(mut win)
+            }
+            out("inventory ${if inv_open { "open" } else { "closed" }}\n")?
+        }
+        if input.toggle_lock {
+            input.toggle_lock = false
+            if inv_open {
+                // Esc closes the panel first, re-locks.
+                inv_open = false
+                if win.focused {
+                    win.lock_wanted = true
+                    window_grab(mut win)
+                }
+            } else if win.grabbed {
+                win.lock_wanted = false
+                window_ungrab(mut win)
+            } else if win.focused {
+                // Never lock from an unfocused window
+                // (alt-tab hard rule).
                 win.lock_wanted = true
                 window_grab(mut win)
             }
@@ -3693,6 +3945,11 @@ pub fn play_loop(mut doc: StampDoc, mut tile: TerrainTile, w: u64,
                 if pick_log != "" {
                     out("${pick_log}\n")?
                 } else {
+                    let (_pa, _pid, p_npc, _pl, _panch)
+                        = play_prompt(player, pawns, world)
+                    if p_npc != PAWN_NONE {
+                        select_npc = p_npc
+                    }
                     let log = play_interact(mut player,
                         mut pawns, mut world, tile)
                     if log != "" { out("${log}\n")? }
@@ -3704,9 +3961,19 @@ pub fn play_loop(mut doc: StampDoc, mut tile: TerrainTile, w: u64,
             let log = play_possess_toggle(mut player,
                 mut pawns, mut world)
             if log != "" { out("${log}\n")? }
+            // Possessed NPC becomes the select outline;
+            // returning home clears it.
+            if pawns.controlled < pawns.pawns.len()
+                && pawns.pawns[pawns.controlled].npc
+                    != PAWN_NONE {
+                select_npc
+                    = pawns.pawns[pawns.controlled].npc
+            } else if pawns.controlled == pawns.home {
+                select_npc = PAWN_NONE
+            }
             input.possess = false
         }
-        if input.click && win.grabbed {
+        if input.click && win.grabbed && !inv_open {
             let log = combat_fire_player(mut combat,
                 mut world, mut pawns, player, tile, boxes)
             if log != "" { out("${log}\n")? }
@@ -3908,9 +4175,12 @@ pub fn play_loop(mut doc: StampDoc, mut tile: TerrainTile, w: u64,
         let instances = npc_instances_face(world, npc_base.clone(),
             face_rig)
         if player.third_person
+            && player.boom_cur > 0.75
             && pawns.controlled == pawns.home
             && house.player_room == ROOM_OUTSIDE {
             // Player body (possessed NPC instance IS the body;
+            // boom collapsed against a wall hides it instead
+            // of filling the screen with the head).
             // drawing home too left a duplicate at spawn).
             let rot = mat_identity()
             let body_yaw = 3.14159265358979 - player.face_yaw
@@ -3938,6 +4208,7 @@ pub fn play_loop(mut doc: StampDoc, mut tile: TerrainTile, w: u64,
         }
         play_anim_fill(mut anim, mut instances, world,
             player, player.third_person
+                && player.boom_cur > 0.75
                 && pawns.controlled == pawns.home
                 && house.player_room == ROOM_OUTSIDE)
         // Resident instance (skinned, phase walk), culled
@@ -3974,8 +4245,12 @@ pub fn play_loop(mut doc: StampDoc, mut tile: TerrainTile, w: u64,
             play_eye_pawn(player, pawns, tile, boxes)
         }
         let target = play_target_pawn(player, pawns, tile)
-        let (p_action, _p_id, _p_npc, p_label, p_anchor) =
+        let (p_action, _p_id, p_npc, p_label, p_anchor) =
             play_prompt(player, pawns, world)
+        // Outline hover = prompt NPC (talk target); select
+        // = last talked/possessed. PAWN_NONE = no outline.
+        let hover_npc = if p_action == ACT_TALK {
+            p_npc } else { PAWN_NONE }
         let prompt_anchor = v3(p_anchor.x,
             p_anchor.y + if p_action == ACT_TALK { 2.75 }
                 else if p_action == ACT_DISMOUNT { 1.35 }
@@ -3984,17 +4259,18 @@ pub fn play_loop(mut doc: StampDoc, mut tile: TerrainTile, w: u64,
         let driving_hud = cart_id != PAWN_NONE
             && (pawns.controlled == cart_id
                 || pawns.pawns[pawns.home].mount == cart_id)
+        // State only: keys live on the sign/prompt, not here.
         let pawn_label = if house.player_room
             != ROOM_OUTSIDE {
-            "HOUSE ${house_room_name(house.player_room)} - RESIDENT ${house_room_name(house.resident_room)} - LAMPS ${if house.lamps_on { "ON" } else { "OFF" }}"
+            house_room_name(house.player_room)
         } else if player.fly {
-            "FLY NOCLIP - G OFF - SPACE UP CTRL DOWN"
+            "FLY"
         } else if driving_hud {
-            "CART ${pawns.pawns[cart_id].speed} M/S - WASD DRIVE - SPACE BRAKE - E GET OUT"
+            "${ui_fmt_fixed(pawns.pawns[cart_id].speed, 1u64)} m/s"
         } else if pawns.controlled == pawns.home {
-            "PAWN YOU - F POSSESS - G FLY"
+            ""
         } else {
-            "PAWN ${pawn_controlled_name(pawns)} - F RETURN"
+            pawn_controlled_name(pawns)
         }
         let (q_item, q_item_pos) = quest_demo_item(
             quests, player)
@@ -4002,9 +4278,10 @@ pub fn play_loop(mut doc: StampDoc, mut tile: TerrainTile, w: u64,
             v3(player.x, player.y, player.z),
             INV_PICKUP_RADIUS)
         let p_label = if q_item < quests.items.len() {
-            "E Take ${quests.items[q_item].name}"
+            // Marker above the item already names it.
+            "E Take"
         } else if g_item < inv.ground.len() {
-            "E Pick up ${inv.defs[inv.ground[g_item].def].name}"
+            "E Pick up ${ui_pretty_id(inv.defs[inv.ground[g_item].def].name)}"
         } else { p_label }
         let prompt_anchor = if q_item < quests.items.len() {
             v3(q_item_pos.x, q_item_pos.y + 1.2, q_item_pos.z)
@@ -4028,7 +4305,10 @@ pub fn play_loop(mut doc: StampDoc, mut tile: TerrainTile, w: u64,
             win.w.to_f64(), win.h.to_f64(), hud_ms, recent,
             sign_centre, pawn_label, p_label, prompt_anchor,
             quests, profile_lines, combat,
-            inv_hud_line(inv, pawns.controlled), demo, tile)
+            inv_hud_line(inv, pawns.controlled), demo, tile,
+            if inv_open {
+                play_inv_panel_lines(inv, pawns.controlled)
+            } else { Vec.new<str>() })
         prof_end(mut prof, ZONE_UI)
         let ui_ms = (std.perf.now_ns() - ui_t0).to_f64()
             / 1000000.0
@@ -4100,7 +4380,8 @@ pub fn play_loop(mut doc: StampDoc, mut tile: TerrainTile, w: u64,
         prof_begin(mut prof, ZONE_GPU_SUBMIT)
         gpu_play_frame(mut gpu, eye, target,
             placed.clone(), instances, dyn_tris,
-            dyn_static_n, grass_actors)
+            dyn_static_n, grass_actors,
+            hover_npc, select_npc)
         prof_end(mut prof, ZONE_GPU_SUBMIT)
         prof_record(mut prof, ZONE_GPU_UPLOAD,
             ((gpu.ms_upload - gpu_ms_before[0u64])
@@ -4145,7 +4426,8 @@ pub fn play_loop(mut doc: StampDoc, mut tile: TerrainTile, w: u64,
         if clicked == UI_ID_OUTFIT {
             gpu.scene.outfit = (gpu.scene.outfit + 1u64) % 3u64
         }
-        if input.click && !win.grabbed && hot == 0u64 {
+        if input.click && !win.grabbed && hot == 0u64
+            && win.focused && !inv_open {
             win.lock_wanted = true
             window_grab(mut win)
         }
@@ -4259,10 +4541,72 @@ test "player falls lands jumps and boom pulls in" {
     boxes.push(PhysBox { min: v3(p.x - 2.0, p.y, p.z + 1.0),
         max: v3(p.x + 2.0, p.y + 10.0, p.z + 8.0) })
     let eye = play_eye_boom(p, tile, boxes)
-    assert eye.z < p.z + 2.0
-    assert eye.z > p.z + 1.0 // never inside the body
+    // Wall face 1 m behind: eye stops a boom radius
+    // (0.28) short of it -- NOT inside the wall (the old
+    // 1.4 m floor put it inside; this assert used to
+    // demand eye.z > p.z + 1.0, i.e. inside the box).
+    assert eye.z < p.z + 1.0
+    assert eye.z > p.z + 0.3
     let free = play_eye_boom(p, tile, Vec.new<PhysBox>())
     assert free.z > p.z + 3.0
+    // Thin wall between the old 12 sample points: exact
+    // segment cast still stops the eye short of it.
+    let thin = Vec.new<PhysBox>()
+    thin.push(PhysBox { min: v3(p.x - 2.0, p.y, p.z + 2.1),
+        max: v3(p.x + 2.0, p.y + 10.0, p.z + 2.2) })
+    let eye2 = play_eye_boom(p, tile, thin)
+    assert eye2.z < p.z + 2.1
+    assert eye2.z > p.z + 1.2
+    // Wall almost touching the head: boom collapses,
+    // eye stays out of the box (body hides in play).
+    let close = Vec.new<PhysBox>()
+    close.push(PhysBox { min: v3(p.x - 2.0, p.y, p.z + 0.4),
+        max: v3(p.x + 2.0, p.y + 10.0, p.z + 4.0) })
+    let eye3 = play_eye_boom(p, tile, close)
+    assert eye3.z < p.z + 0.4
+    assert eye3.z > p.z - 0.5
+    // Spring: pull-in instant, ease-out monotonic, no
+    // overshoot past the clear length.
+    let grid = nav_grid_new(100u64, 100u64, 4.0,
+        -200.0, -200.0)
+    let world = npc_world_new(move grid, 1u64, 7u64,
+        v3(p.x, 0.0, p.z))
+    let pawns = pawn_demo_world(p, tile)
+    p.boom_cur = 5.0
+    play_boom_update(mut p, pawns, tile, boxes)
+    assert p.boom_cur < 1.0
+    let prev = p.boom_cur
+    for _i in 0..240u64 {
+        play_boom_update(mut p, pawns, tile,
+            Vec.new<PhysBox>())
+        assert p.boom_cur >= prev - 0.000001
+        assert p.boom_cur <= 5.0 + 0.000001
+        prev = p.boom_cur
+    }
+    assert p.boom_cur > 4.9
+}
+
+test "inventory panel lines list stacks and hints" {
+    let doc = stamp_doc_parse(move std.bytes.of_str(
+        "seed 1\nsize 400\nwater -10\npad 5 20 0 0 4 -40 -40 40 -40 40 40 -40 40\n"))
+    let tile = terrain_bake(doc, 65u64)
+    let p = play_spawn(doc)
+    let grid = nav_grid_new(100u64, 100u64, 4.0,
+        -200.0, -200.0)
+    let world = npc_world_new(move grid, 1u64, 7u64,
+        v3(p.x, 0.0, p.z))
+    let pawns = pawn_demo_world(p, tile)
+    let inv = inv_demo_setup(p, tile, pawns, world)
+    let lines = play_inv_panel_lines(inv, pawns.controlled)
+    assert lines.len() > 3u64
+    assert lines[0u64].contains("INVENTORY")
+    let has_hint = false
+    let has_stack = false
+    for line in lines {
+        if line.contains("1-5 select") { has_hint = true }
+        if line.contains(" x") { has_stack = true }
+    }
+    assert has_hint && has_stack
 }
 
 test "controller mounts drives possesses npc and returns" {
@@ -4510,10 +4854,8 @@ test "play anim authored sit talk and drop once" {
         == ANIM_POSE_SIT
     assert anim.npc_states[idx].mount_w > 0.99
     // Bark from the seated NPC: gesture starts over sit.
-    world.barks = world.barks + 1u64
-    world.bark_idx = idx
-    world.bark_line = "Morning. Nice town, this."
-    world.bark_until = world.ticks + 300u64
+    npc_bark_reason(mut world, idx,
+        "Morning. Nice town, this.", BARK_GREET)
     for _i in 0..20u64 {
         play_anim_step(mut anim, world, player, tile,
             pawns)

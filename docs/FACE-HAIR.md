@@ -6,6 +6,7 @@ card LOD tiers. Code: `src/face.blood`, hair in
 `src/looks.blood` + `hair_shade` in `src/gpu.blood`.
 
 ```
+atrium crowd-test [asset] [n]  MPFB crowd stress, no render
 atrium face-test [asset|-]     headless proof, no render
 atrium shot-face [path] [asset] [atlas|-] [expr] [t] [hair-lod] [sw|gpu] [w] [h]
                                expr: neutral|happy|angry|surprised|blink|talk|cycle
@@ -105,6 +106,24 @@ Replay expects read the same pose play draws:
 `expect face-disp > 0.005` (weights→max vertex displacement
 in metres on the synthetic demo rig), `face talk` →
 `expect face-aa > 0.3` (viseme timing from the verb tick).
+
+## Eye / lash / brow / hair materials
+
+`mat_kind` (src/looks.blood) classifies materials by name:
+eye (procedural iris + cornea roughness 0.07 + catchlights),
+lash/brow (dark albedo, roughness 0.50, GPU mode 10), hair
+mesh (dark albedo, sheen roughness 0.38, GPU mode 11).
+glTF import tags materials from their node name
+(eyes/hair/eyebrows/eyelashes) when unshared, and legacy
+MPFB names (`body.low-poly`, `body.bob01`/`short01`)
+classify directly — shipped MPFB bakes previously matched
+nothing and rendered white eyes/hair at roughness 0.7.
+White authored factors (texture not the uploaded map) get
+a dark fallback albedo; authored dark factors are kept.
+Brow morph aliases cover ARKit `browInnerUp`/`browOuterUp*`
+(surprised) and `eyeSquint`/`cheekSquint` (angry). Shipped
+MPFB assets still have no brow/lash geometry and no morph
+targets; the bake tool now adds/renames them, rebake owed.
 
 ## Hair
 

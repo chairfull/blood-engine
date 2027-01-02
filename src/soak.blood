@@ -1,0 +1,1130 @@
+// Long-run soak + scale bench (docs/SOAK.md). Pure CPU,
+// generic: a seeded town of households runs household /
+// NPC / memory together through many sleep reckonings,
+// and the tick paths are timed at 50/200/500/1000 persons.
+// The soak host is deliberately ordinary -- food restock
+// by wealth, wealth/standing/warmth drift, suitors who
+// show up or neglect, guests, gossip -- so distributions
+// say something about the systems, not about a starved
+// or frozen world. Invariants are checked every night:
+// every tracked field finite and inside its documented
+// range, caps honoured, logs growing at most linearly.
+namespace atrium
+
+pub const SOAK_METRICS: u64 = 84
+
+pub fn soak_metric_labels() -> Vec<str> {
+    let out = Vec.new<str>()
+    out.push("persons")
+    out.push("households")
+    out.push("members-mean")
+    out.push("rel-home-mean")
+    out.push("rel-home-min")
+    out.push("rel-home-max")
+    out.push("hunger-mean")
+    out.push("energy-mean")
+    out.push("social-mean")
+    out.push("food-mean")
+    out.push("status-mean")
+    out.push("status0")
+    out.push("status1")
+    out.push("status2")
+    out.push("status3")
+    out.push("wealth-mean")
+    out.push("standing-mean")
+    out.push("courts")
+    out.push("court-active")
+    out.push("court-betrothed")
+    out.push("court-married")
+    out.push("court-refused-stage")
+    out.push("approval-mean")
+    out.push("approval-min")
+    out.push("approval-max")
+    out.push("marriages")
+    out.push("court-refusals")
+    out.push("refuse-veto")
+    out.push("refuse-rival")
+    out.push("refuse-other")
+    out.push("rota-done")
+    out.push("rota-missed")
+    out.push("rota-done-frac")
+    out.push("jobs-kept")
+    out.push("hungry-nights")
+    out.push("guests-left")
+    out.push("quarrels")
+    out.push("hh-events")
+    out.push("hh-events-per-day")
+    out.push("hh-memory-max")
+    out.push("quest-memories")
+    out.push("quest-memory-owner-max")
+    out.push("chronicle")
+    out.push("gossip-told")
+    out.push("opinion-mean")
+    out.push("opinion-min")
+    out.push("opinion-max")
+    out.push("quest-events")
+    out.push("deliveries-peak")
+    out.push("npc-rel-player-mean")
+    out.push("npc-rel-group-mean")
+    out.push("npc-hunger-mean")
+    out.push("npc-energy-mean")
+    out.push("npc-social-mean")
+    out.push("npc-memory-max")
+    out.push("npc-arrivals")
+    out.push("violations")
+    out.push("max-abs-field")
+    out.push("final-day")
+    out.push("approval-delta-cum")
+    // Courtship event distribution (Avelune adjustment):
+    // every begin/act/refusal counted, rival lead in
+    // approval units (the proposal rule is rival > +15).
+    out.push("court-begins")
+    out.push("act-meet")
+    out.push("act-talk")
+    out.push("act-gift")
+    out.push("act-task")
+    out.push("act-propose")
+    out.push("act-marry")
+    out.push("act-ok")
+    out.push("gifts-liked")
+    out.push("gifts-disliked")
+    out.push("vetoes-laid")
+    out.push("vetoes-lifted")
+    out.push("betrothals")
+    out.push("refuse-rival-ahead")
+    out.push("refuse-rival-chosen")
+    out.push("max-rival-lead")
+    out.push("rival-lead-over15-target-days")
+    out.push("rival-leader-changes")
+    out.push("rival-lead-lost")
+    out.push("suitor-days-acted")
+    out.push("suitor-days-neglected")
+    out.push("gift-approval-gain")
+    out.push("gift-value-total")
+    out.push("max-rival-lead-at-propose")
+    out
+}
+
+// 3-decimal fixed formatting for distribution lines.
+pub fn soak_fmt(x: f64) -> str {
+    if x != x { return "NaN" }
+    let sign = if x < 0.0 { "-" } else { "" }
+    let scaled = (x.abs() * 1000.0 + 0.5).floor().to_u64()
+    let whole = scaled / 1000u64
+    let frac = scaled % 1000u64
+    let pad = if frac < 10u64 { "00" }
+        else if frac < 100u64 { "0" } else { "" }
+    "${sign}${whole}.${pad}${frac}"
+}
+
+struct SoakRng { s: u64 }
+
+fn soak_rand(mut r: SoakRng) -> f64 {
+    r.s = (r.s * 1103515245u64 + 12345u64) % 2147483648u64
+    r.s.to_f64() / 2147483648.0
+}
+
+fn soak_rand_u(mut r: SoakRng, n: u64) -> u64 {
+    if n == 0u64 { return 0u64 }
+    (soak_rand(mut r) * n.to_f64()).to_u64() % n
+}
+
+fn soak_finite(x: f64) -> bool {
+    x == x && x.abs() < 1000000000.0
+}
+
+// One seeded town through `sleeps` nights. Returns the
+// metric vector (soak_metric_labels order). Deterministic
+// in (seed, sleeps): same inputs, same metrics.
+pub fn soak_run(seed: u64, sleeps: u64) -> Vec<f64> {
+    let rng = SoakRng {
+        s: (seed * 2654435761u64 + 97u64) % 2147483648u64 + 1u64 }
+    let w = hh_world_new()
+    let houses: u64 = 12
+    let targets = Vec.new<u64>()
+    let heads = Vec.new<u64>()
+    for hi in 0..houses {
+        let status = soak_rand_u(mut rng, 4u64)
+        let wealth = clampf(8.0 + status.to_f64() * 24.0
+            + soak_rand(mut rng) * 20.0, 0.0, 100.0)
+        let standing = clampf(wealth * 0.85
+            + soak_rand(mut rng) * 20.0 - 5.0, 0.0, 100.0)
+        let hid = hh_add_household(mut w,
+            v3(hi.to_f64() * 14.0, 0.0, 0.0), 0.0,
+            status, wealth, standing)
+        let h = w.households[hid].clone()
+        h.food = 10.0 + soak_rand(mut rng) * 22.0
+        h.warmth = 22.0 + soak_rand(mut rng) * 68.0
+        if hi % 6u64 == 5u64 {
+            h.wreath = HH_WREATH_MOURNING
+            h.wreath_until_day = 4u64
+                + soak_rand_u(mut rng, 8u64)
+        }
+        w.households[hid] = h
+        let head = hh_add_person(mut w, hi * 10u64, hid,
+            HH_ROLE_HEAD)
+        heads.push(head)
+        let spouse = hh_add_person(mut w, hi * 10u64 + 1u64,
+            hid, HH_ROLE_SPOUSE)
+        if soak_rand(mut rng) < 0.6 {
+            hh_add_person(mut w, hi * 10u64 + 2u64, hid,
+                HH_ROLE_CHILD)
+        }
+        if soak_rand(mut rng) < 0.4 {
+            hh_add_person(mut w, hi * 10u64 + 3u64, hid,
+                HH_ROLE_ELDER)
+        }
+        // Adult lodger = courtship target in most houses.
+        if soak_rand(mut rng) < 0.8 {
+            targets.push(hh_add_person(mut w,
+                hi * 10u64 + 4u64, hid, HH_ROLE_LODGER))
+        } else {
+            targets.push(spouse)
+        }
+    }
+    // Varied starting feelings/needs, inside range.
+    for pi in 0..w.persons.len() {
+        let p = w.persons[pi].clone()
+        p.rel_home = -35.0 + soak_rand(mut rng) * 80.0
+        p.hunger = 10.0 + soak_rand(mut rng) * 50.0
+        p.energy = 10.0 + soak_rand(mut rng) * 50.0
+        p.social = 10.0 + soak_rand(mut rng) * 50.0
+        w.persons[pi] = p
+    }
+    // Suitors: homeless, paired onto six targets so
+    // rivals actually share a target (an earlier mapping
+    // made only one pair; rival-ahead never fired).
+    // Suitor 1 is the engineered case: diligent, vetoed
+    // (below), so approval climbs to the cap while
+    // marriage is blocked; rival 7 (medium diligence)
+    // proposing at >=70 then meets the >15 lead rule.
+    // Suitor 10 is late (starts day 20) against target
+    // 0, exercising rival-chosen after a betrothal.
+    let suitors = Vec.new<u64>()
+    let suitor_target = Vec.new<u64>()
+    let diligence = Vec.new<f64>()
+    for si in 0..11u64 {
+        suitors.push(hh_add_person(mut w, 200u64 + si,
+            HH_NONE, HH_ROLE_LODGER))
+        suitor_target.push(targets[
+            if si == 10u64 { 0u64 } else { si % 6u64 }])
+        diligence.push(0.45 + soak_rand(mut rng) * 0.55)
+    }
+    diligence[1u64] = 0.95
+    diligence[7u64] = 0.55
+    // Dedicated guests rotating through houses.
+    let guests = Vec.new<u64>()
+    for gi in 0..3u64 {
+        guests.push(hh_add_person(mut w, 300u64 + gi,
+            HH_NONE, HH_ROLE_LODGER))
+    }
+    let persons_n = w.persons.len()
+    hh_rota_assign_day(mut w)
+
+    // Memory world: everyone witnesses near their door,
+    // three bus subscribers like play registers.
+    let quests = quest_world_new()
+    quest_subscribe(mut quests, 10u64, "memory", 10u64, 0u64)
+    quest_subscribe(mut quests, 20u64, "quests", 20u64, 0u64)
+    quest_subscribe(mut quests, 30u64, "cinematics", 30u64,
+        0u64)
+    let contacts = Vec.new<Witness>()
+    for pi in 0..persons_n {
+        let hid = w.persons[pi].household
+        let pos = if hid == HH_NONE {
+            v3(soak_rand(mut rng) * 150.0, 0.0, 6.0)
+        } else { w.doors[w.households[hid].door].pos }
+        quests.witnesses.push(Witness { owner: pi,
+            pos: pos, radius: 18.0 })
+        contacts.push(Witness { owner: pi, pos: pos,
+            radius: 16.0 })
+    }
+
+    // NPC world: same headcount, synthetic grid.
+    let grid = nav_grid_new(100u64, 100u64, 4.0, -200.0,
+        -200.0)
+    let npcs = npc_world_new(move grid, persons_n, seed + 7u64,
+        v3(0.0, 0.0, 0.0))
+    let stamp = stamp_doc_parse(move std.bytes.of_str(
+        "seed 1\nsize 400\nwater -10\npad 5 20 0 0 4 -40 -40 40 -40 40 40 -40 40\n"))
+    let tile = terrain_bake(stamp, 65u64)
+
+    let violations: u64 = 0
+    let max_abs: f64 = 0.0
+    let rota_done: u64 = 0
+    let rota_missed: u64 = 0
+    let hungry_cum: u64 = 0
+    let guests_left: u64 = 0
+    let marriages: u64 = 0
+    let refusals: u64 = 0
+    let refuse_veto: u64 = 0
+    let refuse_rival: u64 = 0
+    let refuse_other: u64 = 0
+    let approval_delta_cum: f64 = 0.0
+    let deliveries_peak: u64 = 0
+    let veto_laid = Vec.filled<bool>(suitors.len(), false)
+    // Courtship event counters (metrics 60..83).
+    let court_begins: u64 = 0
+    let act_counts = Vec.filled<u64>(6u64, 0u64)
+    let act_ok: u64 = 0
+    let gifts_liked: u64 = 0
+    let gifts_disliked: u64 = 0
+    let gift_gain: f64 = 0.0
+    let gift_value: f64 = 0.0
+    let vetoes_laid_n: u64 = 0
+    let vetoes_lifted_n: u64 = 0
+    let betrothals: u64 = 0
+    let refuse_ahead: u64 = 0
+    let refuse_chosen: u64 = 0
+    let max_rival_lead: f64 = 0.0
+    let max_lead_at_propose: f64 = 0.0
+    let lead_over15: u64 = 0
+    let leader_changes: u64 = 0
+    let lead_lost: u64 = 0
+    let days_acted: u64 = 0
+    let days_neglected: u64 = 0
+    let prev_leader = Vec.filled<u64>(
+        targets.len(), HH_NONE)
+    let ahead_refused = Vec.filled<bool>(
+        suitors.len(), false)
+
+    for _night in 0..sleeps {
+        w.hour = 10.0
+        // Host economy: restock by wealth (poor houses run
+        // short), drift wealth/standing/warmth, repaint
+        // status from wealth, occasional festival.
+        let counts = Vec.filled<u64>(houses, 0u64)
+        for p in w.persons {
+            if p.household != HH_NONE
+                && p.household < houses {
+                counts[p.household] = counts[p.household] + 1u64
+            }
+        }
+        for hi in 0..houses {
+            let h = w.households[hi].clone()
+            let supply = counts[hi].to_f64()
+                * (0.55 + h.wealth / 140.0)
+            h.food = clampf(h.food + supply, 0.0, 45.0)
+            h.wealth = clampf(h.wealth
+                + (soak_rand(mut rng) - 0.49) * 1.6,
+                0.0, 100.0)
+            h.standing = clampf(h.standing
+                + (h.wealth * 0.85 - h.standing) * 0.03
+                + (soak_rand(mut rng) - 0.5) * 1.2,
+                0.0, 100.0)
+            h.warmth = clampf(h.warmth
+                + (48.0 - h.warmth) * 0.02
+                + (soak_rand(mut rng) - 0.5) * 5.0,
+                5.0, 98.0)
+            h.festival = (w.day + hi) % 37u64 == 0u64
+            let want_status = if h.wealth >= 75.0 { 3u64 }
+                else if h.wealth >= 50.0 { 2u64 }
+                else if h.wealth >= 25.0 { 1u64 } else { 0u64 }
+            w.households[hi] = h
+            hh_set_status(mut w, hi, want_status)
+        }
+        // Guests arrive for a few days, staggered.
+        if w.day % 9u64 == seed % 9u64 {
+            let g = guests[(w.day / 9u64) % guests.len()]
+            if w.persons[g].household == HH_NONE {
+                hh_guest_arrive(mut w, g,
+                    soak_rand_u(mut rng, houses),
+                    w.day + 2u64 + soak_rand_u(mut rng, 4u64))
+            }
+        }
+        // Courting by deeds; some suitors neglect, two
+        // houses veto (lifted later for one of them).
+        for si in 0..suitors.len() {
+            if si == 10u64 && w.day < 20u64 { continue }
+            let suitor = suitors[si]
+            let target = suitor_target[si]
+            let hid = w.persons[target].household
+            if hid == HH_NONE { continue }
+            let courts_before = w.courts.len()
+            let ci = hh_court_begin(mut w, suitor, target)
+            if w.courts.len() > courts_before {
+                court_begins = court_begins + 1u64
+            }
+            if ci == HH_NONE { continue }
+            let stage = w.courts[ci].stage
+            if stage == HH_COURT_MARRIED_IN
+                || stage == HH_COURT_REFUSED { continue }
+            if stage == HH_COURT_BETROTHED {
+                act_counts[5u64] = act_counts[5u64] + 1u64
+                days_acted = days_acted + 1u64
+                let r = hh_court_marry(mut w, suitor, target)
+                if r.ok {
+                    marriages = marriages + 1u64
+                    act_ok = act_ok + 1u64
+                    if ahead_refused[si] {
+                        ahead_refused[si] = false
+                        lead_lost = lead_lost + 1u64
+                    }
+                }
+                else {
+                    refusals = refusals + 1u64
+                    if r.reason == HH_REFUSE_FAMILY_VETO {
+                        refuse_veto = refuse_veto + 1u64
+                    } else { refuse_other = refuse_other + 1u64 }
+                }
+                continue
+            }
+            if soak_rand(mut rng) > diligence[si] {
+                days_neglected = days_neglected + 1u64
+                continue
+            }
+            days_acted = days_acted + 1u64
+            if stage == HH_COURT_INTERESTED {
+                act_counts[0u64] = act_counts[0u64] + 1u64
+                let r = hh_court_act(mut w, suitor, target,
+                    HH_ACT_MEET, 0.0)
+                if r.ok { act_ok = act_ok + 1u64 }
+                if !r.ok {
+                    refusals = refusals + 1u64
+                    refuse_other = refuse_other + 1u64
+                } else if (si == 1u64 || si == 4u64)
+                    && !veto_laid[si] {
+                    veto_laid[si] = true
+                    if hh_family_set_veto(mut w, heads[hid],
+                        suitor, hid, true) {
+                        vetoes_laid_n = vetoes_laid_n + 1u64
+                    }
+                }
+                continue
+            }
+            if si == 1u64 && w.day >= 25u64
+                && hh_family_vetoed(w, suitor, hid) {
+                if hh_family_set_veto(mut w, heads[hid],
+                    suitor, hid, false) {
+                    vetoes_lifted_n = vetoes_lifted_n + 1u64
+                }
+            }
+            let acts = [HH_ACT_TALK, HH_ACT_GIFT, HH_ACT_TASK]
+            for ai in 0..3u64 {
+                if ai == 1u64 && soak_rand(mut rng) < 0.3 {
+                    continue
+                }
+                if ai == 2u64 && soak_rand(mut rng) < 0.35 {
+                    continue
+                }
+                let value = if ai == 1u64 {
+                    2.0 + soak_rand(mut rng) * 7.0
+                } else { 0.0 }
+                act_counts[1u64 + ai]
+                    = act_counts[1u64 + ai] + 1u64
+                let r = hh_court_act(mut w, suitor, target,
+                    acts[ai], value)
+                if r.ok {
+                    act_ok = act_ok + 1u64
+                    if ai == 1u64 {
+                        // Liked = approval gain >= 5 of
+                        // the 0..8 gift lever; else the
+                        // house was unimpressed.
+                        let gain = clampf(value, 0.0, 8.0)
+                        gift_gain = gift_gain + gain
+                        gift_value = gift_value + value
+                        if gain >= 5.0 {
+                            gifts_liked = gifts_liked + 1u64
+                        } else {
+                            gifts_disliked
+                                = gifts_disliked + 1u64
+                        }
+                    }
+                }
+                if !r.ok {
+                    refusals = refusals + 1u64
+                    if r.reason == HH_REFUSE_FAMILY_VETO {
+                        refuse_veto = refuse_veto + 1u64
+                    } else if r.reason
+                        == HH_REFUSE_RIVAL_AHEAD {
+                        refuse_rival = refuse_rival + 1u64
+                        refuse_ahead = refuse_ahead + 1u64
+                        ahead_refused[si] = true
+                    } else if r.reason
+                        == HH_REFUSE_RIVAL_CHOSEN {
+                        refuse_rival = refuse_rival + 1u64
+                        refuse_chosen = refuse_chosen + 1u64
+                    } else { refuse_other = refuse_other + 1u64 }
+                }
+            }
+            let c = w.courts[ci].clone()
+            if c.stage == HH_COURT_APPROVED
+                || c.approval >= 70.0 {
+                act_counts[4u64] = act_counts[4u64] + 1u64
+                // Best rival approval lead over this
+                // proposer, in the rule's own units.
+                for other in w.courts {
+                    if other.target == target
+                        && other.suitor != suitor
+                        && other.stage != HH_COURT_REFUSED {
+                        let lead = other.approval - c.approval
+                        if lead > max_lead_at_propose {
+                            max_lead_at_propose = lead
+                        }
+                    }
+                }
+                let r = hh_court_act(mut w, suitor, target,
+                    HH_ACT_PROPOSE, 0.0)
+                if r.ok {
+                    act_ok = act_ok + 1u64
+                    betrothals = betrothals + 1u64
+                    if ahead_refused[si] {
+                        ahead_refused[si] = false
+                        lead_lost = lead_lost + 1u64
+                    }
+                }
+                if !r.ok {
+                    refusals = refusals + 1u64
+                    if r.reason == HH_REFUSE_FAMILY_VETO {
+                        refuse_veto = refuse_veto + 1u64
+                    } else if r.reason
+                        == HH_REFUSE_RIVAL_AHEAD {
+                        refuse_rival = refuse_rival + 1u64
+                        refuse_ahead = refuse_ahead + 1u64
+                        ahead_refused[si] = true
+                    } else if r.reason
+                        == HH_REFUSE_RIVAL_CHOSEN {
+                        refuse_rival = refuse_rival + 1u64
+                        refuse_chosen = refuse_chosen + 1u64
+                    } else { refuse_other = refuse_other + 1u64 }
+                }
+            }
+        }
+        // Rival lead snapshot: per target, top-two active
+        // approval gap. >15 is the proposal-blocking
+        // lead; leader changes show it is losable.
+        for ti in 0..targets.len() {
+            let top: f64 = -1.0
+            let second: f64 = -1.0
+            let leader = HH_NONE
+            let active: u64 = 0
+            for c in w.courts {
+                if c.target != targets[ti]
+                    || c.stage > HH_COURT_APPROVED {
+                    continue
+                }
+                active = active + 1u64
+                if c.approval > top {
+                    second = top
+                    top = c.approval
+                    leader = c.suitor
+                } else if c.approval > second {
+                    second = c.approval
+                }
+            }
+            if active >= 2u64 && second >= 0.0 {
+                let lead = top - second
+                if lead > max_rival_lead {
+                    max_rival_lead = lead
+                }
+                if lead > 15.0 {
+                    lead_over15 = lead_over15 + 1u64
+                }
+                if prev_leader[ti] != HH_NONE
+                    && leader != HH_NONE
+                    && leader != prev_leader[ti] {
+                    leader_changes = leader_changes + 1u64
+                }
+            }
+            if leader != HH_NONE {
+                prev_leader[ti] = leader
+            }
+        }
+        // Knock at a door or two; answers come via hh_step.
+        for _k in 0..2u64 {
+            let si = soak_rand_u(mut rng, suitors.len())
+            let target = suitor_target[si]
+            let hid = w.persons[target].household
+            if hid != HH_NONE {
+                hh_knock(mut w, suitors[si],
+                    w.households[hid].door)
+            }
+        }
+        hh_step(mut w, 5.0)
+        // Rota work, visible: ~26 s of shovelling.
+        for _s in 0..260u64 { hh_rota_step(mut w, 0.1) }
+        // Memory: a house event each, witnessed; gossip
+        // rounds; clock advances, decay prunes.
+        let kinds = [EV_HELP, EV_PRAISE, EV_INSULT, EV_TRADE,
+            EV_CELEBRATION, EV_HELP, EV_PRAISE]
+        for hi in 0..houses {
+            let kind = kinds[(w.day + hi) % 7u64]
+            quest_publish(mut quests, event_new(kind,
+                heads[hi], "deed", "lane",
+                w.doors[w.households[hi].door].pos,
+                quests.tick))
+        }
+        for _g in 0..3u64 {
+            quests.tick = quests.tick + 1000u64
+            memory_gossip_step(mut quests, contacts.clone())
+        }
+        quests.tick = quests.tick + 20000u64
+        memory_prune(mut quests, 0.02)
+        if quests.deliveries.len() > deliveries_peak {
+            deliveries_peak = quests.deliveries.len()
+        }
+        let _deliveries = quest_drain_deliveries(mut quests)
+        // NPCs tick an hour-ish; two talks a day.
+        npcs.hour = 10.0
+        for _t in 0..60u64 { npc_world_step(mut npcs, tile) }
+        npc_interact(mut npcs,
+            soak_rand_u(mut rng, npcs.npcs.len()))
+        npc_interact(mut npcs,
+            soak_rand_u(mut rng, npcs.npcs.len()))
+        // Sleep reckoning, then invariants.
+        let morning = hh_sleep_reckon(mut w)
+        rota_done = rota_done + morning.jobs_done
+        rota_missed = rota_missed + morning.jobs_missed
+        hungry_cum = hungry_cum + morning.hungry
+        guests_left = guests_left + morning.guests_left
+        approval_delta_cum = approval_delta_cum
+            + morning.approval_delta
+        violations = violations
+            + soak_check(w, quests, npcs, mut max_abs)
+    }
+
+    // Final distributions.
+    let m = Vec.filled<f64>(SOAK_METRICS, 0.0)
+    m[0u64] = persons_n.to_f64()
+    m[1u64] = houses.to_f64()
+    let member_total: u64 = 0
+    for hi in 0..houses {
+        member_total = member_total
+            + hh_members(w, hi).len()
+    }
+    m[2u64] = member_total.to_f64() / houses.to_f64()
+    let rel_sum: f64 = 0.0
+    let rel_min: f64 = 1000000.0
+    let rel_max: f64 = -1000000.0
+    let hunger_sum: f64 = 0.0
+    let energy_sum: f64 = 0.0
+    let social_sum: f64 = 0.0
+    for p in w.persons {
+        rel_sum = rel_sum + p.rel_home
+        if p.rel_home < rel_min { rel_min = p.rel_home }
+        if p.rel_home > rel_max { rel_max = p.rel_home }
+        hunger_sum = hunger_sum + p.hunger
+        energy_sum = energy_sum + p.energy
+        social_sum = social_sum + p.social
+    }
+    let pn = persons_n.to_f64()
+    m[3u64] = rel_sum / pn
+    m[4u64] = rel_min
+    m[5u64] = rel_max
+    m[6u64] = hunger_sum / pn
+    m[7u64] = energy_sum / pn
+    m[8u64] = social_sum / pn
+    let food_sum: f64 = 0.0
+    let status_sum: f64 = 0.0
+    let wealth_sum: f64 = 0.0
+    let standing_sum: f64 = 0.0
+    for h in w.households {
+        food_sum = food_sum + h.food
+        status_sum = status_sum + h.status.to_f64()
+        wealth_sum = wealth_sum + h.wealth
+        standing_sum = standing_sum + h.standing
+        m[11u64 + h.status] = m[11u64 + h.status] + 1.0
+    }
+    m[9u64] = food_sum / houses.to_f64()
+    m[10u64] = status_sum / houses.to_f64()
+    m[15u64] = wealth_sum / houses.to_f64()
+    m[16u64] = standing_sum / houses.to_f64()
+    m[17u64] = w.courts.len().to_f64()
+    let appr_sum: f64 = 0.0
+    let appr_min: f64 = 1000000.0
+    let appr_max: f64 = -1000000.0
+    for c in w.courts {
+        if c.stage <= HH_COURT_APPROVED {
+            m[18u64] = m[18u64] + 1.0
+        } else if c.stage == HH_COURT_BETROTHED {
+            m[19u64] = m[19u64] + 1.0
+        } else if c.stage == HH_COURT_MARRIED_IN {
+            m[20u64] = m[20u64] + 1.0
+        } else { m[21u64] = m[21u64] + 1.0 }
+        appr_sum = appr_sum + c.approval
+        if c.approval < appr_min { appr_min = c.approval }
+        if c.approval > appr_max { appr_max = c.approval }
+    }
+    if w.courts.len() > 0u64 {
+        m[22u64] = appr_sum / w.courts.len().to_f64()
+        m[23u64] = appr_min
+        m[24u64] = appr_max
+    }
+    m[25u64] = marriages.to_f64()
+    m[26u64] = refusals.to_f64()
+    m[27u64] = refuse_veto.to_f64()
+    m[28u64] = refuse_rival.to_f64()
+    m[29u64] = refuse_other.to_f64()
+    m[30u64] = rota_done.to_f64()
+    m[31u64] = rota_missed.to_f64()
+    let rota_total = rota_done + rota_missed
+    m[32u64] = if rota_total > 0u64 {
+        rota_done.to_f64() / rota_total.to_f64()
+    } else { 0.0 }
+    m[33u64] = w.jobs.len().to_f64()
+    m[34u64] = hungry_cum.to_f64()
+    m[35u64] = guests_left.to_f64()
+    let quarrels: u64 = 0
+    for e in w.events {
+        if e.kind == HH_EV_QUARREL {
+            quarrels = quarrels + 1u64
+        }
+    }
+    m[36u64] = quarrels.to_f64()
+    m[37u64] = w.events.len().to_f64()
+    m[38u64] = if sleeps > 0u64 {
+        w.events.len().to_f64() / sleeps.to_f64()
+    } else { 0.0 }
+    let hh_mem_max: u64 = 0
+    for pi in 0..persons_n {
+        let n = hh_memory_for(w, pi).len()
+        if n > hh_mem_max { hh_mem_max = n }
+    }
+    m[39u64] = hh_mem_max.to_f64()
+    m[40u64] = quests.memories.len().to_f64()
+    let owner_counts = Vec.filled<u64>(persons_n, 0u64)
+    for mem in quests.memories {
+        if mem.owner < persons_n {
+            owner_counts[mem.owner]
+                = owner_counts[mem.owner] + 1u64
+        }
+    }
+    let owner_max: u64 = 0
+    for n in owner_counts {
+        if n > owner_max { owner_max = n }
+    }
+    m[41u64] = owner_max.to_f64()
+    m[42u64] = quests.chronicle.len().to_f64()
+    m[43u64] = quests.gossip_told.to_f64()
+    // Opinion of each person about their house head (or
+    // person 0 when homeless): derived, never stored.
+    let op_sum: f64 = 0.0
+    let op_min: f64 = 1000000.0
+    let op_max: f64 = -1000000.0
+    for pi in 0..persons_n {
+        let hid = w.persons[pi].household
+        let who = if hid != HH_NONE
+            && w.households[hid].head != HH_NONE {
+            w.households[hid].head
+        } else { 0u64 }
+        let op = memory_opinion(quests, pi, who)
+        op_sum = op_sum + op
+        if op < op_min { op_min = op }
+        if op > op_max { op_max = op }
+    }
+    m[44u64] = op_sum / pn
+    m[45u64] = op_min
+    m[46u64] = op_max
+    m[47u64] = quests.events.len().to_f64()
+    m[48u64] = deliveries_peak.to_f64()
+    let npc_rel: f64 = 0.0
+    let npc_group: f64 = 0.0
+    let npc_hunger: f64 = 0.0
+    let npc_energy: f64 = 0.0
+    let npc_social: f64 = 0.0
+    let npc_mem_max: u64 = 0
+    for npc in npcs.npcs {
+        npc_rel = npc_rel + npc.rel_player
+        npc_group = npc_group + npc.rel_group
+        npc_hunger = npc_hunger + npc.hunger
+        npc_energy = npc_energy + npc.energy
+        npc_social = npc_social + npc.social
+        if npc.mem_kind.len() > npc_mem_max {
+            npc_mem_max = npc.mem_kind.len()
+        }
+    }
+    let nn = npcs.npcs.len().to_f64()
+    m[49u64] = npc_rel / nn
+    m[50u64] = npc_group / nn
+    m[51u64] = npc_hunger / nn
+    m[52u64] = npc_energy / nn
+    m[53u64] = npc_social / nn
+    m[54u64] = npc_mem_max.to_f64()
+    m[55u64] = npcs.arrivals.to_f64()
+    m[56u64] = violations.to_f64()
+    m[57u64] = max_abs
+    m[58u64] = w.day.to_f64()
+    m[59u64] = approval_delta_cum
+    m[60u64] = court_begins.to_f64()
+    for ai in 0..6u64 {
+        m[61u64 + ai] = act_counts[ai].to_f64()
+    }
+    m[67u64] = act_ok.to_f64()
+    m[68u64] = gifts_liked.to_f64()
+    m[69u64] = gifts_disliked.to_f64()
+    m[70u64] = vetoes_laid_n.to_f64()
+    m[71u64] = vetoes_lifted_n.to_f64()
+    m[72u64] = betrothals.to_f64()
+    m[73u64] = refuse_ahead.to_f64()
+    m[74u64] = refuse_chosen.to_f64()
+    m[75u64] = max_rival_lead
+    m[76u64] = lead_over15.to_f64()
+    m[77u64] = leader_changes.to_f64()
+    m[78u64] = lead_lost.to_f64()
+    m[79u64] = days_acted.to_f64()
+    m[80u64] = days_neglected.to_f64()
+    m[81u64] = gift_gain
+    m[82u64] = gift_value
+    m[83u64] = max_lead_at_propose
+    m
+}
+
+// Nightly invariant sweep: finite + documented ranges +
+// caps. Returns violation count; tracks largest |field|.
+fn soak_check(w: HhWorld, quests: QuestWorld,
+    npcs: NpcWorld, mut max_abs: f64) -> u64 {
+    let bad: u64 = 0
+    for p in w.persons {
+        for x in [p.hunger, p.energy, p.social] {
+            if !soak_finite(x) || x < 0.0 || x > 100.0 {
+                bad = bad + 1u64
+            }
+            if x.abs() > max_abs { max_abs = x.abs() }
+        }
+        if !soak_finite(p.rel_home) || p.rel_home < -100.0
+            || p.rel_home > 100.0 {
+            bad = bad + 1u64
+        }
+    }
+    for h in w.households {
+        if !soak_finite(h.food) || h.food < 0.0
+            || !soak_finite(h.wealth) || h.wealth < 0.0
+            || h.wealth > 100.0 || !soak_finite(h.standing)
+            || h.standing < 0.0 || h.standing > 100.0
+            || !soak_finite(h.warmth) || h.warmth < 0.0
+            || h.warmth > 100.0 || h.status > HH_STATUS_MAX {
+            bad = bad + 1u64
+        }
+    }
+    for c in w.courts {
+        if !soak_finite(c.approval) || c.approval < 0.0
+            || c.approval > 100.0
+            || c.stage > HH_COURT_REFUSED {
+            bad = bad + 1u64
+        }
+    }
+    for d in w.doors {
+        if !soak_finite(d.open_frac) || d.open_frac < 0.0
+            || d.open_frac > 1.0 {
+            bad = bad + 1u64
+        }
+    }
+    // Only recent jobs: history is pruned, and checking
+    // all of it nightly would be the quadratic we hunt.
+    let from = if w.jobs.len() > 64u64 {
+        w.jobs.len() - 64u64 } else { 0u64 }
+    for ji in from..w.jobs.len() {
+        for patch in w.jobs[ji].patches {
+            if !soak_finite(patch.cleared)
+                || patch.cleared < 0.0 || patch.cleared > 1.0 {
+                bad = bad + 1u64
+            }
+        }
+    }
+    let owner_counts = Vec.filled<u64>(
+        w.persons.len(), 0u64)
+    for mem in quests.memories {
+        if !soak_finite(mem.salience) || mem.salience < 0.0
+            || mem.salience > 1.0
+            || !soak_finite(mem.confidence)
+            || mem.confidence < 0.0 || mem.confidence > 1.0
+            || !soak_finite(mem.valence) || mem.valence < -1.0
+            || mem.valence > 1.0 || mem.hops > GOSSIP_MAX_HOPS {
+            bad = bad + 1u64
+        }
+        if mem.owner < w.persons.len() {
+            owner_counts[mem.owner]
+                = owner_counts[mem.owner] + 1u64
+        }
+    }
+    for n in owner_counts {
+        if n > MEMORY_CAP { bad = bad + 1u64 }
+    }
+    for npc in npcs.npcs {
+        for x in [npc.hunger, npc.energy, npc.social,
+            npc.alert] {
+            if !soak_finite(x) || x < 0.0 || x > 100.0 {
+                bad = bad + 1u64
+            }
+        }
+        if !soak_finite(npc.rel_player)
+            || npc.rel_player < -100.0
+            || npc.rel_player > 100.0
+            || !soak_finite(npc.rel_group)
+            || npc.rel_group < -100.0
+            || npc.rel_group > 100.0
+            || npc.mem_kind.len() > NPC_MEM_CAP
+            || !soak_finite(npc.pos.x)
+            || !soak_finite(npc.pos.z) {
+            bad = bad + 1u64
+        }
+    }
+    bad
+}
+
+// Distribution report: 30 and 100 sleeps, `seeds` seeds
+// each, mean/min/max per metric. Returns (log, ok).
+pub fn soak_report(seeds: u64) -> (str, bool) {
+    let log = "soak seeds=${seeds} town=12 houses\n"
+    let ok = true
+    let labels = soak_metric_labels()
+    for sleeps in [30u64, 100u64] {
+        let runs = Vec.new<Vec<f64>>()
+        for s in 0..seeds {
+            runs.push(soak_run(1000u64 + s * 7919u64, sleeps))
+        }
+        log = "${log}-- sleeps=${sleeps} --\n"
+        // Per-seed courtship events, explicit.
+        for s in 0..seeds {
+            let r = runs[s]
+            log = "${log}seed=${1000u64 + s * 7919u64} sleeps=${sleeps} court begins=${soak_fmt(r[60u64])} acts meet=${soak_fmt(r[61u64])} talk=${soak_fmt(r[62u64])} gift=${soak_fmt(r[63u64])} task=${soak_fmt(r[64u64])} propose=${soak_fmt(r[65u64])} marry=${soak_fmt(r[66u64])} ok=${soak_fmt(r[67u64])} gifts liked=${soak_fmt(r[68u64])} disliked=${soak_fmt(r[69u64])} refusals=${soak_fmt(r[26u64])} veto-ref=${soak_fmt(r[27u64])} rival-ahead=${soak_fmt(r[73u64])} rival-chosen=${soak_fmt(r[74u64])} other-ref=${soak_fmt(r[29u64])} vetoes laid=${soak_fmt(r[70u64])} lifted=${soak_fmt(r[71u64])} betrothals=${soak_fmt(r[72u64])} marriages=${soak_fmt(r[25u64])} max-rival-lead=${soak_fmt(r[75u64])} lead-over15=${soak_fmt(r[76u64])} leader-changes=${soak_fmt(r[77u64])} lead-lost=${soak_fmt(r[78u64])}\n"
+        }
+        for mi in 0..SOAK_METRICS {
+            let sum: f64 = 0.0
+            let lo: f64 = 1000000000.0
+            let hi: f64 = -1000000000.0
+            for run in runs {
+                let x = run[mi]
+                sum = sum + x
+                if x < lo { lo = x }
+                if x > hi { hi = x }
+                if !soak_finite(x) { ok = false }
+            }
+            let mean = sum / seeds.to_f64()
+            log = "${log}${labels[mi]} mean=${soak_fmt(mean)} min=${soak_fmt(lo)} max=${soak_fmt(hi)}\n"
+        }
+        // Hard bounds, every seed: no violations, caps,
+        // jobs kept bounded independent of sleeps, logs
+        // at most linear in sleeps.
+        for run in runs {
+            if run[56u64] != 0.0 { ok = false }
+            if run[39u64] > HH_MEMORY_CAP.to_f64() {
+                ok = false
+            }
+            if run[41u64] > MEMORY_CAP.to_f64() { ok = false }
+            if run[54u64] > NPC_MEM_CAP.to_f64() { ok = false }
+            if run[33u64] > 12.0 * 4.0 { ok = false }
+            if run[38u64] > 160.0 { ok = false } // ~90 observed
+            if run[48u64] > 8192.0 { ok = false }
+            // Courtship accounting: acts = ok + refusals,
+            // gift split within gift acts, rival split
+            // sums to rival refusals.
+            let acts_total = run[61u64] + run[62u64]
+                + run[63u64] + run[64u64] + run[65u64]
+                + run[66u64]
+            if acts_total != run[67u64] + run[26u64] {
+                ok = false
+            }
+            if run[68u64] + run[69u64] > run[63u64] {
+                ok = false
+            }
+            if run[73u64] + run[74u64] != run[28u64] {
+                ok = false
+            }
+            if run[75u64] < 0.0 || run[75u64] > 100.0 {
+                ok = false
+            }
+        }
+    }
+    (log, ok)
+}
+
+fn soak_hh_world(persons: u64) -> HhWorld {
+    // 4 persons per house: head/spouse/lodger + suitor.
+    let w = hh_world_new()
+    let houses = persons / 4u64
+    for hi in 0..houses {
+        let hid = hh_add_household(mut w,
+            v3(hi.to_f64() * 14.0, 0.0, 0.0), 0.0,
+            hi % 4u64, 50.0, 50.0)
+        hh_add_person(mut w, hi * 4u64, hid, HH_ROLE_HEAD)
+        hh_add_person(mut w, hi * 4u64 + 1u64, hid,
+            HH_ROLE_SPOUSE)
+        let target = hh_add_person(mut w, hi * 4u64 + 2u64,
+            hid, HH_ROLE_LODGER)
+        let suitor = hh_add_person(mut w, hi * 4u64 + 3u64,
+            HH_NONE, HH_ROLE_LODGER)
+        hh_court_begin(mut w, suitor, target)
+    }
+    hh_rota_assign_day(mut w)
+    w
+}
+
+// Scale bench: hh_step / rota / sleep, NPC tick promoted
+// + demoted, gossip step, at 50/200/500/1000 persons.
+// VM numbers; the caller labels the machine.
+pub fn soak_scale_report() -> str {
+    let log = "scale persons hh-step-us hh-knock-us rota-step-us sleep-ms sleep-first5-ms sleep-last5-ms jobs events | npc-promoted-ms npc-demoted-ms arrivals | gossip-ms memories\n"
+    let stamp = stamp_doc_parse(move std.bytes.of_str(
+        "seed 1\nsize 400\nwater -10\npad 5 20 0 0 4 -40 -40 40 -40 40 40 -40 40\n"))
+    let tile = terrain_bake(stamp, 65u64)
+    for persons in [50u64, 200u64, 500u64, 1000u64] {
+        // hh_step, doors quiet.
+        let w = soak_hh_world(persons)
+        let iters = if persons <= 50u64 { 2000u64 }
+            else if persons <= 200u64 { 1000u64 }
+            else if persons <= 500u64 { 500u64 }
+            else { 250u64 }
+        let t0 = std.perf.now_ns()
+        for _i in 0..iters { hh_step(mut w, 1.0 / 60.0) }
+        let step_us = (std.perf.now_ns() - t0).to_f64()
+            / iters.to_f64() / 1000.0
+        // hh_step answering a knock at every door.
+        let knock_iters = if persons <= 50u64 { 50u64 }
+            else if persons <= 200u64 { 20u64 }
+            else if persons <= 500u64 { 10u64 }
+            else { 5u64 }
+        let knock_ns: f64 = 0.0
+        for _i in 0..knock_iters {
+            for di in 0..w.doors.len() {
+                let door = w.doors[di].clone()
+                door.knocker = di * 4u64 + 3u64
+                door.knock_answer_at = 0.0
+                door.admitted = HH_NONE
+                w.doors[di] = door
+            }
+            let k0 = std.perf.now_ns()
+            hh_step(mut w, 1.0 / 60.0)
+            knock_ns = knock_ns
+                + (std.perf.now_ns() - k0).to_f64()
+        }
+        let knock_us = knock_ns / knock_iters.to_f64()
+            / 1000.0
+        // Rota step over today's jobs.
+        let rota_iters = if persons <= 50u64 { 400u64 }
+            else if persons <= 200u64 { 200u64 }
+            else if persons <= 500u64 { 100u64 }
+            else { 50u64 }
+        let r0 = std.perf.now_ns()
+        for _i in 0..rota_iters {
+            hh_rota_step(mut w, 1.0 / 60.0)
+        }
+        let rota_us = (std.perf.now_ns() - r0).to_f64()
+            / rota_iters.to_f64() / 1000.0
+        // Sleep reckoning x30: mean + first/last five, so
+        // growth over nights is visible in one line.
+        let w2 = soak_hh_world(persons)
+        let sleep_first: f64 = 0.0
+        let sleep_last: f64 = 0.0
+        let sleep_all: f64 = 0.0
+        for night in 0..30u64 {
+            let s0 = std.perf.now_ns()
+            hh_sleep_reckon(mut w2)
+            let ms = (std.perf.now_ns() - s0).to_f64()
+                / 1000000.0
+            sleep_all = sleep_all + ms
+            if night < 5u64 { sleep_first = sleep_first + ms }
+            if night >= 25u64 { sleep_last = sleep_last + ms }
+        }
+        // NPC tick, promoted (player at anchor) + demoted.
+        let npc_ticks = if persons <= 50u64 { 120u64 }
+            else if persons <= 200u64 { 60u64 }
+            else if persons <= 500u64 { 30u64 }
+            else { 15u64 }
+        let grid = nav_grid_new(100u64, 100u64, 4.0, -200.0,
+            -200.0)
+        let npcs = npc_world_new(move grid, persons, 42u64,
+            v3(0.0, 0.0, 0.0))
+        npc_world_observe(mut npcs, v3(0.0, 0.0, 0.0), 0.0,
+            false)
+        for _t in 0..10u64 { npc_world_step(mut npcs, tile) }
+        let n0 = std.perf.now_ns()
+        for _t in 0..npc_ticks {
+            npc_world_step(mut npcs, tile)
+        }
+        let npc_ms = (std.perf.now_ns() - n0).to_f64()
+            / npc_ticks.to_f64() / 1000000.0
+        let arrivals = npcs.arrivals
+        let grid2 = nav_grid_new(100u64, 100u64, 4.0, -200.0,
+            -200.0)
+        let demoted = npc_world_new(move grid2, persons,
+            42u64, v3(0.0, 0.0, 0.0))
+        npc_world_observe(mut demoted,
+            v3(10000.0, 0.0, 10000.0), 0.0, false)
+        for i in 0..demoted.npcs.len() {
+            let npc = demoted.npcs[i].clone()
+            npc.promoted = false
+            demoted.npcs[i] = npc
+        }
+        for _t in 0..10u64 {
+            npc_world_step(mut demoted, tile)
+        }
+        let d0 = std.perf.now_ns()
+        for _t in 0..npc_ticks {
+            npc_world_step(mut demoted, tile)
+        }
+        let demoted_ms = (std.perf.now_ns() - d0).to_f64()
+            / npc_ticks.to_f64() / 1000000.0
+        // Gossip: 8 memories per owner, contacts on a 3 m
+        // grid, talk radius 4 m.
+        let quests = quest_world_new()
+        for owner in 0..persons {
+            for k in 0..8u64 {
+                let ev = event_new(EV_HELP,
+                    (owner + 1u64) % persons, "deed", "lane",
+                    v3(0.0, 0.0, 0.0), 0u64)
+                actor_memory_store(mut quests, owner, ev, 0.8,
+                    owner * 100u64 + k, PAWN_NONE, 0u64, 1.0,
+                    0.7, 0u64)
+            }
+        }
+        let contacts = Vec.new<Witness>()
+        for owner in 0..persons {
+            contacts.push(Witness { owner: owner,
+                pos: v3((owner % 32u64).to_f64() * 3.0, 0.0,
+                    (owner / 32u64).to_f64() * 3.0),
+                radius: 4.0 })
+        }
+        let gossip_iters = if persons <= 50u64 { 20u64 }
+            else if persons <= 200u64 { 10u64 }
+            else if persons <= 500u64 { 5u64 }
+            else { 2u64 }
+        let gossip_ns: f64 = 0.0
+        for _i in 0..gossip_iters {
+            quests.tick = quests.tick + 1000u64
+            let g0 = std.perf.now_ns()
+            memory_gossip_step(mut quests, contacts.clone())
+            gossip_ns = gossip_ns
+                + (std.perf.now_ns() - g0).to_f64()
+        }
+        let gossip_ms = gossip_ns / gossip_iters.to_f64()
+            / 1000000.0
+        log = "${log}scale ${persons} hh-step=${soak_fmt(step_us)}us hh-knock=${soak_fmt(knock_us)}us rota=${soak_fmt(rota_us)}us sleep=${soak_fmt(sleep_all / 30.0)}ms first5=${soak_fmt(sleep_first / 5.0)}ms last5=${soak_fmt(sleep_last / 5.0)}ms jobs=${w2.jobs.len()} events=${w2.events.len()} npc-promoted=${soak_fmt(npc_ms)}ms npc-demoted=${soak_fmt(demoted_ms)}ms arrivals=${arrivals} gossip=${soak_fmt(gossip_ms)}ms memories=${quests.memories.len()}\n"
+    }
+    log
+}
+
+test "soak 30 sleeps bounded deterministic" {
+    let a = soak_run(1000u64, 30u64)
+    let b = soak_run(1000u64, 30u64)
+    assert a.len() == SOAK_METRICS
+    for mi in 0..SOAK_METRICS {
+        assert a[mi] == b[mi]
+        assert soak_finite(a[mi])
+    }
+    assert a[56u64] == 0.0 // violations
+    assert a[39u64] <= HH_MEMORY_CAP.to_f64()
+    assert a[41u64] <= MEMORY_CAP.to_f64()
+    assert a[54u64] <= NPC_MEM_CAP.to_f64()
+    assert a[33u64] <= 48.0 // jobs kept, any sleeps
+    assert a[38u64] <= 160.0 // events/day linear (~90 obs)
+    assert a[48u64] <= 8192.0 // deliveries bounded
+    assert a[32u64] > 0.5 // rota mostly done
+    assert a[61u64] + a[62u64] + a[63u64] + a[64u64]
+        + a[65u64] + a[66u64] == a[67u64] + a[26u64]
+    assert a[68u64] + a[69u64] <= a[63u64]
+    assert a[73u64] + a[74u64] == a[28u64]
+    assert a[60u64] > 0.0 && a[61u64] > 0.0
+    assert a[58u64] == 31.0
+}
+
+test "soak 100 sleeps second seed bounded" {
+    let a = soak_run(8919u64, 100u64)
+    assert a[56u64] == 0.0
+    assert a[33u64] <= 48.0
+    assert a[38u64] <= 160.0
+    assert a[58u64] == 101.0
+    for mi in 0..SOAK_METRICS {
+        assert soak_finite(a[mi])
+    }
+}

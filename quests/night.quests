@@ -26,7 +26,7 @@ flag demo-won 0
 
 quest light-the-row autostart title "Light the Row"
 stage arrive objective "Enter Lantern Row" when area_entered actor=player place=village do bark "Lantern Row. Every lamp is dark." do unlock village-seen
-stage read objective "Read the town sign" when look_at actor=player target=town-sign do bark "Oil at the storehouse, east side. Then the first lamps."
+stage read objective "Read the town sign" when look_at actor=player target=town-sign do bark "Oil at the storehouse, east. Then the lamps."
 stage oil objective "Take the lantern oil" when item_taken actor=player item=lantern-oil do bark "Got the oil. Back to the first lamps."
 stage light objective "Stand by the first lamps" when area_stay actor=player place=lamp-ring count=2 do bark "The row is lit. The moths are coming home." do set row-lit 1 do schedule lamp-ring 19.6
 

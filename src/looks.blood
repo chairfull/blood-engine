@@ -21,6 +21,60 @@ pub fn str_contains_ci(s: str, needle: str) -> bool {
     false
 }
 
+// Material kinds the character shading special-cases. Names
+// are the contract (glTF import tags materials from their
+// node name, gltf.blood; the bake tool renames explicitly).
+// Legacy MPFB bakes predate both: their eye mesh material is
+// "body.low-poly" (the eyes/low-poly system asset) and hair
+// is "body.bob01"/"body.short01", so those exact shipped
+// names classify too -- without this the MPFB crowd rendered
+// white eyes and white hair (untextured factor, rough 0.7).
+pub const MAT_KIND_OTHER: u64 = 0
+pub const MAT_KIND_EYE: u64 = 1
+pub const MAT_KIND_LASH_BROW: u64 = 2
+pub const MAT_KIND_HAIR: u64 = 3
+
+pub fn mat_kind(name: str) -> u64 {
+    // Lash/brow first: "eyelashes"/"eyebrows" contain "eye".
+    if str_contains_ci(name, "eyelash")
+        || str_contains_ci(name, "eyebrow")
+        || str_contains_ci(name, "lashes")
+        || str_contains_ci(name, "brows") {
+        return MAT_KIND_LASH_BROW
+    }
+    if str_contains_ci(name, "eye")
+        || str_contains_ci(name, "iris")
+        || str_contains_ci(name, "sclera")
+        || str_contains_ci(name, "cornea")
+        || name == "body.low-poly" || name == "body.lowpoly" {
+        return MAT_KIND_EYE
+    }
+    if str_contains_ci(name, "hair")
+        || name == "body.bob01" || name == "body.short01" {
+        return MAT_KIND_HAIR
+    }
+    MAT_KIND_OTHER
+}
+
+pub fn mat_is_eye(name: str) -> bool {
+    mat_kind(name) == MAT_KIND_EYE
+}
+
+// Dark fallback albedo for hair/lash/brow materials whose
+// authored factor is white because their texture is not the
+// one uploaded map (single-map renderer). An authored dark
+// factor is kept; only near-white is replaced.
+pub fn mat_dark_albedo(kind: u64, authored: Col) -> Col {
+    let lum = authored.r * 0.4 + authored.g * 0.4
+        + authored.b * 0.2
+    if lum < 0.45 { return authored }
+    if kind == MAT_KIND_LASH_BROW {
+        col(0.030, 0.022, 0.018)
+    } else {
+        col(0.055, 0.036, 0.024)
+    }
+}
+
 fn hash01(i: u64) -> f64 {
     let x = (i.to_f64() * 12.9898).sin() * 43758.5453
     x - x.floor()
@@ -432,6 +486,37 @@ test "material name match is case-insensitive" {
     assert str_contains_ci("Eyes_spike", "eye")
     assert str_contains_ci("eye_L", "eye")
     assert !str_contains_ci("SkinAtlas", "eye")
+}
+
+test "mat kind classifies eyes lashes brows hair" {
+    // Authored / node-tagged names.
+    assert mat_kind("eyes.body.low-poly") == MAT_KIND_EYE
+    assert mat_kind("Eye_L") == MAT_KIND_EYE
+    assert mat_kind("iris") == MAT_KIND_EYE
+    assert mat_kind("eyelashes01") == MAT_KIND_LASH_BROW
+    assert mat_kind("eyebrows.eyebrow001")
+        == MAT_KIND_LASH_BROW
+    assert mat_kind("hair.body.bob01") == MAT_KIND_HAIR
+    // Legacy shipped MPFB baked-asset names.
+    assert mat_kind("body.low-poly") == MAT_KIND_EYE
+    assert mat_kind("body.bob01") == MAT_KIND_HAIR
+    assert mat_kind("body.short01") == MAT_KIND_HAIR
+    // Everything else stays other (skin, lips, outfits).
+    assert mat_kind("body.body") == MAT_KIND_OTHER
+    assert mat_kind("body.lips") == MAT_KIND_OTHER
+    assert mat_kind("outfit0") == MAT_KIND_OTHER
+    assert mat_kind("") == MAT_KIND_OTHER
+    // White factor (texture not uploaded) goes dark; an
+    // authored dark factor is kept.
+    let white = mat_dark_albedo(MAT_KIND_HAIR,
+        col(1.0, 1.0, 1.0))
+    assert white.r < 0.1 && white.r > white.b
+    let authored = mat_dark_albedo(MAT_KIND_HAIR,
+        col(0.20, 0.10, 0.05))
+    assert authored.r == 0.20
+    let lash = mat_dark_albedo(MAT_KIND_LASH_BROW,
+        col(1.0, 1.0, 1.0))
+    assert lash.r < white.r
 }
 
 test "hair build produces shell plus tapered cards" {

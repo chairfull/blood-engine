@@ -523,7 +523,7 @@ pub fn demo_chain_step(mut quests: QuestWorld) {
 pub fn demo_objective(quests: QuestWorld) -> str {
     let (taken, total) = demo_collectibles(quests)
     if demo_won(quests) {
-        return "DEMO COMPLETE - Lantern Row is lit  collectibles ${taken}/${total}"
+        return "DEMO COMPLETE  * ${taken}/${total}"
     }
     for si in 0..quests.states.len() {
         if !quests.states[si].active
@@ -532,10 +532,10 @@ pub fn demo_objective(quests: QuestWorld) -> str {
             .clone()
         let stage = quests.states[si].stage
         if stage < def.stages.len() {
-            return "${def.title}: ${def.stages[stage].objective}  collectibles ${taken}/${total}"
+            return "${def.stages[stage].objective}  * ${taken}/${total}"
         }
     }
-    "Lantern Row  collectibles ${taken}/${total}"
+    "* ${taken}/${total}"
 }
 
 // Top-centre objective panel (+ centred win panel). Same UI
@@ -842,7 +842,7 @@ test "demo chain gates, collectibles and objective" {
     let text = "area village box -22 -3 14 22 15 64 anchor pad place village\nitem moth-well -6 1 44 anchor pad radius 3\nitem shard-sign -4 0.5 20 anchor pad radius 3\nflag row-lit 0\nquest q1 autostart title \"Q1\"\nstage a objective \"Enter\" when area_entered actor=player place=village do set row-lit 1\nquest q2 title \"Q2\"\nstage b objective \"Moth\" when item_taken actor=player item=moth-well do set demo-won 1\n"
     let w = quest_doc_parse(text, anchors)
     w.player_actor = 1u64
-    assert demo_objective(w).contains("Q1: Enter")
+    assert demo_objective(w).contains("Enter")
     assert !demo_won(w)
     // Early moth, then q1 completes: chain starts q2 and the
     // taken-item reconciliation finishes it, no soft-lock.

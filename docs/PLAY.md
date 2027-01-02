@@ -33,7 +33,13 @@ NPCs occasionally sit on the spawn chair through the same
 mount verb. V toggles
 first/third person (third default, body visible, walk phase by
 distance), mouse orbit/look (pointer
-grabbed, click re-grabs), Esc/Q/window-close quit. On exit:
+grabbed, click re-grabs), Esc/Q/window-close quit.
+Alt-tab / focus loss ALWAYS unlocks the cursor and drops
+held keys (hard rule, X11 + Wayland); refocus never
+re-grabs -- click or Esc only. I/Tab opens the inventory
+panel (cursor free, Esc/I closes + re-locks); hover NPC
+gets a gold outline, last talked/possessed cyan
+(docs/OUTLINE.md). On exit:
 frames, sim ticks, position, distance, frame-mean/p50/p95/p99/
 worst ms, present mode, adapter name. HUD top-left (3D-native UI tree, docs/UI.md): frame ms
 large, fps, rolling 64-frame graph; crosshair centre
@@ -55,8 +61,10 @@ rendering presents every frame through a bgpu surface
 present preferred). Scene: stamp terrain (256 tile, stride 1,
 ~130k baked-colour tris) + plaza set x4 on the pad. Player is
 a kinematic capsule (r 0.35 m): gravity, jump, slope limit
-~42deg, step-up 0.45 m, town-box push-out; third-person boom
-5 m pulls in instantly on obstruction, eases out when clear.
+~42deg, step-up 0.45 m, town-box push-out; third-person boom 5 m: exact
+segment-vs-box/terrain sphere cast (r 0.28, no length
+floor -- eye never inside a wall), snap-in, spring
+ease-out, body hides when boom collapses < 0.75 m.
 Physics: bbox3d world (terrain heightfield + town boxes)
 stepped 60 Hz, see docs/PHYSICS.md.
 

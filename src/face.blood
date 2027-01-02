@@ -150,10 +150,14 @@ pub fn face_name_matches_channel(norm: str, ch: u64) -> bool {
         2u64 => face_alias_hit(norm, "angry")
             || face_alias_hit(norm, "browdown")
             || face_alias_hit(norm, "frown")
-            || face_alias_hit(norm, "nosesneer"),
+            || face_alias_hit(norm, "nosesneer")
+            || face_alias_hit(norm, "eyesquint")
+            || face_alias_hit(norm, "cheeksquint"),
         3u64 => face_alias_hit(norm, "surprised")
             || face_alias_hit(norm, "surprise")
             || face_alias_hit(norm, "browup")
+            || face_alias_hit(norm, "browinnerup")
+            || face_alias_hit(norm, "browouterup")
             || face_alias_hit(norm, "eyewide")
             || face_alias_hit(norm, "jawdrop"),
         4u64 => face_alias_hit(norm, "eyeblink")
@@ -985,4 +989,24 @@ test "gpu weights uniform bytes match the contract" {
     assert read_f32le(bytes.view_of(), 24u64) == 1.0
     let off = morph_weights_bytes(Vec.new<f64>(), false, 0u64)
     assert read_f32le(off.view_of(), 0u64) == 0.0
+}
+
+test "brow morph aliases map to angry and surprised" {
+    // ARKit names: browInnerUp/browOuterUp* contain neither
+    // "browup" nor end with it; they mapped to nothing.
+    for name in ["browInnerUp", "browOuterUpLeft",
+        "browOuterUpRight"] {
+        assert face_channel_for_name(
+            face_normalize_name(name))
+            == FACE_SURPRISED.to_i64()
+    }
+    for name in ["browDownLeft", "browDownRight",
+        "eyeSquintLeft", "cheekSquintRight"] {
+        assert face_channel_for_name(
+            face_normalize_name(name))
+            == FACE_ANGRY.to_i64()
+    }
+    assert face_channel_for_name(
+        face_normalize_name("eyeBlinkLeft"))
+        == FACE_BLINK.to_i64()
 }
