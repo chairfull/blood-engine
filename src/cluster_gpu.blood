@@ -627,9 +627,10 @@ pub fn cluster_gpu_bench(mesh: ClusterMesh, offsets: Vec<V3>,
     let indirect_count = adapter.features().contains(
         bgpu_types.Features.MULTI_DRAW_INDIRECT_COUNT)
     let device = adapter.request_device(
-        required_features: if indirect_count {
-            bgpu_types.Features.MULTI_DRAW_INDIRECT_COUNT
-        } else { bgpu_types.Features.empty() },
+        required_features: gpu_wanted_features(adapter).union(
+            if indirect_count {
+                bgpu_types.Features.MULTI_DRAW_INDIRECT_COUNT
+            } else { bgpu_types.Features.empty() }),
         required_limits: bgpu_types.Limits.downlevel_defaults()
             .using_resolution(adapter.limits()))?
     defer device.close()

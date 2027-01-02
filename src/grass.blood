@@ -315,6 +315,150 @@ pub fn grass_actor_bend(pos: V3, height01: f64,
 // writes indirect args -- bench uses cull, play wiring
 // reuses both. Fragment alpha-tests card/impostor
 // stripes; blades are solid tapered geometry.
+pub const GRASS_WGSL_HEAD: str = "
+struct GrassUniforms {
+    view_proj: mat4x4<f32>,
+    cam_pos: vec4<f32>,
+    wind: vec4<f32>,
+    sun: vec4<f32>,
+    misc: vec4<f32>,
+    actors: array<vec4<f32>, 8>,
+};
+@group(0) @binding(0) var<uniform> gu: GrassUniforms;
+@group(0) @binding(1) var<storage, read> instances: array<vec4<f32>>;
+"
+pub const GRASS_WGSL_MAIN: str = "struct GrassOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) shade: vec3<f32>,
+    @location(1) uv: vec2<f32>,
+    @location(2) kind: f32,
+};
+
+fn grass_vert(vi: u32) -> vec3<f32> {
+    // 3-segment tapered strip, 15 verts / 5 tris.
+    // x: -1..1 across, y: 0..1 up, z: segment index.
+    let table = array<vec3<f32>, 15>(
+        vec3<f32>(-1.0, 0.0, 0.0), vec3<f32>(1.0, 0.0, 0.0),
+        vec3<f32>(-0.8, 0.34, 1.0),
+        vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.8, 0.34, 1.0),
+        vec3<f32>(-0.8, 0.34, 1.0),
+        vec3<f32>(-0.8, 0.34, 1.0), vec3<f32>(0.8, 0.34, 1.0),
+        vec3<f32>(-0.45, 0.67, 2.0),
+        vec3<f32>(0.8, 0.34, 1.0), vec3<f32>(0.45, 0.67, 2.0),
+        vec3<f32>(-0.45, 0.67, 2.0),
+        vec3<f32>(-0.45, 0.67, 2.0), vec3<f32>(0.45, 0.67, 2.0),
+        vec3<f32>(0.0, 1.0, 3.0));
+    return table[vi % 15u];
+}
+
+@vertex
+fn vs_grass(@builtin(vertex_index) vi: u32,
+    @builtin(instance_index) ii: u32) -> GrassOut {
+    let slot = visible[ii];
+    let a = instances[slot * 2u];
+    let b = instances[slot * 2u + 1u];
+    let root = a.xyz;
+    let height = a.w;
+    let yaw = b.x;
+    let width = b.y;
+    let phase = b.z;
+    let tint = fract(b.w * 0.5) * 2.0;
+    let kind = floor(b.w * 0.5);
+    let v = grass_vert(vi);
+    let h01 = v.y;
+    let dir = vec2<f32>(cos(yaw), sin(yaw));
+    let across = vec2<f32>(-dir.y, dir.x);
+    var world = root
+        + vec3<f32>(across.x, 0.0, across.y) * v.x * width
+        + vec3<f32>(0.0, height * h01, 0.0);
+    // Wind: gust + sway, root pinned.
+    let time = gu.cam_pos.w;
+    let gust = 0.6 + 0.4 * sin(time * 1.7
+        + root.x * 0.08 + root.z * 0.05);
+    let sway = sin(time * 2.3 + phase * 6.2831853
+        + root.x * 0.35 + root.z * 0.22);
+    let bend = h01 * h01 * (0.05 + 0.10 * gust)
+        * (0.7 + 0.3 * sway) * gu.wind.w;
+    world += vec3<f32>(gu.wind.x * bend,
+        -0.35 * bend * abs(bend), gu.wind.z * bend);
+    // Interaction bend: up to 8 actors.
+    for (var i = 0; i < 8; i++) {
+        let actor = gu.actors[i];
+        if (actor.w <= 0.0) { continue; }
+        let delta = root.xz - actor.xz;
+        let d = length(delta);
+        if (d < actor.w) {
+            let fall = 1.0 - d / actor.w;
+            let s = fall * fall * 0.55 * h01 * h01;
+            let push = select(delta / max(d, 0.001),
+                vec2<f32>(1.0, 0.0), d < 0.001);
+            world += vec3<f32>(push.x * s, -0.4 * s,
+                push.y * s);
+        }
+    }
+    // Distance fade: shrink into ground at field edge,
+    // splat colour takes over, no pop ring.
+    let dist = distance(root.xz, gu.cam_pos.xz);
+    let fade = clamp((gu.misc.x - dist)
+        / max(gu.misc.x * 0.18, 1.0), 0.0, 1.0);
+    world.y = root.y + (world.y - root.y) * fade;
+    var out: GrassOut;
+    out.pos = gu.view_proj * vec4<f32>(world, 1.0);
+    let root_col = vec3<f32>(0.05, 0.16, 0.04);
+    let tip_col = mix(vec3<f32>(0.22, 0.48, 0.13),
+        vec3<f32>(0.45, 0.55, 0.18), tint);
+    let sun_wrap = 0.55 + 0.45 * max(gu.sun.y, 0.0);
+    out.shade = mix(root_col, tip_col, h01) * sun_wrap
+        * (0.75 + 0.5 * gu.sun.w);
+    out.uv = vec2<f32>(v.x * 0.5 + 0.5, h01);
+    out.kind = kind;
+    return out;
+}
+
+@fragment
+fn fs_grass(v: GrassOut) -> @location(0) vec4<f32> {
+    // Alpha-test card/impostor stripes: procedural blades
+    // on a quad, discard gaps. No blending, no sorting.
+    if (v.kind > 0.5) {
+        let stripes = sin(v.uv.x * 44.0) * 0.5 + 0.5;
+        let edge = 1.0 - abs(v.uv.x - 0.5) * 2.0;
+        let cover = stripes * edge;
+        if (cover < v.uv.y * 0.85) { discard; }
+    }
+    return vec4<f32>(v.shade, 1.0);
+}
+
+"
+pub const GRASS_WGSL_CULL: str = "@compute @workgroup_size(64)
+fn cs_cull(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = gid.x;
+    if (i >= u32(gu.misc.y)) { return; }
+    let root = instances[i * 2u].xyz;
+    let clip = gu.view_proj * vec4<f32>(root, 1.0);
+    // Behind camera or far outside clip (margin for
+    // blade height/wind) culls; edge instances survive.
+    if (clip.w <= 0.0) { return; }
+    let ndc = clip.xy / clip.w;
+    if (abs(ndc.x) > 1.25 || abs(ndc.y) > 1.25) { return; }
+    if (distance(root.xz, gu.cam_pos.xz) > gu.misc.x) {
+        return;
+    }
+    let slot = atomicAdd(&args[1], 1u);
+    visible[slot] = i;
+}
+"
+
+// Compute module: visible/args read_write, compute only.
+// Render module: visible READ-ONLY in vertex -- a writable
+// storage binding visible to vertex requires
+// VERTEX_WRITABLE_STORAGE (R9 validation error); the vertex
+// shader only reads visible[ii], so never require it.
+pub fn grass_wgsl_compute() -> str {
+    "${GRASS_WGSL_HEAD}@group(0) @binding(2) var<storage, read_write> visible: array<u32>;\n@group(0) @binding(3) var<storage, read_write> args: array<atomic<u32>, 4>;\n\n${GRASS_WGSL_MAIN}${GRASS_WGSL_CULL}"
+}
+pub fn grass_wgsl_render() -> str {
+    "${GRASS_WGSL_HEAD}@group(0) @binding(2) var<storage, read> visible: array<u32>;\n\n${GRASS_WGSL_MAIN}"
+}
 pub const GRASS_WGSL: str = "
 struct GrassUniforms {
     view_proj: mat4x4<f32>,
@@ -449,6 +593,7 @@ fn cs_cull(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 "
 
+
 fn grass_push_u32(mut out: std.bytes.Bytes, x: u64) {
     out.push_u32_le(x.to_u32())
 }
@@ -510,7 +655,7 @@ pub fn grass_bench_gpu(tile: TerrainTile, centre: V3,
     defer adapter.close()
     let label = adapter_label(adapter.get_info())
     let device = adapter.request_device(
-        required_features: bgpu_types.Features.empty(),
+        required_features: gpu_wanted_features(adapter),
         required_limits: bgpu_types.Limits.downlevel_defaults()
             .using_resolution(adapter.limits()))?
     defer device.close()
@@ -548,24 +693,19 @@ pub fn grass_bench_gpu(tile: TerrainTile, centre: V3,
         format: bgpu_types.TextureFormat.Depth32Float,
         usage: bgpu_types.TextureUsages.RENDER_ATTACHMENT)
     let depth_view = device.create_view(depth_tex)
-    let stage_all = bgpu_types.ShaderStages.COMPUTE
-        | bgpu_types.ShaderStages.VERTEX
-        | bgpu_types.ShaderStages.FRAGMENT
     let layout = device.create_bind_group_layout(entries: [
         bgpu_types.BindGroupLayoutEntry { binding: 0u32,
-            visibility: stage_all,
+            visibility: bgpu_types.ShaderStages.COMPUTE,
             ty: .Buffer { ty: .Uniform,
                 has_dynamic_offset: false,
                 min_binding_size: .Some(256u64) } },
         bgpu_types.BindGroupLayoutEntry { binding: 1u32,
-            visibility: bgpu_types.ShaderStages.COMPUTE
-                | bgpu_types.ShaderStages.VERTEX,
+            visibility: bgpu_types.ShaderStages.COMPUTE,
             ty: .Buffer { ty: .Storage { read_only: true },
                 has_dynamic_offset: false,
                 min_binding_size: .Some(32u64) } },
         bgpu_types.BindGroupLayoutEntry { binding: 2u32,
-            visibility: bgpu_types.ShaderStages.COMPUTE
-                | bgpu_types.ShaderStages.VERTEX,
+            visibility: bgpu_types.ShaderStages.COMPUTE,
             ty: .Buffer { ty: .Storage { read_only: false },
                 has_dynamic_offset: false,
                 min_binding_size: .Some(4u64) } },
@@ -597,20 +737,19 @@ pub fn grass_bench_gpu(tile: TerrainTile, centre: V3,
     // usage conflict (visible=0, frame 0.013 ms on R9).
     let render_layout = device.create_bind_group_layout(entries: [
         bgpu_types.BindGroupLayoutEntry { binding: 0u32,
-            visibility: stage_all,
+            visibility: bgpu_types.ShaderStages.VERTEX
+                | bgpu_types.ShaderStages.FRAGMENT,
             ty: .Buffer { ty: .Uniform,
                 has_dynamic_offset: false,
                 min_binding_size: .Some(256u64) } },
         bgpu_types.BindGroupLayoutEntry { binding: 1u32,
-            visibility: bgpu_types.ShaderStages.COMPUTE
-                | bgpu_types.ShaderStages.VERTEX,
+            visibility: bgpu_types.ShaderStages.VERTEX,
             ty: .Buffer { ty: .Storage { read_only: true },
                 has_dynamic_offset: false,
                 min_binding_size: .Some(32u64) } },
         bgpu_types.BindGroupLayoutEntry { binding: 2u32,
-            visibility: bgpu_types.ShaderStages.COMPUTE
-                | bgpu_types.ShaderStages.VERTEX,
-            ty: .Buffer { ty: .Storage { read_only: false },
+            visibility: bgpu_types.ShaderStages.VERTEX,
+            ty: .Buffer { ty: .Storage { read_only: true },
                 has_dynamic_offset: false,
                 min_binding_size: .Some(4u64) } },
     ])
@@ -633,7 +772,9 @@ pub fn grass_bench_gpu(tile: TerrainTile, centre: V3,
     let render_pipe_layout = device.create_pipeline_layout(
         bind_group_layouts: [.Some(render_layout)])
     let module = device.create_shader_module(
-        source: .Wgsl(GRASS_WGSL))
+        source: .Wgsl(grass_wgsl_compute()))
+    let render_module = device.create_shader_module(
+        source: .Wgsl(grass_wgsl_render()))
     let compilation = device.get_compilation_info(module)
     for message in compilation.messages {
         if message.message_type is .Error {
@@ -646,9 +787,10 @@ pub fn grass_bench_gpu(tile: TerrainTile, centre: V3,
         module: module, entry_point: "cs_cull")
     let render_pipeline = device.create_render_pipeline(
         label: "grass main", layout: .Some(render_pipe_layout),
-        vertex: bgpu.VertexState { module: module,
+        vertex: bgpu.VertexState { module: render_module,
             entry_point: "vs_grass", buffers: [] },
-        fragment: .Some(bgpu.FragmentState { module: module,
+        fragment: .Some(bgpu.FragmentState {
+            module: render_module,
             entry_point: "fs_grass",
             targets: [.Some(bgpu_types.ColorTargetState {
                 format: bgpu_types.TextureFormat.Rgba8Unorm })] }),

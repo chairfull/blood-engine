@@ -1038,6 +1038,26 @@ fn identity_joints_bytes(slots: u64) -> Vec<u8> {
     std.bytes.Bytes.into_vec(move out)
 }
 
+
+// Device features we request when offered, never require:
+// BC textures, adapter-specific format features (MSAA 2 on
+// Bgra8Unorm is invalid without it -- R9 black screen), and
+// vertex writable storage (grass visible list fallback).
+pub fn gpu_wanted_features(adapter: bgpu.Adapter)
+    -> bgpu_types.Features
+    needs { bgpu.Gpu } {
+    let bc = bgpu_types.Features.TEXTURE_COMPRESSION_BC
+    let spec = bgpu_types.Features.TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES
+    let vert = bgpu_types.Features.VERTEX_WRITABLE_STORAGE
+    adapter.features().intersection(bc.union(spec).union(vert))
+}
+
+pub fn gpu_has_adapter_specific(adapter: bgpu.Adapter) -> bool
+    needs { bgpu.Gpu } {
+    let spec = bgpu_types.Features.TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES
+    adapter.features().contains(spec)
+}
+
 fn adapter_label(info: bgpu_types.AdapterInfo) -> str {
     let kind = match info.device_type {
         .Cpu => "cpu",
@@ -1073,8 +1093,7 @@ pub fn gpu_render(scene: SceneDraw, w: u64, h: u64, frames: u64,
     let info = adapter.get_info()
     let label = adapter_label(info.clone())
     let device = adapter.request_device(
-        required_features: adapter.features().intersection(
-            bgpu_types.Features.TEXTURE_COMPRESSION_BC),
+        required_features: gpu_wanted_features(adapter),
         required_limits: bgpu_types.Limits.downlevel_defaults()
             .using_resolution(adapter.limits()))?
     defer device.close()
@@ -1082,11 +1101,10 @@ pub fn gpu_render(scene: SceneDraw, w: u64, h: u64, frames: u64,
 
     let format = bgpu_types.TextureFormat.Rgba8Unorm
     let flags = adapter.get_texture_format_features(format).flags
-    let msaa: u32 = if flags
-        & bgpu_types.TextureFormatFeatureFlags.MULTISAMPLE_X4 != 0
-        && flags & bgpu_types.TextureFormatFeatureFlags.MULTISAMPLE_RESOLVE != 0 {
-        4u32
-    } else { 1u32 }
+    let depth_flags = adapter.get_texture_format_features(
+        bgpu_types.TextureFormat.Depth32Float).flags
+    let msaa = gpu_msaa_pick(4u64, flags, depth_flags,
+        gpu_has_adapter_specific(adapter))
 
     let mesh = gpu_build_mesh(scene)
     let vertex_buffer = device.create_buffer_init(
@@ -3128,12 +3146,15 @@ fn cloud_uniform_bytes(g: GpuPlay, eye: V3, target: V3)
 // so MSAA2 targets/pipelines were invalid and every frame
 // presented black at 2.4 ms. Fall back to 4, then 1.
 fn gpu_msaa_pick(want: u64, colour_flags: u32,
-    depth_flags: u32) -> u32 {
+    depth_flags: u32, adapter_specific: bool) -> u32 {
     let both = colour_flags & depth_flags
     let resolve = colour_flags
         & bgpu_types.TextureFormatFeatureFlags.MULTISAMPLE_RESOLVE
     if resolve == 0 { return 1u32 }
-    if want >= 2u64 && want < 4u64
+    // Without TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES the
+    // spec guarantees only [1,4] on Bgra8Unorm even when the
+    // format flags advertise X2 (R9 validation error verbatim).
+    if adapter_specific && want >= 2u64 && want < 4u64
         && both & bgpu_types.TextureFormatFeatureFlags.MULTISAMPLE_X2 != 0 {
         return 2u32
     }
@@ -3169,164 +3190,51 @@ fn gpu_play_targets(device: bgpu.Device,
     (msaa_view, depth_view)
 }
 
-pub fn gpu_play_open(move scene: SceneDraw, display: u64, window: u64,
-    backend: u64, w: u64, h: u64, uncapped: bool,
-    npc_count: u64, cloud_tier: u64, msaa_want: u64) -> GpuPlay
-    needs { bgpu.Gpu, std.Log, std.sys.Env } fails { bgpu.Error } {
-    // Backend seam: display/window are Xlib handles, or
-    // wl_display*/wl_surface* for the native Wayland backend.
-    // The ACTUAL opened backend decides, never the env wish:
-    // CANNIBAL_WAYLAND=1 with a failed Wayland open falls back
-    // to X11, and re-reading the env here handed X11 handles
-    // to Vulkan as Wayland (R9 SIGSEGV addr=0x133).
-    if display == 0u64 || window == 0u64 {
-        fail bgpu.Error { kind: .Unavailable,
-            message: "gpu surface handles are null" }
-    }
-    let wayland = backend == WINDOW_BACKEND_WAYLAND
-    let raw_display = if wayland {
-        bgpu_types.RawDisplayHandle.Wayland { display: display }
-    } else {
-        bgpu_types.RawDisplayHandle.Xlib {
-            display: display, screen: 0 }
-    }
-    let instance = bgpu.Instance.from_env(.Some(raw_display))
-    errdefer instance.close()
-    let surface = instance.create_surface(bgpu_core.WindowHandle {
-        display: .Some(raw_display),
-        window: if wayland {
-            bgpu_types.RawWindowHandle.Wayland { surface: window }
-        } else {
-            bgpu_types.RawWindowHandle.Xlib { window: window }
-        } })?
-    errdefer surface.close()
-    let adapter = instance.request_adapter(
-        bgpu.RequestAdapterOptions {
-            compatible_surface: .Some(surface) })?
-    errdefer adapter.close()
-    let label = adapter_label(adapter.get_info())
-    let device = adapter.request_device(
-        required_features: adapter.features().intersection(
-            bgpu_types.Features.TEXTURE_COMPRESSION_BC),
-        required_limits: bgpu_types.Limits.downlevel_defaults()
-            .using_resolution(adapter.limits()))?
-    errdefer device.close()
-    device.keep_errors()
-    let caps = surface.get_capabilities(adapter)
-    if caps.formats.is_empty() {
-        fail bgpu.Error { kind: .Unavailable,
-            message: "surface has no formats on this adapter" }
-    }
-    let format = caps.formats[0u64]
-    for f in caps.formats {
-        if f is bgpu_types.TextureFormat.Bgra8Unorm
-            || f is bgpu_types.TextureFormat.Rgba8Unorm {
-            format = f
-            break
-        }
-    }
-    // Capped: Fifo (vsync). Uncapped: Immediate, else Mailbox,
-    // else FifoRelaxed, else whatever exists -- label reports
-    // what was actually negotiated, never the request.
-    let present = if caps.present_modes.is_empty() {
-        bgpu_types.PresentMode.Fifo
-    } else { caps.present_modes[0u64] }
-    if uncapped {
-        for want in [bgpu_types.PresentMode.Immediate,
-            bgpu_types.PresentMode.Mailbox,
-            bgpu_types.PresentMode.FifoRelaxed] {
-            let found = false
-            for m in caps.present_modes {
-                if m == want { present = m; found = true; break }
-            }
-            if found { break }
-        }
-    } else {
-        for m in caps.present_modes {
-            if m is bgpu_types.PresentMode.Fifo {
-                present = m; break
-            }
-        }
-    }
-    let present_label = match present {
-        .Immediate => "immediate",
-        .Mailbox => "mailbox",
-        .FifoRelaxed => "fifo-relaxed",
-        .Fifo => "fifo",
-        _ => "other",
-    }
-    surface.configure(device, bgpu_types.SurfaceConfiguration {
-        format: format, width: w.to_u32(), height: h.to_u32(),
-        present_mode: present })
-    let flags = adapter.get_texture_format_features(format).flags
-    let depth_flags = adapter.get_texture_format_features(
-        bgpu_types.TextureFormat.Depth32Float).flags
-    let msaa = gpu_msaa_pick(msaa_want, flags, depth_flags)
+struct PlayPipelines {
+    group: bgpu.BindGroup
+    shadow_group: bgpu.BindGroup
+    shadow_layer_views: Vec<bgpu.TextureView>
+    shadow_pipelines: Vec<bgpu.RenderPipeline>
+    lighting_group: bgpu.BindGroup
+    lights_buf: bgpu.Buffer
+    cluster_buf: bgpu.Buffer
+    main_pipeline: bgpu.RenderPipeline
+    sky_pipeline: bgpu.RenderPipeline
+    dyn_pipeline: bgpu.RenderPipeline
+    dyn_shadow_pipelines: Vec<bgpu.RenderPipeline>
+    ui_uniform: bgpu.Buffer
+    ui_group: bgpu.BindGroup
+    ui_pipeline_tested: bgpu.RenderPipeline
+    ui_pipeline_top: bgpu.RenderPipeline
+    ui_vertices: bgpu.Buffer
+    ui_indices: bgpu.Buffer
+    ui_surf_buf: bgpu.Buffer
+    dyn_vertices: bgpu.Buffer
+    dyn_indices: bgpu.Buffer
+    cloud_uniform: bgpu.Buffer
+    cloud_group: bgpu.BindGroup
+    cloud_pipeline: bgpu.RenderPipeline
+    cloud_comp_pipeline: bgpu.RenderPipeline
+    cloud_comp_layout: bgpu.BindGroupLayout
+    cloud_sampler: bgpu.Sampler
+    cloud_view: Vec<bgpu.TextureView>
+    cloud_comp_group: Vec<bgpu.BindGroup>
+    msaa_view: Option<bgpu.TextureView>
+    depth_view: bgpu.TextureView
+}
 
-    let mesh = gpu_build_mesh(scene)
-    let vertex_buffer = device.create_buffer_init(
-        label: "play vertices", contents: mesh.vertices,
-        usage: bgpu_types.BufferUsages.VERTEX)
-    let index_buffer = device.create_buffer_init(
-        label: "play indices", contents: mesh.indices,
-        usage: bgpu_types.BufferUsages.INDEX)
-    // Globals: slot 0 set/sky, slot 1+i NPC i (model matrix per
-    // NPC, rewritten per frame as they walk). Joints: one
-    // 160-matrix window per NPC, dynamic-offset selected, same
-    // as the crowd bench; pre-filled identity so per-frame
-    // writes cover only real joints. npc_count 0 keeps the old
-    // single-slot shape.
-    let globals = device.create_buffer(
-        size: GLOBALS_STRIDE * (npc_count + 1u64),
-        usage: bgpu_types.BufferUsages.UNIFORM
-            | bgpu_types.BufferUsages.COPY_DST)
-    let joints_slots = std.num.max(npc_count, 1u64)
-    let joints = device.create_buffer(
-        size: GPU_MAX_JOINTS * 64u64 * joints_slots,
-        usage: bgpu_types.BufferUsages.UNIFORM
-            | bgpu_types.BufferUsages.COPY_DST)
-    device.write_buffer(joints, 0u64,
-        identity_joints_bytes(joints_slots))
-    // Morph buffers: slot 0 disabled + one weights slot per
-    // instance (npc_count already includes the player body).
-    let (morph_weights, morph_ranges_buf, morph_entries_buf) =
-        morph_buffers(device, mesh, npc_count + 1u64)
-    let morph_last = Vec.new<Vec<u8>>()
-    for _i in 0..(npc_count + 1u64) {
-        morph_last.push(Vec.new<u8>())
-    }
-    // Albedo: the character texture when NPCs are in scene
-    // (gpu_texture_rgba falls back to 1x1 white without one;
-    // set triangles never sample it either way).
-    let albedo_view = gpu_albedo_view(device, scene)
-    // Procedural eye texture (looks.blood), as in gpu_render.
-    let eye_rgb = eye_texture()
-    let eye_rgba = Vec.with_capacity<u8>(512u64 * 256u64 * 4u64)
-    for i in 0..(512u64 * 256u64) {
-        eye_rgba.push(eye_rgb[i * 3u64])
-        eye_rgba.push(eye_rgb[i * 3u64 + 1u64])
-        eye_rgba.push(eye_rgb[i * 3u64 + 2u64])
-        eye_rgba.push(255u8)
-    }
-    let eye_tex = device.create_texture(
-        label: "play eye",
-        size: bgpu_types.Extent3d { width: 512u32,
-            height: 256u32, depth_or_array_layers: 1 },
-        format: bgpu_types.TextureFormat.Rgba8UnormSrgb,
-        usage: bgpu_types.TextureUsages.TEXTURE_BINDING
-            | bgpu_types.TextureUsages.COPY_DST)
-    device.write_texture(
-        bgpu_types.TexelCopyTextureInfo { texture: eye_tex },
-        eye_rgba,
-        bgpu_types.TexelCopyBufferLayout {
-            bytes_per_row: .Some(2048u32) },
-        bgpu_types.Extent3d { width: 512u32,
-            height: 256u32, depth_or_array_layers: 1 })
-    let sampler = device.create_sampler(
-        label: "play sampler", mag_filter: .Linear,
-        min_filter: .Linear, mipmap_filter: .Linear,
-        address_mode_u: .Repeat,
-        address_mode_v: .Repeat)
+// Every play pipeline/bindgroup, shared by gpu_play_open
+// and validate-gpu: the gate must create the EXACT objects
+// play creates, or it proves nothing (black-screen class).
+fn gpu_play_pipelines(device: bgpu.Device, scene: SceneDraw,
+    format: bgpu_types.TextureFormat, msaa: u32,
+    w: u64, h: u64, cloud_tier: u64,
+    globals: bgpu.Buffer, joints: bgpu.Buffer,
+    morph_weights: bgpu.Buffer, morph_ranges_buf: bgpu.Buffer,
+    morph_entries_buf: bgpu.Buffer,
+    albedo_view: bgpu.TextureView, eye_tex: bgpu.Texture,
+    sampler: bgpu.Sampler) -> PlayPipelines
+    needs { bgpu.Gpu, std.Log } fails { bgpu.Error } {
     let vertex_stage = bgpu_types.ShaderStages.VERTEX
     let fragment_stage = bgpu_types.ShaderStages.FRAGMENT
     let group_layout = device.create_bind_group_layout(entries: [
@@ -3713,6 +3621,232 @@ pub fn gpu_play_open(move scene: SceneDraw, display: u64, window: u64,
         cloud_sampler)
     let (msaa_view, depth_view) = gpu_play_targets(device, format,
         msaa, w, h)
+    PlayPipelines {
+        group: group,
+        shadow_group: shadow_group,
+        shadow_layer_views: shadow_layer_views,
+        shadow_pipelines: shadow_pipelines,
+        lighting_group: lighting_group,
+        lights_buf: lights_buf,
+        cluster_buf: cluster_buf,
+        main_pipeline: main_pipeline,
+        sky_pipeline: sky_pipeline,
+        dyn_pipeline: dyn_pipeline,
+        dyn_shadow_pipelines: dyn_shadow_pipelines,
+        ui_uniform: ui_uniform,
+        ui_group: ui_group,
+        ui_pipeline_tested: ui_pipeline_tested,
+        ui_pipeline_top: ui_pipeline_top,
+        ui_vertices: ui_vertices,
+        ui_indices: ui_indices,
+        ui_surf_buf: ui_surf_buf,
+        dyn_vertices: dyn_vertices,
+        dyn_indices: dyn_indices,
+        cloud_uniform: cloud_uniform,
+        cloud_group: cloud_group,
+        cloud_pipeline: cloud_pipeline,
+        cloud_comp_pipeline: cloud_comp_pipeline,
+        cloud_comp_layout: cloud_comp_layout,
+        cloud_sampler: cloud_sampler,
+        cloud_view: cloud_view,
+        cloud_comp_group: cloud_comp_group,
+        msaa_view: msaa_view,
+        depth_view: depth_view,
+    }
+}
+
+pub fn gpu_play_open(move scene: SceneDraw, display: u64, window: u64,
+    backend: u64, w: u64, h: u64, uncapped: bool,
+    npc_count: u64, cloud_tier: u64, msaa_want: u64) -> GpuPlay
+    needs { bgpu.Gpu, std.Log, std.sys.Env } fails { bgpu.Error } {
+    // Backend seam: display/window are Xlib handles, or
+    // wl_display*/wl_surface* for the native Wayland backend.
+    // The ACTUAL opened backend decides, never the env wish:
+    // CANNIBAL_WAYLAND=1 with a failed Wayland open falls back
+    // to X11, and re-reading the env here handed X11 handles
+    // to Vulkan as Wayland (R9 SIGSEGV addr=0x133).
+    if display == 0u64 || window == 0u64 {
+        fail bgpu.Error { kind: .Unavailable,
+            message: "gpu surface handles are null" }
+    }
+    let wayland = backend == WINDOW_BACKEND_WAYLAND
+    let raw_display = if wayland {
+        bgpu_types.RawDisplayHandle.Wayland { display: display }
+    } else {
+        bgpu_types.RawDisplayHandle.Xlib {
+            display: display, screen: 0 }
+    }
+    let instance = bgpu.Instance.from_env(.Some(raw_display))
+    errdefer instance.close()
+    let surface = instance.create_surface(bgpu_core.WindowHandle {
+        display: .Some(raw_display),
+        window: if wayland {
+            bgpu_types.RawWindowHandle.Wayland { surface: window }
+        } else {
+            bgpu_types.RawWindowHandle.Xlib { window: window }
+        } })?
+    errdefer surface.close()
+    let adapter = instance.request_adapter(
+        bgpu.RequestAdapterOptions {
+            compatible_surface: .Some(surface) })?
+    errdefer adapter.close()
+    let label = adapter_label(adapter.get_info())
+    let device = adapter.request_device(
+        required_features: gpu_wanted_features(adapter),
+        required_limits: bgpu_types.Limits.downlevel_defaults()
+            .using_resolution(adapter.limits()))?
+    errdefer device.close()
+    device.keep_errors()
+    let caps = surface.get_capabilities(adapter)
+    if caps.formats.is_empty() {
+        fail bgpu.Error { kind: .Unavailable,
+            message: "surface has no formats on this adapter" }
+    }
+    let format = caps.formats[0u64]
+    for f in caps.formats {
+        if f is bgpu_types.TextureFormat.Bgra8Unorm
+            || f is bgpu_types.TextureFormat.Rgba8Unorm {
+            format = f
+            break
+        }
+    }
+    // Capped: Fifo (vsync). Uncapped: Immediate, else Mailbox,
+    // else FifoRelaxed, else whatever exists -- label reports
+    // what was actually negotiated, never the request.
+    let present = if caps.present_modes.is_empty() {
+        bgpu_types.PresentMode.Fifo
+    } else { caps.present_modes[0u64] }
+    if uncapped {
+        for want in [bgpu_types.PresentMode.Immediate,
+            bgpu_types.PresentMode.Mailbox,
+            bgpu_types.PresentMode.FifoRelaxed] {
+            let found = false
+            for m in caps.present_modes {
+                if m == want { present = m; found = true; break }
+            }
+            if found { break }
+        }
+    } else {
+        for m in caps.present_modes {
+            if m is bgpu_types.PresentMode.Fifo {
+                present = m; break
+            }
+        }
+    }
+    let present_label = match present {
+        .Immediate => "immediate",
+        .Mailbox => "mailbox",
+        .FifoRelaxed => "fifo-relaxed",
+        .Fifo => "fifo",
+        _ => "other",
+    }
+    surface.configure(device, bgpu_types.SurfaceConfiguration {
+        format: format, width: w.to_u32(), height: h.to_u32(),
+        present_mode: present })
+    let flags = adapter.get_texture_format_features(format).flags
+    let depth_flags = adapter.get_texture_format_features(
+        bgpu_types.TextureFormat.Depth32Float).flags
+    let msaa = gpu_msaa_pick(msaa_want, flags, depth_flags,
+        gpu_has_adapter_specific(adapter))
+
+    let mesh = gpu_build_mesh(scene)
+    let vertex_buffer = device.create_buffer_init(
+        label: "play vertices", contents: mesh.vertices,
+        usage: bgpu_types.BufferUsages.VERTEX)
+    let index_buffer = device.create_buffer_init(
+        label: "play indices", contents: mesh.indices,
+        usage: bgpu_types.BufferUsages.INDEX)
+    // Globals: slot 0 set/sky, slot 1+i NPC i (model matrix per
+    // NPC, rewritten per frame as they walk). Joints: one
+    // 160-matrix window per NPC, dynamic-offset selected, same
+    // as the crowd bench; pre-filled identity so per-frame
+    // writes cover only real joints. npc_count 0 keeps the old
+    // single-slot shape.
+    let globals = device.create_buffer(
+        size: GLOBALS_STRIDE * (npc_count + 1u64),
+        usage: bgpu_types.BufferUsages.UNIFORM
+            | bgpu_types.BufferUsages.COPY_DST)
+    let joints_slots = std.num.max(npc_count, 1u64)
+    let joints = device.create_buffer(
+        size: GPU_MAX_JOINTS * 64u64 * joints_slots,
+        usage: bgpu_types.BufferUsages.UNIFORM
+            | bgpu_types.BufferUsages.COPY_DST)
+    device.write_buffer(joints, 0u64,
+        identity_joints_bytes(joints_slots))
+    // Morph buffers: slot 0 disabled + one weights slot per
+    // instance (npc_count already includes the player body).
+    let (morph_weights, morph_ranges_buf, morph_entries_buf) =
+        morph_buffers(device, mesh, npc_count + 1u64)
+    let morph_last = Vec.new<Vec<u8>>()
+    for _i in 0..(npc_count + 1u64) {
+        morph_last.push(Vec.new<u8>())
+    }
+    // Albedo: the character texture when NPCs are in scene
+    // (gpu_texture_rgba falls back to 1x1 white without one;
+    // set triangles never sample it either way).
+    let albedo_view = gpu_albedo_view(device, scene)
+    // Procedural eye texture (looks.blood), as in gpu_render.
+    let eye_rgb = eye_texture()
+    let eye_rgba = Vec.with_capacity<u8>(512u64 * 256u64 * 4u64)
+    for i in 0..(512u64 * 256u64) {
+        eye_rgba.push(eye_rgb[i * 3u64])
+        eye_rgba.push(eye_rgb[i * 3u64 + 1u64])
+        eye_rgba.push(eye_rgb[i * 3u64 + 2u64])
+        eye_rgba.push(255u8)
+    }
+    let eye_tex = device.create_texture(
+        label: "play eye",
+        size: bgpu_types.Extent3d { width: 512u32,
+            height: 256u32, depth_or_array_layers: 1 },
+        format: bgpu_types.TextureFormat.Rgba8UnormSrgb,
+        usage: bgpu_types.TextureUsages.TEXTURE_BINDING
+            | bgpu_types.TextureUsages.COPY_DST)
+    device.write_texture(
+        bgpu_types.TexelCopyTextureInfo { texture: eye_tex },
+        eye_rgba,
+        bgpu_types.TexelCopyBufferLayout {
+            bytes_per_row: .Some(2048u32) },
+        bgpu_types.Extent3d { width: 512u32,
+            height: 256u32, depth_or_array_layers: 1 })
+    let sampler = device.create_sampler(
+        label: "play sampler", mag_filter: .Linear,
+        min_filter: .Linear, mipmap_filter: .Linear,
+        address_mode_u: .Repeat,
+        address_mode_v: .Repeat)
+    let pp = gpu_play_pipelines(device, scene, format, msaa,
+        w, h, cloud_tier, globals, joints, morph_weights,
+        morph_ranges_buf, morph_entries_buf, albedo_view,
+        eye_tex, sampler)?
+    let group = pp.group
+    let shadow_group = pp.shadow_group
+    let shadow_layer_views = pp.shadow_layer_views
+    let shadow_pipelines = pp.shadow_pipelines
+    let lighting_group = pp.lighting_group
+    let lights_buf = pp.lights_buf
+    let cluster_buf = pp.cluster_buf
+    let main_pipeline = pp.main_pipeline
+    let sky_pipeline = pp.sky_pipeline
+    let dyn_pipeline = pp.dyn_pipeline
+    let dyn_shadow_pipelines = pp.dyn_shadow_pipelines
+    let ui_uniform = pp.ui_uniform
+    let ui_group = pp.ui_group
+    let ui_pipeline_tested = pp.ui_pipeline_tested
+    let ui_pipeline_top = pp.ui_pipeline_top
+    let ui_vertices = pp.ui_vertices
+    let ui_indices = pp.ui_indices
+    let ui_surf_buf = pp.ui_surf_buf
+    let dyn_vertices = pp.dyn_vertices
+    let dyn_indices = pp.dyn_indices
+    let cloud_uniform = pp.cloud_uniform
+    let cloud_group = pp.cloud_group
+    let cloud_pipeline = pp.cloud_pipeline
+    let cloud_comp_pipeline = pp.cloud_comp_pipeline
+    let cloud_comp_layout = pp.cloud_comp_layout
+    let cloud_sampler = pp.cloud_sampler
+    let cloud_view = pp.cloud_view
+    let cloud_comp_group = pp.cloud_comp_group
+    let msaa_view = pp.msaa_view
+    let depth_view = pp.depth_view
     // Shared quantised pose cache for the NPC clip (joints.blood),
     // same path as bench-gpu-crowd.
     let joint_prep = if scene.character is .Some(ch) {
@@ -3791,6 +3925,190 @@ pub fn gpu_play_open(move scene: SceneDraw, display: u64, window: u64,
 // Grass in-play hook (docs/GRASS.md): upload field once
 // per (re)centre, reuse bench pipeline shape at play
 // format/MSAA/depth. Tier 99 or empty field = off.
+// validate-gpu play arm: exact play pipelines/bindgroups
+// (gpu_play_pipelines) on the play surface format
+// Bgra8Unorm with MSAA want=2, one offscreen 64x64 frame
+// drawing shadow/cloud/sky/main/dyn/ui. Any validation
+// error fails -- this is the ship gate that would have
+// caught MSAA2-without-feature and grass writable storage
+// before the R9 did. Returns adapter+msaa label.
+pub fn gpu_validate_play(scene: SceneDraw) -> str
+    needs { bgpu.Gpu, std.Log, std.sys.Env }
+    fails { bgpu.Error } {
+    let instance = bgpu.Instance.from_env()
+    defer instance.close()
+    let adapter = instance.request_adapter()?
+    defer adapter.close()
+    let label = adapter_label(adapter.get_info())
+    let device = adapter.request_device(
+        required_features: gpu_wanted_features(adapter),
+        required_limits: bgpu_types.Limits.downlevel_defaults()
+            .using_resolution(adapter.limits()))?
+    defer device.close()
+    device.keep_errors()
+    let format = bgpu_types.TextureFormat.Bgra8Unorm
+    let flags = adapter.get_texture_format_features(format).flags
+    let depth_flags = adapter.get_texture_format_features(
+        bgpu_types.TextureFormat.Depth32Float).flags
+    let msaa = gpu_msaa_pick(2u64, flags, depth_flags,
+        gpu_has_adapter_specific(adapter))
+    let w: u64 = 64
+    let h: u64 = 64
+    let mesh = gpu_build_mesh(scene)
+    let vertex_buffer = device.create_buffer_init(
+        label: "validate vertices", contents: mesh.vertices,
+        usage: bgpu_types.BufferUsages.VERTEX)
+    let index_buffer = device.create_buffer_init(
+        label: "validate indices", contents: mesh.indices,
+        usage: bgpu_types.BufferUsages.INDEX)
+    let globals = device.create_buffer(
+        size: GLOBALS_STRIDE * 2u64,
+        usage: bgpu_types.BufferUsages.UNIFORM
+            | bgpu_types.BufferUsages.COPY_DST)
+    let cascades = cascade_fit(scene.eye, scene.target,
+        scene.fov_deg, 1.0, scene.lighting.sun_dir,
+        scene.lighting.shadow_far)
+    device.write_buffer(globals, 0u64,
+        globals_bytes(scene, w, h, cascades,
+            mat_identity(), 0.0))
+    device.write_buffer(globals, GLOBALS_STRIDE,
+        globals_bytes(scene, w, h, cascades,
+            mat_identity(), 1.0))
+    let joints = device.create_buffer(
+        size: GPU_MAX_JOINTS * 64u64,
+        usage: bgpu_types.BufferUsages.UNIFORM
+            | bgpu_types.BufferUsages.COPY_DST)
+    device.write_buffer(joints, 0u64, identity_joints_bytes(1u64))
+    let (morph_weights, morph_ranges_buf, morph_entries_buf) =
+        morph_buffers(device, mesh, 2u64)
+    let albedo_view = gpu_albedo_view(device, scene)
+    let eye_tex = device.create_texture(label: "validate eye",
+        size: bgpu_types.Extent3d { width: 4u32, height: 4u32,
+            depth_or_array_layers: 1 },
+        format: bgpu_types.TextureFormat.Rgba8UnormSrgb,
+        usage: bgpu_types.TextureUsages.TEXTURE_BINDING)
+    let sampler = device.create_sampler(label: "validate sampler",
+        mag_filter: .Linear, min_filter: .Linear,
+        mipmap_filter: .Linear,
+        address_mode_u: .Repeat, address_mode_v: .Repeat)
+    let pp = gpu_play_pipelines(device, scene, format, msaa,
+        w, h, 0u64, globals, joints, morph_weights,
+        morph_ranges_buf, morph_entries_buf, albedo_view,
+        eye_tex, sampler)?
+    // Resolve/colour target + one frame through every pass.
+    let target = device.create_texture(label: "validate target",
+        size: bgpu_types.Extent3d { width: w.to_u32(),
+            height: h.to_u32(), depth_or_array_layers: 1 },
+        format: format,
+        usage: bgpu_types.TextureUsages.RENDER_ATTACHMENT)
+    let target_view = device.create_view(target)
+    let encoder = device.create_command_encoder()
+    for cascade_i in 0..CASCADE_COUNT {
+        let spass = encoder.begin_render_pass(
+            color_attachments: [],
+            depth_stencil_attachment: .Some(
+                bgpu.RenderPassDepthStencilAttachment {
+                    view: pp.shadow_layer_views[cascade_i],
+                    depth_ops: .Some(bgpu_types.Operations {
+                        load: .Clear(1.0) }) }))
+        spass.set_pipeline(pp.shadow_pipelines[cascade_i])
+        spass.set_bind_group(0u32, pp.group, [0u32, 0u32, 0u32])
+        spass.set_vertex_buffer(0u32, vertex_buffer)
+        spass.set_index_buffer(index_buffer, .Uint32)
+        if mesh.set_count > 0u64 {
+            spass.draw_indexed(
+                mesh.set_first..mesh.set_first + mesh.set_count)
+        }
+        spass.set_pipeline(pp.dyn_shadow_pipelines[cascade_i])
+        spass.set_vertex_buffer(0u32, pp.dyn_vertices)
+        spass.set_index_buffer(pp.dyn_indices, .Uint32)
+        spass.draw_indexed(0u64..3u64)
+        spass.end(mut encoder)
+    }
+    if !pp.cloud_view.is_empty() {
+        let cpass = encoder.begin_render_pass(
+            color_attachments: [.Some(
+                bgpu.RenderPassColorAttachment {
+                    view: pp.cloud_view[0u64],
+                    ops: bgpu_types.Operations {
+                        load: .Clear(bgpu_types.Color {
+                            r: 0.0, g: 0.0, b: 0.0, a: 0.0 }) } })])
+        cpass.set_pipeline(pp.cloud_pipeline)
+        cpass.set_bind_group(0u32, pp.cloud_group)
+        cpass.draw(0u64..3u64)
+        cpass.end(mut encoder)
+    }
+    let colour = if pp.msaa_view is .Some(view) {
+        bgpu.RenderPassColorAttachment { view: view,
+            resolve_target: .Some(target_view),
+            ops: bgpu_types.Operations {
+                load: .Clear(bgpu_types.Color {
+                    r: 0.0, g: 0.0, b: 0.0, a: 1.0 }),
+                store: .Discard } }
+    } else {
+        bgpu.RenderPassColorAttachment { view: target_view,
+            ops: bgpu_types.Operations {
+                load: .Clear(bgpu_types.Color {
+                    r: 0.0, g: 0.0, b: 0.0, a: 1.0 }) } }
+    }
+    let pass = encoder.begin_render_pass(
+        color_attachments: [.Some(colour)],
+        depth_stencil_attachment: .Some(
+            bgpu.RenderPassDepthStencilAttachment {
+                view: pp.depth_view,
+                depth_ops: .Some(bgpu_types.Operations {
+                    load: .Clear(1.0), store: .Discard }) }))
+    pass.set_bind_group(0u32, pp.group, [0u32, 0u32, 0u32])
+    pass.set_bind_group(1u32, pp.shadow_group)
+    pass.set_bind_group(2u32, pp.lighting_group)
+    pass.set_pipeline(pp.sky_pipeline)
+    pass.draw(0u64..3u64)
+    if !pp.cloud_comp_group.is_empty() {
+        pass.set_pipeline(pp.cloud_comp_pipeline)
+        pass.set_bind_group(0u32, pp.cloud_comp_group[0u64])
+        pass.draw(0u64..3u64)
+        pass.set_bind_group(0u32, pp.group, [0u32, 0u32, 0u32])
+        pass.set_bind_group(1u32, pp.shadow_group)
+        pass.set_bind_group(2u32, pp.lighting_group)
+    }
+    pass.set_pipeline(pp.main_pipeline)
+    pass.set_vertex_buffer(0u32, vertex_buffer)
+    pass.set_index_buffer(index_buffer, .Uint32)
+    if mesh.set_count > 0u64 {
+        pass.draw_indexed(
+            mesh.set_first..mesh.set_first + mesh.set_count)
+    }
+    if mesh.char_count > 0u64 {
+        pass.set_bind_group(0u32, pp.group,
+            [GLOBALS_STRIDE.to_u32(), 0u32,
+             FACE_WEIGHTS_STRIDE.to_u32()])
+        pass.draw_indexed(
+            mesh.char_first..mesh.char_first + mesh.char_count)
+        pass.set_bind_group(0u32, pp.group, [0u32, 0u32, 0u32])
+    }
+    pass.set_pipeline(pp.dyn_pipeline)
+    pass.set_vertex_buffer(0u32, pp.dyn_vertices)
+    pass.set_index_buffer(pp.dyn_indices, .Uint32)
+    pass.draw_indexed(0u64..3u64)
+    pass.set_pipeline(pp.ui_pipeline_tested)
+    pass.set_bind_group(0u32, pp.ui_group, [0u32])
+    pass.set_vertex_buffer(0u32, pp.ui_vertices)
+    pass.set_index_buffer(pp.ui_indices, .Uint32)
+    pass.draw_indexed(0u64..6u64)
+    pass.set_pipeline(pp.ui_pipeline_top)
+    pass.set_bind_group(0u32, pp.ui_group,
+        [UI_UNIFORM_STRIDE.to_u32()])
+    pass.draw_indexed(0u64..6u64)
+    pass.end(mut encoder)
+    let _submitted = device.submit([encoder.finish()])
+    try { let _status = device.poll()? } catch { _e => () }
+    let errors = device.take_errors()
+    if errors.len() > 0u64 {
+        fail errors[0u64].clone()
+    }
+    "${label} msaa=${msaa} format=Bgra8Unorm"
+}
+
 pub fn gpu_play_set_grass(mut g: GpuPlay,
     field: Vec<GrassInstance>, tier: u64)
     needs { bgpu.Gpu, std.Log } {
@@ -3824,24 +4142,19 @@ pub fn gpu_play_set_grass(mut g: GpuPlay,
     let uniform_buffer = g.device.create_buffer(size: 256u64,
         usage: bgpu_types.BufferUsages.UNIFORM
             | bgpu_types.BufferUsages.COPY_DST)
-    let stage_all = bgpu_types.ShaderStages.COMPUTE
-        | bgpu_types.ShaderStages.VERTEX
-        | bgpu_types.ShaderStages.FRAGMENT
     let layout = g.device.create_bind_group_layout(entries: [
         bgpu_types.BindGroupLayoutEntry { binding: 0u32,
-            visibility: stage_all,
+            visibility: bgpu_types.ShaderStages.COMPUTE,
             ty: .Buffer { ty: .Uniform,
                 has_dynamic_offset: false,
                 min_binding_size: .Some(256u64) } },
         bgpu_types.BindGroupLayoutEntry { binding: 1u32,
-            visibility: bgpu_types.ShaderStages.COMPUTE
-                | bgpu_types.ShaderStages.VERTEX,
+            visibility: bgpu_types.ShaderStages.COMPUTE,
             ty: .Buffer { ty: .Storage { read_only: true },
                 has_dynamic_offset: false,
                 min_binding_size: .Some(32u64) } },
         bgpu_types.BindGroupLayoutEntry { binding: 2u32,
-            visibility: bgpu_types.ShaderStages.COMPUTE
-                | bgpu_types.ShaderStages.VERTEX,
+            visibility: bgpu_types.ShaderStages.COMPUTE,
             ty: .Buffer { ty: .Storage { read_only: false },
                 has_dynamic_offset: false,
                 min_binding_size: .Some(4u64) } },
@@ -3874,20 +4187,19 @@ pub fn gpu_play_set_grass(mut g: GpuPlay,
     // bench-grass visible=0). Compute keeps all 4 bindings.
     let render_layout = g.device.create_bind_group_layout(entries: [
         bgpu_types.BindGroupLayoutEntry { binding: 0u32,
-            visibility: stage_all,
+            visibility: bgpu_types.ShaderStages.VERTEX
+                | bgpu_types.ShaderStages.FRAGMENT,
             ty: .Buffer { ty: .Uniform,
                 has_dynamic_offset: false,
                 min_binding_size: .Some(256u64) } },
         bgpu_types.BindGroupLayoutEntry { binding: 1u32,
-            visibility: bgpu_types.ShaderStages.COMPUTE
-                | bgpu_types.ShaderStages.VERTEX,
+            visibility: bgpu_types.ShaderStages.VERTEX,
             ty: .Buffer { ty: .Storage { read_only: true },
                 has_dynamic_offset: false,
                 min_binding_size: .Some(32u64) } },
         bgpu_types.BindGroupLayoutEntry { binding: 2u32,
-            visibility: bgpu_types.ShaderStages.COMPUTE
-                | bgpu_types.ShaderStages.VERTEX,
-            ty: .Buffer { ty: .Storage { read_only: false },
+            visibility: bgpu_types.ShaderStages.VERTEX,
+            ty: .Buffer { ty: .Storage { read_only: true },
                 has_dynamic_offset: false,
                 min_binding_size: .Some(4u64) } },
     ])
@@ -3910,15 +4222,18 @@ pub fn gpu_play_set_grass(mut g: GpuPlay,
     let render_pipe_layout = g.device.create_pipeline_layout(
         bind_group_layouts: [.Some(render_layout)])
     let module = g.device.create_shader_module(
-        source: .Wgsl(GRASS_WGSL))
+        source: .Wgsl(grass_wgsl_compute()))
+    let render_module = g.device.create_shader_module(
+        source: .Wgsl(grass_wgsl_render()))
     let cull = g.device.create_compute_pipeline(
         label: "play grass cull", layout: .Some(pipe_layout),
         module: module, entry_point: "cs_cull")
     let pipe = g.device.create_render_pipeline(
         label: "play grass", layout: .Some(render_pipe_layout),
-        vertex: bgpu.VertexState { module: module,
+        vertex: bgpu.VertexState { module: render_module,
             entry_point: "vs_grass", buffers: [] },
-        fragment: .Some(bgpu.FragmentState { module: module,
+        fragment: .Some(bgpu.FragmentState {
+            module: render_module,
             entry_point: "fs_grass",
             targets: [.Some(bgpu_types.ColorTargetState {
                 format: g.format })] }),
@@ -4740,20 +5055,24 @@ test "gpu and ui shaders validate and write spirv 1.0" {
     let stride = CLUSTER_PER_MAX + 1u64
     assert GPU_SHADER.contains("cluster * $stride")
     // Grass shader validates too (compute+vertex+fragment).
-    let gr = shader_audit(GRASS_WGSL, [
-        (.Compute, "cs_cull"), (.Vertex, "vs_grass"),
-        (.Fragment, "fs_grass")])
+    let gr = shader_audit(grass_wgsl_compute(), [
+        (.Compute, "cs_cull")])
     if gr != "ok" { assert gr == "ok" }
+    let grr = shader_audit(grass_wgsl_render(), [
+        (.Vertex, "vs_grass"), (.Fragment, "fs_grass")])
+    if grr != "ok" { assert grr == "ok" }
+    assert !grass_wgsl_render().contains("read_write")
     // MSAA pick: X4-only depth must not yield 2 (black screen).
     let x4 = bgpu_types.TextureFormatFeatureFlags.MULTISAMPLE_X4
         | bgpu_types.TextureFormatFeatureFlags.MULTISAMPLE_RESOLVE
     let x2 = bgpu_types.TextureFormatFeatureFlags.MULTISAMPLE_X2
         | bgpu_types.TextureFormatFeatureFlags.MULTISAMPLE_RESOLVE
-    assert gpu_msaa_pick(2u64, x4, x4) == 4u32
-    assert gpu_msaa_pick(2u64, x2 | x4, x2 | x4) == 2u32
-    assert gpu_msaa_pick(4u64, x4, x4) == 4u32
-    assert gpu_msaa_pick(2u64, x4, 0u32) == 1u32
-    assert gpu_msaa_pick(1u64, x4, x4) == 1u32
+    assert gpu_msaa_pick(2u64, x4, x4, true) == 4u32
+    assert gpu_msaa_pick(2u64, x2 | x4, x2 | x4, true) == 2u32
+    assert gpu_msaa_pick(2u64, x2 | x4, x2 | x4, false) == 4u32
+    assert gpu_msaa_pick(4u64, x4, x4, false) == 4u32
+    assert gpu_msaa_pick(2u64, x4, 0u32, true) == 1u32
+    assert gpu_msaa_pick(1u64, x4, x4, true) == 1u32
 }
 
 test "globals slot patch and change-only hash" {

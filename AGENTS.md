@@ -34,3 +34,11 @@
   binding Jan 1: binary included in pull, no CI wait). Build
   generic locally, commit binary with the slice; CI is
   check/release only.
+- **No ship without `validate-gpu` green.** Black screens
+  shipped repeatedly because pipelines were first created
+  on the user's R9 (MSAA2 without adapter-specific feature,
+  grass vertex-writable storage, duplicate builtin, bind
+  group theft). `validate-gpu` creates every play/bench
+  pipeline+bindgroup and draws one 64x64 frame per arm
+  (scene/play/grass/cluster) draining error scopes; run it
+  on lavapipe before every push, exit nonzero = do not ship.
