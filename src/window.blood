@@ -149,6 +149,9 @@ pub struct Window {
     code_u: u32
     code_x: u32
     code_t: u32
+    code_alt_l: u32
+    code_alt_r: u32
+    code_tab: u32
     lock_wanted: bool
     gc: u64            // loading-frame GC (0 = none / dummy)
     load_active: bool  // redraw loading frame on Expose
@@ -407,6 +410,9 @@ pub fn window_open_x11(w: u64, h: u64, title: str)
         code_u: X11Lib.keysym_to_keycode(kc, dpy, 0x75u64),
         code_x: X11Lib.keysym_to_keycode(kc, dpy, 0x78u64),
         code_t: X11Lib.keysym_to_keycode(kc, dpy, 0x74u64),
+        code_alt_l: X11Lib.keysym_to_keycode(kc, dpy, 0xffe9u64),
+        code_alt_r: X11Lib.keysym_to_keycode(kc, dpy, 0xffeau64),
+        code_tab: X11Lib.keysym_to_keycode(kc, dpy, 0xff09u64),
         lock_wanted: true,
         gc: X11Lib.create_gc(fp[X_CREATE_GC], dpy, win,
             0u64, 0u64),
@@ -440,6 +446,7 @@ pub fn window_none(w: u64, h: u64) -> Window {
         code_1: 0u32, code_2: 0u32, code_3: 0u32,
         code_4: 0u32, code_5: 0u32, code_r: 0u32,
         code_u: 0u32, code_x: 0u32, code_t: 0u32,
+        code_alt_l: 0u32, code_alt_r: 0u32, code_tab: 0u32,
         lock_wanted: false,
         gc: 0u64, load_active: false, load_frac: 0.0,
         load_label: "",
@@ -781,6 +788,20 @@ pub fn window_poll(mut win: Window, mut input: WinInput)
             if win.lock_wanted && !win.grabbed {
                 window_grab(mut win)
             }
+        } else if kind == 10i32 || kind == 18i32 {
+            // FocusOut / UnmapNotify (alt-tab, minimise): HARD
+            // RULE unlock. lock_wanted=false so FocusIn does
+            // not re-grab; click in window re-locks (play).
+            win.lock_wanted = false
+            window_ungrab(mut win)
+            input.w = false
+            input.a = false
+            input.s = false
+            input.d = false
+            input.shift = false
+            input.space = false
+            input.ctrl = false
+            input.mouse_down = false
         } else if kind == 12i32 { // Expose
             if win.load_active {
                 let frac = win.load_frac
@@ -862,6 +883,16 @@ pub fn window_poll(mut win: Window, mut input: WinInput)
         keymap_down(keys, win.code_x))
     latch_into(mut win, mut input, 18u64,
         keymap_down(keys, win.code_t))
+    // Alt+Tab hard unlock fallback: under XWayland grab the
+    // FocusOut may never arrive; the keymap still shows the
+    // chord. Unlock before WM switch completes.
+    if win.grabbed
+        && (keymap_down(keys, win.code_alt_l)
+            || keymap_down(keys, win.code_alt_r))
+        && keymap_down(keys, win.code_tab) {
+        win.lock_wanted = false
+        window_ungrab(mut win)
+    }
     win.prev_keys = keys
     let _ = X11Lib.flush(win.fp[X_FLUSH], win.dpy)
 }

@@ -452,6 +452,23 @@ pub fn anim_rig_new(model: GltfModel) -> AnimRig {
     let height = max_y - min_y
     if height < 0.1 { return rig }
     rig.height = height
+    // Eye joints (GNM) sit above the head joint as a symmetric
+    // leaf pair; highest-joint=head then rotates one eye out
+    // of the skull (user Jan 2). Symmetric sibling near the
+    // top => head is their parent.
+    if rig.parent[head] >= 0i64 {
+        for j in model.skin_joints {
+            if j >= n || j == head { continue }
+            if rig.parent[j] != rig.parent[head] { continue }
+            if (rig.rest_pos[j].y - max_y).abs()
+                > height * 0.02 { continue }
+            if rig.rest_pos[j].x * rig.rest_pos[head].x
+                < 0.0 {
+                head = rig.parent[head].to_u64()
+                break
+            }
+        }
+    }
     rig.head = head
     // Feet: lowest skin joint, then lowest on the other side
     // of the lateral (X) centre with real separation. Origin
@@ -611,6 +628,28 @@ pub fn anim_rig_new(model: GltfModel) -> AnimRig {
     for side in 0..2u64 {
         let hand = rig.head
         let best_lat: f64 = height * 0.08
+        // Prefer a branching joint (hand with finger children)
+        // over the fingertip: fingertip-as-hand makes elbow
+        // the wrist and stretches the arm chain (GNM Jan 2).
+        let branch_hand = rig.head
+        let branch_lat: f64 = height * 0.08
+        for j in model.skin_joints {
+            if j >= n { continue }
+            let kids: u64 = 0
+            for k in model.skin_joints {
+                if k < n && rig.parent[k] == j.to_i64() {
+                    kids = kids + 1u64
+                }
+            }
+            if kids < 3u64 { continue }
+            let lat = rig.rest_pos[j].x - centre_x
+            let signed = if side == 0u64 { lat } else { -lat }
+            if signed > branch_lat
+                && rig.rest_pos[j].y > min_y + height * 0.35 {
+                branch_lat = signed
+                branch_hand = j
+            }
+        }
         for j in model.skin_joints {
             if j >= n || j == rig.head || j == rig.neck {
                 continue
@@ -630,6 +669,7 @@ pub fn anim_rig_new(model: GltfModel) -> AnimRig {
                 hand = j
             }
         }
+        if branch_hand != rig.head { hand = branch_hand }
         if hand == rig.head { continue }
         // Chain hand -> branch root (parent on spine/head
         // chain stops the walk).
