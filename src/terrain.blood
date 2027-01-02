@@ -612,16 +612,50 @@ pub fn terrain_tris(doc: StampDoc, tile: TerrainTile, eye: V3,
         }
         gz = gz + stride
     }
-    // Water plane.
+    // Water: segmented grid (was 2 giant tris -- shoreline
+    // z-fight/jitter from sky, vertex colour constant).
+    // Colour encodes mode: r=9 sentinel (gpu set_tri_mode 9),
+    // g = depth below surface at that vertex (m, clamped
+    // 0..4) for shoreline foam/dither fade in shader.
+    // +0.02 m lift: polygon-offset equivalent so the plane
+    // wins depth vs terrain at grazing/sky angles without
+    // visible float at shore (foam band covers the seam).
     if doc.water > -900.0 {
         let half = doc.size * 0.5
-        let wc = col(0.08, 0.30, 0.55)
-        tris.push(Tri { a: v3(-half, doc.water, -half),
-            b: v3(half, doc.water, half), c: v3(half, doc.water, -half),
-            ca: wc, cb: wc, cc: wc })
-        tris.push(Tri { a: v3(-half, doc.water, -half),
-            b: v3(-half, doc.water, half), c: v3(half, doc.water, half),
-            ca: wc, cb: wc, cc: wc })
+        let seg: u64 = 96
+        let wy = doc.water + 0.02
+        for iz in 0..seg {
+            for ix in 0..seg {
+                let x0 = -half + doc.size * ix.to_f64()
+                    / seg.to_f64()
+                let x1 = -half + doc.size * (ix + 1u64).to_f64()
+                    / seg.to_f64()
+                let z0 = -half + doc.size * iz.to_f64()
+                    / seg.to_f64()
+                let z1 = -half + doc.size * (iz + 1u64).to_f64()
+                    / seg.to_f64()
+                let d00 = clampf(doc.water
+                    - tile_sample(tile, x0, z0), 0.0, 4.0)
+                let d10 = clampf(doc.water
+                    - tile_sample(tile, x1, z0), 0.0, 4.0)
+                let d01 = clampf(doc.water
+                    - tile_sample(tile, x0, z1), 0.0, 4.0)
+                let d11 = clampf(doc.water
+                    - tile_sample(tile, x1, z1), 0.0, 4.0)
+                if d00 <= 0.0 && d10 <= 0.0 && d01 <= 0.0
+                    && d11 <= 0.0 { continue }
+                let c00 = col(9.0, d00, 0.0)
+                let c10 = col(9.0, d10, 0.0)
+                let c01 = col(9.0, d01, 0.0)
+                let c11 = col(9.0, d11, 0.0)
+                tris.push(Tri { a: v3(x0, wy, z0),
+                    b: v3(x1, wy, z1), c: v3(x1, wy, z0),
+                    ca: c00, cb: c11, cc: c10 })
+                tris.push(Tri { a: v3(x0, wy, z0),
+                    b: v3(x0, wy, z1), c: v3(x1, wy, z1),
+                    ca: c00, cb: c01, cc: c11 })
+            }
+        }
     }
     // Scatter: deterministic pines on forest/grass, off road/water.
     let trees: u64 = 0

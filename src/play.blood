@@ -303,7 +303,7 @@ pub fn play_scene(doc: StampDoc, tile: TerrainTile,
             .Some(character_draw(move model, 0.5, 0.0))
         } else { .None },
         hair: Vec.new<Tri>(),
-        outfit: 0u64,
+        outfit: 0u64, water_y: doc.water,
         lighting: lighting_at_hour(10.2,
             Vec.new<Light>(), 140.0),
     }
@@ -665,6 +665,11 @@ pub fn play_controller_step(mut player: Player,
     if input.toggle_view {
         player.third_person = !player.third_person
     }
+    if input.toggle_fly {
+        player.fly = !player.fly
+        player.vy = 0.0
+        player.grounded = false
+    }
     player.speed_now = 0.0
     let c = pawns.pawns[controlled].clone()
     if c.kind == PAWN_VEHICLE {
@@ -695,6 +700,7 @@ pub fn play_controller_step(mut player: Player,
         step_input.mouse_dx = 0.0
         step_input.mouse_dy = 0.0
         step_input.toggle_view = false
+        step_input.toggle_fly = false
         play_step_boxes(mut proxy, step_input, tile, boxes)
         let p2 = pawns.pawns[controlled].clone()
         p2.pos = v3(proxy.x, proxy.y, proxy.z)
@@ -2387,12 +2393,8 @@ pub fn play_loop(doc: StampDoc, tile: TerrainTile, w: u64,
         prof_begin(mut prof, ZONE_SIM)
         let steps = sim_advance(mut sim, dt)
         for _i in 0..steps {
-            let step_input = input
-            if _i > 0u64 {
-                step_input.mouse_dx = 0.0
-                step_input.mouse_dy = 0.0
-                step_input.toggle_view = false
-            }
+            let step_input = win_input_step_input(input,
+                _i == 0u64)
             play_controller_step(mut player, mut pawns,
                 mut world, step_input, tile, boxes)
             let _ = phys_step(mut phys)
@@ -2451,6 +2453,7 @@ pub fn play_loop(doc: StampDoc, tile: TerrainTile, w: u64,
                 mut pawns, mut world, tile)
             if fx_log != "" { out(fx_log)? }
         }
+        win_input_after_steps(mut input, steps)
         prof_end(mut prof, ZONE_SIM)
         let sim_ms = (std.perf.now_ns() - sim_t0).to_f64()
             / 1000000.0
@@ -2653,7 +2656,6 @@ pub fn play_loop(doc: StampDoc, tile: TerrainTile, w: u64,
             win.lock_wanted = true
             window_grab(mut win)
         }
-        input.toggle_view = false
         if input.cycle_outfit {
             gpu.scene.outfit = (gpu.scene.outfit + 1u64) % 3u64
             input.cycle_outfit = false

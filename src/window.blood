@@ -599,6 +599,31 @@ pub fn action_latch(held: u64, idx: u64, down: bool)
     }
     (held & ~bit, false)
 }
+// Tick-consumed toggles (V view, G fly) are pending edges,
+// not per-frame flags: a frame can run 0 sim steps (tap lost
+// if cleared at frame end -- V intermittent at ~15 ms frames
+// vs 16.7 ms tick) or 2+ steps (double-flip if never
+// cleared -- G stuck flipping every tick). Rule: first step
+// of a frame sees the edge, later steps do not, and the
+// pending flag clears only once a step actually ran.
+pub fn win_input_step_input(input: WinInput, first: bool)
+    -> WinInput {
+    let step = input
+    if !first {
+        step.mouse_dx = 0.0
+        step.mouse_dy = 0.0
+        step.toggle_view = false
+        step.toggle_fly = false
+    }
+    step
+}
+pub fn win_input_after_steps(mut input: WinInput, steps: u64) {
+    if steps > 0u64 {
+        input.toggle_view = false
+        input.toggle_fly = false
+    }
+}
+
 fn latch_into(mut win: Window, mut input: WinInput,
     idx: u64, down: bool) {
     let (held, fired) = action_latch(win.action_held, idx, down)
@@ -845,6 +870,33 @@ test "action latch catches sub-frame tap, debounces repeat" {
     assert f5
     let (_h6, f6) = action_latch(h5, 7u64, true)
     assert !f6
+}
+
+test "toggle edges survive zero-step frames, fire once" {
+    // Simulate frames: tap V+G, frame runs 0 steps (pending
+    // survives), next frame 2 steps (first fires, second
+    // does not), then cleared. Repeat tap fires again --
+    // fly on then off, view toggles each tap.
+    let input = win_input_new()
+    input.toggle_view = true
+    input.toggle_fly = true
+    win_input_after_steps(mut input, 0u64)
+    assert input.toggle_view && input.toggle_fly
+    let s0 = win_input_step_input(input, true)
+    assert s0.toggle_view && s0.toggle_fly
+    let s1 = win_input_step_input(input, false)
+    assert !s1.toggle_view && !s1.toggle_fly
+    win_input_after_steps(mut input, 2u64)
+    assert !input.toggle_view && !input.toggle_fly
+    // Second tap (fly off / view back): same path fires.
+    input.toggle_view = true
+    input.toggle_fly = true
+    win_input_after_steps(mut input, 0u64)
+    win_input_after_steps(mut input, 0u64)
+    let s2 = win_input_step_input(input, true)
+    assert s2.toggle_view && s2.toggle_fly
+    win_input_after_steps(mut input, 1u64)
+    assert !input.toggle_view && !input.toggle_fly
 }
 
 test "loading layout clamps, fills monotonic, stays in window" {

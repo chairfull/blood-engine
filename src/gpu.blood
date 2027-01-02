@@ -146,7 +146,7 @@ fn pbr_set() -> Vec<f64> { [0.0, 0.92, 0.0, 0.0] }
 fn set_tri_mode(t: Tri) -> f64 {
     let m = std.num.max(t.ca.r,
         std.num.max(t.ca.g, t.ca.b))
-    if m > 1.05 { 2.0 } else { 8.0 }
+    if t.ca.r > 8.5 { 9.0 } else if m > 1.05 { 2.0 } else { 8.0 }
 }
 
 struct GpuMesh {
@@ -712,7 +712,7 @@ fn globals_bytes_eye(scene: SceneDraw, w: u64, h: u64,
     gpu_push_f32(mut out, eye.x)
     gpu_push_f32(mut out, eye.y)
     gpu_push_f32(mut out, eye.z)
-    gpu_push_f32(mut out, 1.0)
+    gpu_push_f32(mut out, scene.water_y) // cam_pos.w
     push_col4(mut out, scene.sky_top, 1.0)
     push_col4(mut out, scene.sky_horizon, 1.0)
     let light = scene.lighting
@@ -862,10 +862,15 @@ fn cluster_key(eye: V3, target: V3, w: u64, h: u64,
     lights_sig: u64) -> u64 {
     let hash: u64 = (lights_sig ^ (w * 1000003u64 + h))
         % 2147483647u64
-    for q in [(eye.x * 4.0).to_i64(), (eye.y * 4.0).to_i64(),
-        (eye.z * 4.0).to_i64(), (target.x * 4.0).to_i64(),
-        (target.y * 4.0).to_i64(),
-        (target.z * 4.0).to_i64()] {
+    // 1 m eye cells + 2 m target cells: cluster lists are
+    // coarse froxels, 0.25 m keying re-uploaded 248 KB/frame
+    // while walking (R9 lights=64). Lists stay valid: a
+    // cluster may hold a light whose sphere no longer
+    // overlaps -- attenuation zeroes it in shader.
+    for q in [(eye.x).to_i64(), (eye.y).to_i64(),
+        (eye.z).to_i64(), (target.x * 0.5).to_i64(),
+        (target.y * 0.5).to_i64(),
+        (target.z * 0.5).to_i64()] {
         let u = if q < 0i64 { (-q).to_u64() * 2u64 + 1u64 }
             else { q.to_u64() * 2u64 }
         hash = (hash ^ (u % 2147483647u64)) * 1000003u64
@@ -1932,7 +1937,23 @@ fn fs_sky(v: SkyOut) -> @location(0) vec4<f32> {
     let star = step(0.9985, sky_hash(cell))
         * (1.0 - day) * smoothstep(0.02, 0.25, dir.y);
     c += vec3<f32>(0.8, 0.85, 1.0) * star * 0.7;
-    return vec4<f32>(tonemap(c), 1.0);
+    // Underwater looking up: Snell window -- bright disc
+    // overhead, deep teal elsewhere, smooth (no super-fine
+    // gradient banding: IGN dither +-1/255 breaks steps).
+    if (g.cam_pos.y < g.cam_pos.w) {
+        let up_dot = clamp(dir.y, -1.0, 1.0);
+        let snell = smoothstep(0.35, 0.85, up_dot);
+        let deep = vec3<f32>(0.015, 0.10, 0.16);
+        let window_c = mix(g.sky_horizon.rgb,
+            g.sky_top.rgb, 0.4) * 1.1;
+        c = mix(deep, window_c, snell);
+        c += g.sun_color.rgb
+            * pow(clamp(sun_dot, 0.0, 1.0), 60.0) * 0.6;
+    }
+    let dith = (fract(sin(dot(v.clip.xy,
+        vec2<f32>(12.9898, 78.233))) * 43758.5453) - 0.5)
+        / 255.0;
+    return vec4<f32>(tonemap(c) + vec3<f32>(dith), 1.0);
 }
 
 fn cascade_vp(layer: i32) -> mat4x4<f32> {
@@ -2423,6 +2444,34 @@ fn fs_main(v: VertexOut) -> @location(0) vec4<f32> {
         return vec4<f32>(
             tonemap(hair_shade(v, view, v.clip.xy)), 1.0);
     }
+    if (v.col.a > 8.5) {
+        // Water: v.col.g = depth below surface (m).
+        // Fresnel sky reflection at grazing, deep colour
+        // looking down, foam + dithered fade at shoreline
+        // (depth->0) so the edge does not z-fight/jitter.
+        let depth = v.col.g;
+        let ign = fract(sin(dot(v.clip.xy,
+            vec2<f32>(12.9898, 78.233))) * 43758.5453);
+        if (depth < 0.03 + ign * 0.05) { discard; }
+        let fres = pow(1.0 - clamp(view.y, 0.0, 1.0), 3.0);
+        let deep_c = vec3<f32>(0.02, 0.16, 0.30);
+        let shallow_c = vec3<f32>(0.10, 0.38, 0.48);
+        var wc = mix(shallow_c, deep_c,
+            clamp(depth / 2.5, 0.0, 1.0));
+        wc = mix(wc, g.sky_horizon.rgb * 0.9,
+            0.15 + 0.65 * fres);
+        let foam = smoothstep(0.22, 0.04, depth)
+            * (0.55 + 0.45 * ign);
+        wc = mix(wc, vec3<f32>(0.85, 0.90, 0.92), foam * 0.7);
+        // Underwater: surface from below is bright mirror.
+        if (g.cam_pos.y < g.cam_pos.w) {
+            wc = mix(vec3<f32>(0.05, 0.25, 0.35),
+                g.sky_horizon.rgb, 0.35 + 0.5 * fres);
+        }
+        let dith = (ign - 0.5) / 255.0;
+        return vec4<f32>(tonemap(wc * mix(0.25, 1.0,
+            g.params.z)) + vec3<f32>(dith), 1.0);
+    }
     if (v.col.a > 7.5) {
         // Lit set: baked colour modulated by day/night +
         // cascade shadow, plus clustered light pools.
@@ -2603,7 +2652,7 @@ test "gpu mesh builder ranges add up" {
         ground_centre: v3(0.0, 0.0, 0.0),
         character: .None,
         hair: Vec.new<Tri>(),
-        outfit: 0u64,
+        outfit: 0u64, water_y: -1000.0,
         lighting: lighting_default(),
     }
     let mesh = gpu_build_mesh(scene)
@@ -2955,6 +3004,7 @@ pub linear struct GpuPlay {
     frame_no: u64
     lights_sig: u64
     cluster_key: u64
+    cluster_last: Vec<u8>
     pub shadow_redraws: u64
     pub shadow_skips: u64
     pub light_assign_ms: f64
@@ -3926,6 +3976,7 @@ pub fn gpu_play_open(move scene: SceneDraw, display: u64, window: u64,
         lights_buf: lights_buf, cluster_buf: cluster_buf,
         shadow_cache: shadow_cache_new(), frame_no: 0u64,
         lights_sig: 0u64, cluster_key: 0u64,
+        cluster_last: Vec.new<u8>(),
         shadow_redraws: 0u64, shadow_skips: 0u64,
         light_assign_ms: 0.0,
         joints_last: Vec.new<u64>(),
@@ -4457,10 +4508,35 @@ pub fn gpu_play_frame(mut g: GpuPlay, eye: V3, target: V3,
             eye, target, g.scene.fov_deg,
             g.w.to_f64() / g.h.to_f64())
         let cluster_b = cluster_bytes(assign)
-        g.bytes_uploaded = g.bytes_uploaded + cluster_b.len()
-        g.bytes_lights = g.bytes_lights + cluster_b.len()
-        g.write_calls = g.write_calls + 1u64
-        g.device.write_buffer(g.cluster_buf, 0u64, cluster_b)
+        // Dirty-range upload: per-cluster compare vs last
+        // bytes, write contiguous dirty runs only. Walking
+        // changes few froxel lists; full buffer was 451 KB.
+        let stride = (CLUSTER_PER_MAX + 1u64) * 4u64
+        let run_start = cluster_b.len()
+        for ci in 0..cluster_count() + 1u64 {
+            let dirty = ci < cluster_count()
+                && (g.cluster_last.len() != cluster_b.len()
+                || gpu_bytes_hash(cluster_b[ci * stride
+                    ..(ci + 1u64) * stride])
+                    != gpu_bytes_hash(g.cluster_last[ci * stride
+                    ..(ci + 1u64) * stride]))
+            if dirty && run_start == cluster_b.len() {
+                run_start = ci * stride
+            }
+            if !dirty && run_start != cluster_b.len() {
+                let run_end = ci * stride
+                g.bytes_uploaded = g.bytes_uploaded
+                    + (run_end - run_start)
+                g.bytes_lights = g.bytes_lights
+                    + (run_end - run_start)
+                g.write_calls = g.write_calls + 1u64
+                g.device.write_buffer(g.cluster_buf,
+                    run_start,
+                    cluster_b[run_start..run_end].to_vec())
+                run_start = cluster_b.len()
+            }
+        }
+        g.cluster_last = cluster_b
         g.light_assign_ms = (std.perf.now_ns() - t_assign)
             .to_f64() / 1000000.0
         g.cluster_key = ckey
@@ -5282,7 +5358,7 @@ test "globals slot patch and change-only hash" {
         ground_radius: 6.0,
         ground_centre: v3(0.0, 0.0, 0.0),
         character: .None, hair: Vec.new<Tri>(),
-        outfit: 0u64, lighting: lighting_default(),
+        outfit: 0u64, water_y: -1000.0, lighting: lighting_default(),
     }
     let cascades = cascade_fit(scene.eye, scene.target,
         scene.fov_deg, 16.0 / 9.0,

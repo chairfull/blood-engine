@@ -109,7 +109,7 @@ pub fn froxel_integrate_column(samples: Vec<(Col, f64)>,
 // camera motion is handled by reprojection validity in
 // the shader; this is the steady-state accumulation.
 pub fn froxel_temporal_blend(tier: u64) -> f64 {
-    if tier == 1u64 { 0.85 } else { 0.80 }
+    if tier == 1u64 { 0.90 } else { 0.87 }
 }
 
 // ---- WGSL ----------------------------------------------------
@@ -283,8 +283,8 @@ fn cs_inject(@builtin(global_invocation_id) gid: vec3<u32>) {
     // so temporal accumulation resolves slice banding.
     let jit = fract(fu.cam_pos.w * 0.618034);
     let uv = vec2<f32>(
-        (f32(x) + 0.5 + (jit - 0.5) * 0.5) / fu.grid.x,
-        (f32(y) + 0.5 + (fract(jit * 7.0) - 0.5) * 0.5)
+        (f32(x) + 0.5 + (jit - 0.5) * 0.15) / fu.grid.x,
+        (f32(y) + 0.5 + (fract(jit * 7.0) - 0.5) * 0.15)
             / fu.grid.y);
     let view_z = froxel_slice_depth(f32(z_i));
     let world = froxel_world(uv, view_z);
@@ -522,8 +522,8 @@ fn fs_bloom_bright(v: BloomOut) -> @location(0) vec4<f32> {
     let c = textureSample(src_tex, src_samp, v.uv).rgb;
     let l = dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
     // Soft threshold: emissive/lamp cores near LDR white
-    // bloom, lit diffuse below 0.72 does not.
-    let k = smoothstep(0.72, 1.0, l);
+    // bloom, lit diffuse below 0.82 does not.
+    let k = smoothstep(0.82, 1.0, l);
     return vec4<f32>(c * k, 1.0);
 }
 @fragment
@@ -611,9 +611,9 @@ pub fn froxel_uniform_bytes(tier: u64, cam: FroxelCam,
         gpu_push_f32(mut out, cascades[i].split_far)
     }
     gpu_push_f32(mut out, 0.0)
-    let bloom_strength = if tier == 1u64 { 0.55 }
-        else { 0.45 }
-    for v in [w.to_f64(), h.to_f64(), bloom_strength, 0.72] {
+    let bloom_strength = if tier == 1u64 { 0.28 }
+        else { 0.22 }
+    for v in [w.to_f64(), h.to_f64(), bloom_strength, 0.82] {
         gpu_push_f32(mut out, v)
     }
     while out.len() < FROXEL_UNIFORM_BYTES {

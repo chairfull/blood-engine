@@ -123,7 +123,8 @@ pub struct WlShared {
     keymap_fd: i32
     // Input accumulation.
     held: u64          // WL_HELD_* bits
-    action_edges: u64  // action_latch indices 0..8, pending
+    action_edges: u64  // action_latch indices 0..9, pending
+    action_held: u64   // action keys currently down (debounce)
     mouse_dx: f64
     mouse_dy: f64
     mouse_x: f64
@@ -146,7 +147,8 @@ pub fn wl_shared_new() -> WlShared {
         con_ver: 0u32, ping_serial: 0u32, ping_pending: false,
         ack_serial: 0u32, ack_pending: false, seat_caps: 0u32,
         seat_caps_pending: false, keymap_fd: -1i32, held: 0u64,
-        action_edges: 0u64, mouse_dx: 0.0, mouse_dy: 0.0,
+        action_edges: 0u64, action_held: 0u64,
+        mouse_dx: 0.0, mouse_dy: 0.0,
         mouse_x: 0.0, mouse_y: 0.0, mouse_down: false,
         click: false, pointer_serial: 0u32, conf_w: 0u64,
         conf_h: 0u64, closed: false, locked: false,
@@ -191,10 +193,19 @@ pub fn wl_apply_key(mut s: WlShared, code: u32, down: bool) {
         if down { s.held = s.held | (1u64 << bit.to_u32()) }
         else { s.held = s.held & ~(1u64 << bit.to_u32()) }
     }
-    if down {
-        let ai = wl_action_index(code)
-        if ai != 99u64 {
-            s.action_edges = s.action_edges | (1u64 << ai.to_u32())
+    let ai = wl_action_index(code)
+    if ai != 99u64 {
+        // Autorepeat sends repeated key-down events: latch
+        // only the first until release (X11 action_latch
+        // parity; repeats flipped V/G multiple times).
+        let bit = 1u64 << ai.to_u32()
+        if down {
+            if s.action_held & bit == 0u64 {
+                s.action_edges = s.action_edges | bit
+            }
+            s.action_held = s.action_held | bit
+        } else {
+            s.action_held = s.action_held & ~bit
         }
     }
 }
@@ -1231,6 +1242,19 @@ test "wayland evdev key mapping + fixed point" {
     let edges = s.action_edges
     wl_apply_key(mut s, 47u32, false)
     assert s.action_edges == edges
+    // Autorepeat: repeated G down queues one edge total;
+    // after release a fresh tap queues again (fly off).
+    let g = wl_shared_new()
+    wl_apply_key(mut g, 34u32, true)
+    wl_apply_key(mut g, 34u32, true)
+    wl_apply_key(mut g, 34u32, true)
+    assert g.action_edges == 512u64
+    g.action_edges = 0u64
+    wl_apply_key(mut g, 34u32, true)
+    assert g.action_edges == 0u64
+    wl_apply_key(mut g, 34u32, false)
+    wl_apply_key(mut g, 34u32, true)
+    assert g.action_edges == 512u64
 }
 
 test "wayland registry globals recorded, others ignored" {

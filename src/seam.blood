@@ -53,6 +53,7 @@ pub struct SceneDraw {
     // after the character; they do not cast shadows yet.
     hair: Vec<Tri>
     outfit: u64 // active outfit0/1/2 material slot
+    water_y: f64 // water plane height, -1000 = none
     // Sun/sky/ambient/clustered lights/shadow range
     // (lighting.blood, docs/LIGHTING.md). sky_top/horizon
     // above mirror lighting's sky unless a scene overrides
@@ -204,7 +205,7 @@ pub fn studio_scene(move model: GltfModel, yaw: f64, mode: u64, t: f64,
         ground_centre: v3(0.0, 0.0, 0.0),
         character: .Some(ch),
         hair: hair,
-        outfit: 0u64,
+        outfit: 0u64, water_y: -1000.0,
         lighting: lighting_default(),
     }
 }
@@ -225,7 +226,7 @@ pub fn plaza_scene(move model: GltfModel, t: f64) -> SceneDraw {
         ground_centre: v3(0.0, 0.0, 0.0),
         character: .Some(character_draw(move model, t, 2.75)),
         hair: Vec.new<Tri>(),
-        outfit: 0u64,
+        outfit: 0u64, water_y: -1000.0,
         lighting: lighting_default(),
     }
 }

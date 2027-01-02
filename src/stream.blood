@@ -1228,7 +1228,7 @@ pub fn stream_play_loop(doc: StampDoc, w: u64, h: u64,
             .Some(character_draw(move model, 0.5, 0.0))
         } else { .None },
         hair: Vec.new<Tri>(),
-        outfit: 0u64,
+        outfit: 0u64, water_y: doc.water,
         lighting: lighting_at_hour(10.2,
             Vec.new<Light>(), 140.0),
     }
@@ -1320,18 +1320,15 @@ pub fn stream_play_loop(doc: StampDoc, w: u64, h: u64,
         }
         let steps = sim_advance(mut sim, dt)
         for _i in 0..steps {
-            let step_input = input
-            if _i > 0u64 {
-                step_input.mouse_dx = 0.0
-                step_input.mouse_dy = 0.0
-                step_input.toggle_view = false
-            }
+            let step_input = win_input_step_input(input,
+                _i == 0u64)
             let crossed = stream_step(mut world, mut player,
                 step_input)
             if crossed {
                 out("portal crossed reg=${world.reg} pos=(${player.x},${player.z})\n")?
             }
         }
+        win_input_after_steps(mut input, steps)
         if steps == 0u64 {
             // Residency still amortises between sim ticks.
             stream_update(mut world, player.x, player.z)
@@ -1433,7 +1430,6 @@ pub fn stream_play_loop(doc: StampDoc, w: u64, h: u64,
         let dyn_n_all = dyn.len()
         gpu_play_frame(mut gpu, eye, target, placed, instances,
             dyn, dyn_n_all, stream_grass_actors(player))
-        input.toggle_view = false
         frames = frames + 1u64
         let frame_ms = (std.perf.now_ns() - frame_t0).to_f64()
             / 1000000.0
