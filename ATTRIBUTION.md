@@ -54,3 +54,5 @@
 
 Copied code is marked at the copy site with source + licence.
 Techniques are credited in docs/CANNIBALISE.md.
+
+GNM parametric human model, Google, Apache-2.0. https://github.com/google/GNM
