@@ -464,6 +464,7 @@ pub struct GrassBench {
     pub wait_ms: f64
     pub setup_ms: f64
     pub place_ms: f64
+    pub gpu_error: str
 }
 
 fn grass_uniform_bytes(view_proj: Mat4, eye: V3, time: f64,
@@ -591,8 +592,46 @@ pub fn grass_bench_gpu(tile: TerrainTile, centre: V3,
                 buffer: args_buffer,
                 size: .Some(16u64) }) },
     ])
+    // Render group excludes args binding 3: storage-bound +
+    // indirect draw of same buffer in one render pass is a
+    // usage conflict (visible=0, frame 0.013 ms on R9).
+    let render_layout = device.create_bind_group_layout(entries: [
+        bgpu_types.BindGroupLayoutEntry { binding: 0u32,
+            visibility: stage_all,
+            ty: .Buffer { ty: .Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: .Some(256u64) } },
+        bgpu_types.BindGroupLayoutEntry { binding: 1u32,
+            visibility: bgpu_types.ShaderStages.COMPUTE
+                | bgpu_types.ShaderStages.VERTEX,
+            ty: .Buffer { ty: .Storage { read_only: true },
+                has_dynamic_offset: false,
+                min_binding_size: .Some(32u64) } },
+        bgpu_types.BindGroupLayoutEntry { binding: 2u32,
+            visibility: bgpu_types.ShaderStages.COMPUTE
+                | bgpu_types.ShaderStages.VERTEX,
+            ty: .Buffer { ty: .Storage { read_only: false },
+                has_dynamic_offset: false,
+                min_binding_size: .Some(4u64) } },
+    ])
+    let render_group = device.create_bind_group(
+        layout: render_layout,
+        entries: [
+        bgpu.BindGroupEntry { binding: 0u32,
+            resource: .Buffer(bgpu.BufferBinding {
+                buffer: uniform_buffer,
+                size: .Some(256u64) }) },
+        bgpu.BindGroupEntry { binding: 1u32,
+            resource: .Buffer(bgpu.BufferBinding {
+                buffer: inst_buffer, size: .None }) },
+        bgpu.BindGroupEntry { binding: 2u32,
+            resource: .Buffer(bgpu.BufferBinding {
+                buffer: visible_buffer, size: .None }) },
+    ])
     let pipe_layout = device.create_pipeline_layout(
         bind_group_layouts: [.Some(layout)])
+    let render_pipe_layout = device.create_pipeline_layout(
+        bind_group_layouts: [.Some(render_layout)])
     let module = device.create_shader_module(
         source: .Wgsl(GRASS_WGSL))
     let compilation = device.get_compilation_info(module)
@@ -606,7 +645,7 @@ pub fn grass_bench_gpu(tile: TerrainTile, centre: V3,
         label: "grass cull", layout: .Some(pipe_layout),
         module: module, entry_point: "cs_cull")
     let render_pipeline = device.create_render_pipeline(
-        label: "grass main", layout: .Some(pipe_layout),
+        label: "grass main", layout: .Some(render_pipe_layout),
         vertex: bgpu.VertexState { module: module,
             entry_point: "vs_grass", buffers: [] },
         fragment: .Some(bgpu.FragmentState { module: module,
@@ -661,7 +700,7 @@ pub fn grass_bench_gpu(tile: TerrainTile, centre: V3,
                         bgpu_types.Operations {
                             load: .Clear(1.0) }) }))
         pass.set_pipeline(render_pipeline)
-        pass.set_bind_group(0u32, group)
+        pass.set_bind_group(0u32, render_group)
         pass.draw_indirect(args_buffer, 0u64)
         pass.end(mut encoder)
         let _submitted = device.submit([encoder.finish()])
@@ -679,6 +718,10 @@ pub fn grass_bench_gpu(tile: TerrainTile, centre: V3,
                 / 1000000.0
         }
     }
+    let gpu_error = ""
+    for e in device.take_errors() {
+        if gpu_error == "" { gpu_error = e.message.clone() }
+    }
     let raw = device.download_buffer(args_buffer, 0u64,
         .Some(16u64))?
     let visible = cluster_gpu_read_u32(raw, 4u64)
@@ -692,6 +735,7 @@ pub fn grass_bench_gpu(tile: TerrainTile, centre: V3,
         wait_ms: wait_total / timed.to_f64(),
         setup_ms: setup_ms,
         place_ms: place_ms,
+        gpu_error: gpu_error,
     }
 }
 

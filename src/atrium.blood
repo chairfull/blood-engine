@@ -899,10 +899,10 @@ pub fn main() fails { std.sys.IoError } {
                             instances: 0u64, visible: 0u64,
                             tris: 0u64, frame_ms: 0.0,
                             encode_ms: 0.0, wait_ms: 0.0,
-                            setup_ms: 0.0, place_ms: 0.0 }
+                            setup_ms: 0.0, place_ms: 0.0, gpu_error: "" }
                     }
                 }
-                out("bench-grass tier=${grass_tier_label(tier)} 1920x1080 adapter=\"${result.adapter}\" instances=${result.instances} visible=${result.visible} tris=${result.tris} place ${result.place_ms} ms setup ${result.setup_ms} ms frame-mean ${result.frame_ms} ms (encode ${result.encode_ms} + wait ${result.wait_ms}) budget-med<=1.5ms-r9\n")?
+                out("bench-grass tier=${grass_tier_label(tier)} 1920x1080 adapter=\"${result.adapter}\" instances=${result.instances} visible=${result.visible} tris=${result.tris} place ${result.place_ms} ms setup ${result.setup_ms} ms frame-mean ${result.frame_ms} ms (encode ${result.encode_ms} + wait ${result.wait_ms}) budget-med<=1.5ms-r9 gpu-error=\"${result.gpu_error}\"\n")?
             }
         } else if verb == "replay" {
             // replay [script|-] [doc]  default: built-in script

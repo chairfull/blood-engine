@@ -3013,6 +3013,7 @@ pub linear struct GpuPlay {
     // Set/recentred via gpu_play_set_grass; compute cull
     // + one indirect draw inside the main pass.
     grass_group: Vec<bgpu.BindGroup>
+    grass_render_group: Vec<bgpu.BindGroup>
     grass_uniform: Vec<bgpu.Buffer>
     grass_args: Vec<bgpu.Buffer>
     grass_cull: Vec<bgpu.ComputePipeline>
@@ -3020,6 +3021,7 @@ pub linear struct GpuPlay {
     grass_count: u64
     grass_tier: u64
     pub bytes_grass: u64
+    pub gpu_error: str
 }
 
 
@@ -3118,6 +3120,28 @@ fn cloud_uniform_bytes(g: GpuPlay, eye: V3, target: V3)
         for v in row { gpu_push_f32(mut out, v) }
     }
     std.bytes.Bytes.into_vec(move out)
+}
+
+// MSAA pick: a sample count is usable only if BOTH colour
+// and depth formats advertise it. Perf3 assumed X4 support
+// implied X2; on R9/RADV Depth32Float may offer 4 but not 2,
+// so MSAA2 targets/pipelines were invalid and every frame
+// presented black at 2.4 ms. Fall back to 4, then 1.
+fn gpu_msaa_pick(want: u64, colour_flags: u32,
+    depth_flags: u32) -> u32 {
+    let both = colour_flags & depth_flags
+    let resolve = colour_flags
+        & bgpu_types.TextureFormatFeatureFlags.MULTISAMPLE_RESOLVE
+    if resolve == 0 { return 1u32 }
+    if want >= 2u64 && want < 4u64
+        && both & bgpu_types.TextureFormatFeatureFlags.MULTISAMPLE_X2 != 0 {
+        return 2u32
+    }
+    if want >= 2u64
+        && both & bgpu_types.TextureFormatFeatureFlags.MULTISAMPLE_X4 != 0 {
+        return 4u32
+    }
+    1u32
 }
 
 fn gpu_play_targets(device: bgpu.Device,
@@ -3235,16 +3259,9 @@ pub fn gpu_play_open(move scene: SceneDraw, display: u64, window: u64,
         format: format, width: w.to_u32(), height: h.to_u32(),
         present_mode: present })
     let flags = adapter.get_texture_format_features(format).flags
-    // MSAA tier (perf3): default 2 on the R9 floor -- MSAA4
-    // at 1080p is pure bandwidth on GCN1; --msaa 4 restores.
-    let msaa_cap: u32 = if flags
-        & bgpu_types.TextureFormatFeatureFlags.MULTISAMPLE_X4 != 0
-        && flags
-            & bgpu_types.TextureFormatFeatureFlags.MULTISAMPLE_RESOLVE
-            != 0 { 4u32 } else { 1u32 }
-    let msaa: u32 = if msaa_want >= 4u64 { msaa_cap }
-        else if msaa_want >= 2u64
-            && msaa_cap >= 2u32 { 2u32 } else { 1u32 }
+    let depth_flags = adapter.get_texture_format_features(
+        bgpu_types.TextureFormat.Depth32Float).flags
+    let msaa = gpu_msaa_pick(msaa_want, flags, depth_flags)
 
     let mesh = gpu_build_mesh(scene)
     let vertex_buffer = device.create_buffer_init(
@@ -3760,12 +3777,13 @@ pub fn gpu_play_open(move scene: SceneDraw, display: u64, window: u64,
         set_count: mesh.set_count, adapter_label: label.clone(),
         msaa_count: msaa.to_u64(),
         grass_group: Vec.new<bgpu.BindGroup>(),
+        grass_render_group: Vec.new<bgpu.BindGroup>(),
         grass_uniform: Vec.new<bgpu.Buffer>(),
         grass_args: Vec.new<bgpu.Buffer>(),
         grass_cull: Vec.new<bgpu.ComputePipeline>(),
         grass_pipe: Vec.new<bgpu.RenderPipeline>(),
         grass_count: 0u64, grass_tier: 99u64,
-        bytes_grass: 0u64,
+        bytes_grass: 0u64, gpu_error: "",
     }
 }
 
@@ -3777,6 +3795,7 @@ pub fn gpu_play_set_grass(mut g: GpuPlay,
     field: Vec<GrassInstance>, tier: u64)
     needs { bgpu.Gpu, std.Log } {
     g.grass_group = Vec.new<bgpu.BindGroup>()
+    g.grass_render_group = Vec.new<bgpu.BindGroup>()
     g.grass_uniform = Vec.new<bgpu.Buffer>()
     g.grass_args = Vec.new<bgpu.Buffer>()
     g.grass_cull = Vec.new<bgpu.ComputePipeline>()
@@ -3849,15 +3868,54 @@ pub fn gpu_play_set_grass(mut g: GpuPlay,
                 buffer: args_buffer,
                 size: .Some(16u64) }) },
     ])
+    // Render group excludes binding 3 (args): the same buffer
+    // cannot be storage-bound in the render pass that draws
+    // indirect from it (usage conflict invalidates the pass;
+    // bench-grass visible=0). Compute keeps all 4 bindings.
+    let render_layout = g.device.create_bind_group_layout(entries: [
+        bgpu_types.BindGroupLayoutEntry { binding: 0u32,
+            visibility: stage_all,
+            ty: .Buffer { ty: .Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: .Some(256u64) } },
+        bgpu_types.BindGroupLayoutEntry { binding: 1u32,
+            visibility: bgpu_types.ShaderStages.COMPUTE
+                | bgpu_types.ShaderStages.VERTEX,
+            ty: .Buffer { ty: .Storage { read_only: true },
+                has_dynamic_offset: false,
+                min_binding_size: .Some(32u64) } },
+        bgpu_types.BindGroupLayoutEntry { binding: 2u32,
+            visibility: bgpu_types.ShaderStages.COMPUTE
+                | bgpu_types.ShaderStages.VERTEX,
+            ty: .Buffer { ty: .Storage { read_only: false },
+                has_dynamic_offset: false,
+                min_binding_size: .Some(4u64) } },
+    ])
+    let render_group = g.device.create_bind_group(
+        layout: render_layout,
+        entries: [
+        bgpu.BindGroupEntry { binding: 0u32,
+            resource: .Buffer(bgpu.BufferBinding {
+                buffer: uniform_buffer,
+                size: .Some(256u64) }) },
+        bgpu.BindGroupEntry { binding: 1u32,
+            resource: .Buffer(bgpu.BufferBinding {
+                buffer: inst_buffer, size: .None }) },
+        bgpu.BindGroupEntry { binding: 2u32,
+            resource: .Buffer(bgpu.BufferBinding {
+                buffer: visible_buffer, size: .None }) },
+    ])
     let pipe_layout = g.device.create_pipeline_layout(
         bind_group_layouts: [.Some(layout)])
+    let render_pipe_layout = g.device.create_pipeline_layout(
+        bind_group_layouts: [.Some(render_layout)])
     let module = g.device.create_shader_module(
         source: .Wgsl(GRASS_WGSL))
     let cull = g.device.create_compute_pipeline(
         label: "play grass cull", layout: .Some(pipe_layout),
         module: module, entry_point: "cs_cull")
     let pipe = g.device.create_render_pipeline(
-        label: "play grass", layout: .Some(pipe_layout),
+        label: "play grass", layout: .Some(render_pipe_layout),
         vertex: bgpu.VertexState { module: module,
             entry_point: "vs_grass", buffers: [] },
         fragment: .Some(bgpu.FragmentState { module: module,
@@ -3873,6 +3931,7 @@ pub fn gpu_play_set_grass(mut g: GpuPlay,
         multisample: bgpu_types.MultisampleState {
             count: g.msaa })
     g.grass_group.push(group)
+    g.grass_render_group.push(render_group)
     g.grass_uniform.push(uniform_buffer)
     g.grass_args.push(args_buffer)
     g.grass_cull.push(cull)
@@ -4324,7 +4383,7 @@ pub fn gpu_play_frame(mut g: GpuPlay, eye: V3, target: V3,
     // Rebind main groups after (bind group 0 replaced).
     if g.grass_count > 0u64 && !g.grass_group.is_empty() {
         pass.set_pipeline(g.grass_pipe[0u64])
-        pass.set_bind_group(0u32, g.grass_group[0u64])
+        pass.set_bind_group(0u32, g.grass_render_group[0u64])
         pass.draw_indirect(g.grass_args[0u64], 0u64)
         pass.set_bind_group(0u32, g.group, [0u32, 0u32, 0u32])
         pass.set_bind_group(1u32, g.shadow_group)
@@ -4471,6 +4530,14 @@ pub fn gpu_play_frame(mut g: GpuPlay, eye: V3, target: V3,
     g.ms_main = g.ms_main
         + (t_ui - t_main).to_f64() / 1000000.0
     let _submitted = g.device.submit([encoder.finish()])
+    // Surface kept validation errors: keep_errors() without
+    // take_errors() made invalid pipelines present as silent
+    // black screens (MSAA2, grass indirect conflict).
+    if g.frame_no < 3u64 || g.frame_no % 600u64 == 0u64 {
+        for e in g.device.take_errors() {
+            if g.gpu_error == "" { g.gpu_error = e.message.clone().clone() }
+        }
+    }
     g.frame_no = g.frame_no + 1u64
     frame.present(g.surface, g.device)
     try { let _status = g.device.poll()? } catch { _e => () }
@@ -4672,6 +4739,21 @@ test "gpu and ui shaders validate and write spirv 1.0" {
     // count + CLUSTER_PER_MAX indices per cluster.
     let stride = CLUSTER_PER_MAX + 1u64
     assert GPU_SHADER.contains("cluster * $stride")
+    // Grass shader validates too (compute+vertex+fragment).
+    let gr = shader_audit(GRASS_WGSL, [
+        (.Compute, "cs_cull"), (.Vertex, "vs_grass"),
+        (.Fragment, "fs_grass")])
+    if gr != "ok" { assert gr == "ok" }
+    // MSAA pick: X4-only depth must not yield 2 (black screen).
+    let x4 = bgpu_types.TextureFormatFeatureFlags.MULTISAMPLE_X4
+        | bgpu_types.TextureFormatFeatureFlags.MULTISAMPLE_RESOLVE
+    let x2 = bgpu_types.TextureFormatFeatureFlags.MULTISAMPLE_X2
+        | bgpu_types.TextureFormatFeatureFlags.MULTISAMPLE_RESOLVE
+    assert gpu_msaa_pick(2u64, x4, x4) == 4u32
+    assert gpu_msaa_pick(2u64, x2 | x4, x2 | x4) == 2u32
+    assert gpu_msaa_pick(4u64, x4, x4) == 4u32
+    assert gpu_msaa_pick(2u64, x4, 0u32) == 1u32
+    assert gpu_msaa_pick(1u64, x4, x4) == 1u32
 }
 
 test "globals slot patch and change-only hash" {

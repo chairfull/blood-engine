@@ -1264,7 +1264,7 @@ pub fn stream_play_loop(doc: StampDoc, w: u64, h: u64,
     errdefer gpu_play_close(move gpu)
     window_loading(mut win, 1.0, "Ready")
     window_loading_done(mut win)
-    out("play --stream ${win.w}x${win.h} adapter=\"${gpu.adapter_label}\" msaa=${gpu.msaa_count} present=${gpu.present_label} tris=${tris0} lights=${light_count} time=${hour} cycle=${cycle} world=${doc.size}m cells=${world.grid}x${world.grid}x2 visible~${stream_visible_m(world)}m far=${stream_far_m(world)}m portal at pad, WASD + mouse, Shift run, Space jump, V view, Esc mouse lock, Q quit\n")?
+    out("play --stream ${win.w}x${win.h} gpu-error=\"${gpu.gpu_error}\" adapter=\"${gpu.adapter_label}\" msaa=${gpu.msaa_count} present=${gpu.present_label} tris=${tris0} lights=${light_count} time=${hour} cycle=${cycle} world=${doc.size}m cells=${world.grid}x${world.grid}x2 visible~${stream_visible_m(world)}m far=${stream_far_m(world)}m portal at pad, WASD + mouse, Shift run, Space jump, V view, Esc mouse lock, Q quit\n")?
     let input = win_input_new()
     let sim = sim_new()
     let frames: u64 = 0
@@ -1451,7 +1451,7 @@ pub fn stream_play_loop(doc: StampDoc, w: u64, h: u64,
         "proof(synthetic-input)" } else { "interactive" }
     let (full, hlod, horizon, pending, chars) =
         stream_stats(world)
-    out("play --stream exit mode=${mode} frames=${frames} ticks=${player.ticks} pos=(${player.x},${player.z}) reg=${world.reg} crossings=${world.crossings} dist=${player.dist} world=${doc.size}m grid=${world.grid} visible~${stream_visible_m(world)}m cells full=${full} hlod=${hlod} horizon=${horizon} pending=${pending} chars=${chars} mem=${world.resident_bytes} budget=${world.budget} bakes=${world.bakes} evictions=${world.evictions} rebuilds=${rebuilds} frame-mean ${mean} ms p95 ${frame_percentile(frame_times, 0.95)} frame-worst ${frame_worst_ms} ms present=${gpu.present_label} lights=${light_count} time=${hour} shadow-redraws=${gpu.shadow_redraws} shadow-skips=${gpu.shadow_skips} cluster-assign ${gpu.light_assign_ms} ms ${gpu_breakdown(gpu)} clouds=${cloud_tier_label(cloud_tier)} adapter=\"${gpu.adapter_label}\"\n")?
+    out("play --stream exit mode=${mode} frames=${frames} ticks=${player.ticks} pos=(${player.x},${player.z}) reg=${world.reg} crossings=${world.crossings} dist=${player.dist} world=${doc.size}m grid=${world.grid} visible~${stream_visible_m(world)}m cells full=${full} hlod=${hlod} horizon=${horizon} pending=${pending} chars=${chars} mem=${world.resident_bytes} budget=${world.budget} bakes=${world.bakes} evictions=${world.evictions} rebuilds=${rebuilds} frame-mean ${mean} ms p95 ${frame_percentile(frame_times, 0.95)} frame-worst ${frame_worst_ms} ms present=${gpu.present_label} lights=${light_count} time=${hour} shadow-redraws=${gpu.shadow_redraws} shadow-skips=${gpu.shadow_skips} cluster-assign ${gpu.light_assign_ms} ms ${gpu_breakdown(gpu)} clouds=${cloud_tier_label(cloud_tier)} gpu-error=\"${gpu.gpu_error}\" adapter=\"${gpu.adapter_label}\"\n")?
     gpu_play_close(move gpu)
     window_close(move win)
 }
